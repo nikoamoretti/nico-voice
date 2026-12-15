@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-Driver = Literal["cli", "jxa", "cdp", "ax", "builtin", "lsp", "hid"]
+Driver = Literal["cli", "jxa", "cdp", "ax", "builtin", "lsp", "hid", "app"]
 
 
 def dig(obj: Any, path: str) -> Any:

@@ -96,7 +96,7 @@ def test_model_never_writes_commands_open_app_is_allowlisted(cfg, t0):
     r = router(cfg, t0)
     from voice_os.brain.tier1_local import Tier1Result
     ok = r.to_steps(Tier1Result("open_app", {"app": "notes"}, escalate=False), t0)
-    assert ok[0].cmd == ["open", "-g", "-a", "Notes"]
+    assert (ok[0].driver, ok[0].op, ok[0].args) == ("app", "open", {"name": "Notes"})
     assert r.to_steps(Tier1Result("open_app", {"app": "Keychain Access"}, escalate=False), t0) is None
     assert r.to_steps(Tier1Result("navigate", {"url": "javascript:alert(1)"}, escalate=False), t0) is None
 

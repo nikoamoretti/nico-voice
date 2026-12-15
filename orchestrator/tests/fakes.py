@@ -70,7 +70,7 @@ class FakeDaemon:
             return self.frames.pop(0) if self.frames else frame_meta("same", changed=False)
         return {"ok": True, "output": "(dry)", "rung": 1}
 
-    async def hud(self, title, detail="", style="info", auto_hide_s=None, badge=None): self.huds.append((title, style, badge))
+    async def hud(self, title, detail="", style="info", auto_hide_s=None, badge=None): self.huds.append((title, style, badge, detail))
     async def earcon(self, name): self.earcons.append(name)
 
     def names(self): return [m for m, _ in self.calls]

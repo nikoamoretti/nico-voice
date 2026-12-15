@@ -56,6 +56,17 @@ extension ActionExecutor {
         guard perms.isAppAllowed(owner) else { throw RPCError.denied("app '\(owner)' under the pointer is not in allowed_apps") }
     }
 
+    private func frontWindowCenter() -> CGPoint? {
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
+        for w in list where (w[kCGWindowLayer as String] as? Int) == 0 && (w[kCGWindowOwnerPID as String] as? Int32) == pid {
+            if let b = w[kCGWindowBounds as String] as? [String: CGFloat], let ww = b["Width"], let h = b["Height"], ww > 120, h > 120 {
+                return CGPoint(x: (b["X"] ?? 0) + ww / 2, y: (b["Y"] ?? 0) + h / 2)
+            }
+        }
+        return nil
+    }
+
     private func checkTyping() throws {
         if IsSecureEventInputEnabled() { throw RPCError.denied("secure text input is active (password field); refusing to type") }
         guard let n = frontmostName(), perms.isAppAllowed(n) else {
@@ -105,14 +116,20 @@ extension ActionExecutor {
                 return JObj(["ok": true, "rung": 4, "action": "drag"])
             }
         case "hid.scroll":
-            guard let x = p.double("x"), let y = p.double("y") else { throw RPCError.invalid("x,y required") }
-            let pt = CGPoint(x: x, y: y)
-            try checkTarget(pt)
+            // No point given ("scroll down"): the middle of the front window. Scrolling only moves a viewport, so any app is fine.
+            guard let pt = p.double("x").flatMap({ x in p.double("y").map { CGPoint(x: x, y: $0) } }) ?? frontWindowCenter() else {
+                throw RPCError.failed("no window to scroll")
+            }
             let dy = Int32(max(-2000, min(2000, p.int("dy") ?? 0))), dx = Int32(max(-2000, min(2000, p.int("dx") ?? 0)))
             return try await submit {
-                cursor?(x, y)
+                let back = CGEvent(source: nil)?.location
                 Self.post(.mouseMoved, pt)
-                CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)?.post(tap: .cghidEventTap)
+                let parts: Int32 = 8                                  // several small wheel events: apps ignore or clamp one huge one
+                for _ in 0..<parts {
+                    CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy / parts, wheel2: dx / parts, wheel3: 0)?.post(tap: .cghidEventTap)
+                    usleep(10_000)
+                }
+                if let back { Self.post(.mouseMoved, back) }          // leave the pointer where the user had it
                 return JObj(["ok": true, "rung": 4, "action": "scroll"])
             }
         case "hid.type":

@@ -204,7 +204,9 @@ async def section_ipc(sv: Services) -> None:
     record("ipc", "hid_hotkey_rejects_unknown_key", "key" in (await err("hid.hotkey", keys="cmd+nonsensekey")).lower())
     record("ipc", "hid_type_rejects_oversize_text", await err("hid.type", text="x" * 5000) != "")
     record("ipc", "hid_click_rejects_missing_coordinates", await err("hid.click") != "")
-    if status.get("screen_recording"):
+    if status.get("screen_recording") and not status.get("display_awake", True):
+        record("ipc", "sleeping_display_fails_fast", "asleep" in await err("screen.capture_frame"), "screen-frame checks skipped: the display is asleep")
+    elif status.get("screen_recording"):
         fr = await c.call("screen.capture_frame", max_width=1280, quality=70, timeout=15)
         record("ipc", "screen_frame_le_1280px_jpeg", fr["width"] <= 1280 and fr["jpeg_b64"][:4] == "/9j/", f"{fr['width']}x{fr['height']} {fr.get('bytes', 0)//1024} KB {fr['total_ms']:.0f} ms")
         fr2 = await c.call("screen.capture_frame", max_width=1280, quality=70, only_if_changed=True, timeout=15)
@@ -356,7 +358,7 @@ def norm_route(r: str) -> str:
 
 def calls_match(expected: list[Any], rig: Rig) -> tuple[bool, str]:
     if expected == []:
-        got = rig.cli_calls + [[m] for m, _ in rig.daemon.calls if m in ("jxa.run", "ax.perform") or m.startswith("cdp:")]
+        got = rig.cli_calls + [[m] for m, _ in rig.daemon.calls if m in ("jxa.run", "ax.perform") or m.startswith(("cdp:", "app.", "hid."))]
         return (not got, f"expected no driver calls, got {got[:3]}")
     for e in expected:
         if isinstance(e, str):
@@ -687,7 +689,7 @@ async def section_memory(sv: Services) -> None:
         await c.call("world.get_snapshot")
     snaps.append(sample())
     status = await c.call("system.status")
-    if status.get("screen_recording"):
+    if status.get("screen_recording") and status.get("display_awake", True):
         for _ in range(3):
             await c.call("screen.capture_frame", max_width=1280, quality=70, timeout=15)
             snaps.append(sample())

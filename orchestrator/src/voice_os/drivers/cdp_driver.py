@@ -20,8 +20,7 @@ from urllib.parse import urlparse
 CHROME_CANDIDATES = [
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
     "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-]
+]   # never the user's own Google Chrome: a hidden headless copy stops the real one from opening
 MAX_TEXT = 20000
 
 

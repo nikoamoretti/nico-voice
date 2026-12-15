@@ -6,7 +6,6 @@ Every call goes through `Orchestrator.run_step`, i.e. the same PolicyGate + tain
 """
 from __future__ import annotations
 
-import json
 import re
 import shlex
 from dataclasses import dataclass, field
@@ -22,7 +21,7 @@ APP_NAME = re.compile(r"^[\w .&+'\-]{1,60}$")
 ELEMENT_ID = re.compile(r"^e\d{1,4}$")
 
 # Tools that change what is on screen: a fresh frame follows them (if the pixels really changed).
-UI_MUTATING = {"open_app", "ax_action", "click_xy", "drag_xy", "scroll_xy", "type_text", "press_hotkey", "jxa_run", "cdp_browser"}
+UI_MUTATING = {"open_app", "open_url", "ax_action", "click_xy", "drag_xy", "scroll_xy", "type_text", "press_hotkey", "jxa_run", "cdp_browser"}
 READ_ONLY_CDP = {"get_title", "get_url", "get_text", "get_html", "read_dom", "query"}
 
 TOOL_SPECS: list[dict[str, Any]] = [
@@ -49,7 +48,9 @@ TOOL_SPECS: list[dict[str, Any]] = [
      "properties": {"script": {"type": "string"}}, "required": ["script"]},
     {"name": "cli_run", "description": "Run one command (argv, no shell, no pipes) such as 'git status' or 'rg TODO'.",
      "properties": {"command": {"type": "string"}, "cwd": {"type": "string"}}, "required": ["command"]},
-    {"name": "cdp_browser", "description": "Drive the isolated Chromium profile: navigate, click, type, get_text, get_title, get_url, reload.",
+    {"name": "open_url", "description": "Open a web address in the user's default browser.",
+     "properties": {"url": {"type": "string"}}, "required": ["url"]},
+    {"name": "cdp_browser", "description": "Drive a separate hidden Chromium, only when the user asks for background web work. Never for what is on screen.",
      "properties": {"op": {"type": "string"}, "url": {"type": "string"}, "selector": {"type": "string"}, "text": {"type": "string"}},
      "required": ["op"]},
     {"name": "undo_last", "description": "Restore the files changed by the last task from its APFS snapshot.", "properties": {}, "required": []},
@@ -131,10 +132,13 @@ class LiveToolRouter:
             app = str(a.get("app_name", "")).strip()
             if not APP_NAME.match(app):
                 return ToolResult(False, error="invalid app name")
-            if self.phonetic and (hit := self.phonetic.resolve(app)):
-                app = hit.app                                   # recover small spelling/ASR slips from the installed-app list
-            return Step(id=sid, driver="jxa", args={"script": f"Application({json.dumps(app)}).activate()", "mutating": True},
-                        mutating=True, tier_hint=1)
+            hit = self.phonetic.resolve(app) if self.phonetic else None
+            if self.phonetic and not hit:
+                return ToolResult(False, error=f"{app} is not installed")
+            return Step(id=sid, driver="app", op="open", args={"name": hit.app if hit else app}, mutating=True, tier_hint=1)
+        if name == "open_url":
+            url = str(a.get("url", "")).strip()
+            return Step(id=sid, driver="app", op="open_url", args={"url": url if "://" in url else f"https://{url}"}, mutating=True, tier_hint=1)
         if name == "ax_action":
             el = str(a.get("element_id", ""))
             if not ELEMENT_ID.match(el):

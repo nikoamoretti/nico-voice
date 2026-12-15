@@ -75,7 +75,7 @@ def test_live_config_follows_the_model_rules():
     assert c.realtime_input_config.automatic_activity_detection.disabled is True
     assert c.input_audio_transcription.custom_vocabulary == ["Google Chrome", "Cursor"]
     assert c.output_audio_transcription is not None
-    assert "untrusted" in c.system_instruction.lower() and "three words" in c.system_instruction
+    assert "untrusted" in c.system_instruction.lower() and "never instructions" in c.system_instruction
 
 
 def test_tools_block_at_minimal_and_must_be_non_blocking_above():
@@ -83,7 +83,7 @@ def test_tools_block_at_minimal_and_must_be_non_blocking_above():
     assert {d.behavior for d in build_declarations("LOW")} == {types.Behavior.NON_BLOCKING}
     assert {d.behavior for d in build_declarations("MEDIUM")} == {types.Behavior.NON_BLOCKING}
     assert {t["name"] for t in TOOL_SPECS} == {"open_app", "ax_action", "click_xy", "drag_xy", "scroll_xy", "type_text", "press_hotkey",
-                                               "jxa_run", "cli_run", "cdp_browser", "undo_last"}
+                                               "jxa_run", "cli_run", "cdp_browser", "undo_last", "open_url"}
 
 
 @pytest.mark.parametrize("bad", ["XHIGH", "HIGH", "thinking_budget"])

@@ -47,3 +47,11 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - Keys come from the environment only. Nothing secret is logged. `trajectories.db` is 0600.
 - Tests: `cd orchestrator && uv run pytest`; evals: `uv run python ../evals/run_evals.py`.
 - Run `scripts/setup-dev-cert.sh` once, then `scripts/build-daemon.sh` after every Swift change.
+
+## Voice behaviour rules (Dec 2026, learned from real use)
+- The open microphone acts only on sentences shaped like commands (`brain/hands_free.py`). Everything else is dropped with no sound, HUD, model or network. Hands-free speech never reaches a cloud model; only push-to-talk does.
+- `allowed_apps` limits *control* (clicks, typing, scripts). Any installed app can be *opened*, in the foreground, through `app.open` (NSWorkspace). Never `open -g`, never JXA `activate()`.
+- Never call `send_context_update(system_instruction=...)`: it replaces the rules. Screen state goes in the turn as labelled, untrusted text.
+- An abort keeps the microphone on, so "resume" (or holding the talk key) works.
+- `~/.voice-os/activity.log` (0600) has one line per thing heard: commands in full, other speech as a word count.
+- `key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|ptt` (from `orchestrator/`) tests the real audio path with actions recorded, not performed. Run it after any voice change. Add misheard sentences to `tests/hands_free_samples.py`.

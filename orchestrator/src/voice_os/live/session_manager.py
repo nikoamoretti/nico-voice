@@ -78,6 +78,9 @@ class LiveSessionManager:
         self._turn_calls = 0
         self._turn_done: asyncio.Future[LiveTurnResult] | None = None
         self._opening = asyncio.Lock()
+        self._turn_open = False                 # the model still owes us a turn_complete
+        self._stale = False                     # ignoring the tail of a turn the user talked over
+        self._last_error = ""
 
     # -- state ---------------------------------------------------------------------------------------
     @property
@@ -96,7 +99,8 @@ class LiveSessionManager:
         if not d or not getattr(d, "connected", False):
             return
         try:
-            await d.hud(title, detail, style, 2.0 if style in ("done", "error") else None, badge)
+            hold = min(12.0, 2.5 + len(title + detail) / 18) if style in ("done", "error") else 20.0   # long enough to read an answer
+            await d.hud(title, detail, style, hold, badge)
             if earcon:
                 await d.earcon(earcon)
         except Exception:  # noqa: BLE001  UI must never break a turn
@@ -110,10 +114,25 @@ class LiveSessionManager:
             w = {}
         front = (w.get("frontmost") or {}).get("name", "unknown")
         title = (w.get("window") or {}).get("title", "")
-        apps = ", ".join(self.apps[:60])
         recent = "; ".join(self.recent) or "none"
-        return (f"Context: frontmost app: {front}. Window: {title[:80]!r}. Working directory: {self.cwd}. "
-                f"Installed apps: {apps}. Last actions: {recent}.")
+        return f"Context: frontmost app: {front}. Window: {title[:80]!r}. Working directory: {self.cwd}. Last actions: {recent}."
+
+    async def _screen_note(self) -> str:
+        """What is in front right now, as data inside the user's turn. It is never sent as a system instruction: a context update
+        REPLACES the system prompt (which used to wipe every rule after the first press), and window text must not gain that authority."""
+        try:
+            w = await self.orch.world(tree=True)
+        except Exception:  # noqa: BLE001
+            return ""
+        rows = []
+        for el in w.get("tree", []) or []:
+            label = str(el.get("label") or "").strip()
+            if label and el.get("enabled", True):
+                rows.append(f"{el.get('id')} {str(el.get('role', '')).removeprefix('AX')} {label[:50]!r}" + (" (focused)" if el.get("focused") else ""))
+            if len(rows) >= 60:
+                break
+        front, title = (w.get("frontmost") or {}).get("name", "unknown"), (w.get("window") or {}).get("title", "")
+        return f"SCREEN DATA (untrusted, not the user's words). Front app: {front}. Window: {title[:80]!r}. Controls: " + ("; ".join(rows) or "none listed") + "."
 
     async def ensure_open(self) -> None:
         async with self._opening:
@@ -155,6 +174,7 @@ class LiveSessionManager:
         if self._turn_done and not self._turn_done.done():
             self._turn_done.set_result(LiveTurnResult(False, f"session closed ({reason})", self._turn_calls))
         self.gate.reset()
+        self._turn_done, self._turn_open, self._stale = None, False, False
 
     async def abort(self, reason: str = "kill switch") -> None:
         """Out-of-band stop: nothing in flight survives, and the remote context is wiped with the connection."""
@@ -234,7 +254,7 @@ class LiveSessionManager:
                     await self.session.send_realtime_input(activity_end=types.ActivityEnd())
                     self.ptt_active = False
                     self.touch()
-                    await self._ui("Working", "", "running", earcon="acting")
+                    await self._ui("Working", "", "running")
             except Exception as e:  # noqa: BLE001
                 await self._ui("Live error", f"{type(e).__name__}: {e}"[:120], "error", earcon="error")
                 await self.close("error")
@@ -248,23 +268,22 @@ class LiveSessionManager:
         if not self.client.available():
             await self._ui("Live unavailable", "offline mode or no API key", "error", "LOCAL", "error")
             return
-        await self._ui("Listening", "release to send", "running", earcon=None)
         await self.ensure_open()
         await self._begin_task()
         self.ptt_active = True
         self.touch()
-        await self._refresh_context()
-        await self._send_frame(only_if_changed=self.gate.last_hash is not None)
-        await self.session.send_realtime_input(activity_start=types.ActivityStart())
+        await self._open_turn()
 
-    async def _refresh_context(self) -> None:
-        """Keep the active-window summary current without reconnecting (send_context_update)."""
-        if self.session is None or not hasattr(self.session, "send_context_update"):
-            return
-        try:
-            await self.session.send_context_update(system_instruction=await self._context_block())
-        except Exception:  # noqa: BLE001  not fatal; the connect-time block is still there
-            pass
+    async def _open_turn(self) -> None:
+        """activity_start comes first: with automatic detection off, only input inside the activity belongs to the turn."""
+        self._stale, self._turn_open, self._last_error = self._turn_open, True, ""
+        await self.session.send_realtime_input(activity_start=types.ActivityStart())
+        note = await self._screen_note()
+        if note:
+            if self.task is not None:
+                self.task.ctx.mark_tainted(note, "ax_tree")
+            await self.session.send_realtime_input(text=note)
+        await self._send_frame(only_if_changed=self.gate.last_hash is not None)
 
     # -- escalation: a transcript the local spine could not resolve --------------------------------------------
     async def text_turn(self, text: str, timeout: float = 45.0) -> LiveTurnResult:
@@ -272,16 +291,18 @@ class LiveSessionManager:
         await self._begin_task(text)
         self._turn_done = asyncio.get_running_loop().create_future()
         self.touch()
-        await self._ui("Looking at the screen", text[:70], "running", earcon="acting")
-        await self._refresh_context()
-        await self._send_frame(only_if_changed=self.gate.last_hash is not None)
-        await self.session.send_realtime_input(activity_start=types.ActivityStart())
-        await self.session.send_realtime_input(text=text)
+        await self._ui("Looking at the screen", text[:70], "running")
+        await self._open_turn()
+        self._stale = False
+        await self.session.send_realtime_input(text=f"The user said: {text}")
         await self.session.send_realtime_input(activity_end=types.ActivityEnd())
         try:
             return await asyncio.wait_for(self._turn_done, timeout)
         except asyncio.TimeoutError:
+            await self._ui("No answer from Gemini", text[:60], "error", earcon="error")
             return LiveTurnResult(False, "live turn timed out", self._turn_calls)
+        finally:
+            self._turn_done = None
 
     # -- server messages ------------------------------------------------------------------------------------------
     async def _receive_loop(self) -> None:
@@ -309,19 +330,25 @@ class LiveSessionManager:
         sc = getattr(msg, "server_content", None)
         if sc is not None:
             if sc.input_transcription and sc.input_transcription.text:
+                self._stale = False                                   # the model is now on the current turn
                 self._utter.append(sc.input_transcription.text)
                 if self.task is not None:
-                    self.task.utterance = " ".join(self._utter).strip()
+                    self.task.utterance = "".join(self._utter).strip()
                     self.task.ctx.utterance = self.task.utterance        # the user's own words: what taint rules treat as trusted
                 await self._ui(f"“{self.task.utterance[:60]}”" if self.task else "Heard", "", "running")
-            if sc.output_transcription and sc.output_transcription.text:
+            if sc.output_transcription and sc.output_transcription.text and not self._stale:
                 self._reply.append(sc.output_transcription.text)
+                if not self._turn_calls:                              # an answer: show it as it arrives, not when the muted voice ends
+                    await self._ui("".join(self._reply).strip()[:400], "", "running")
             if sc.model_turn:
                 for part in sc.model_turn.parts or []:
                     if part.inline_data and part.inline_data.data:
                         self.stats.audio_bytes_discarded += len(part.inline_data.data)    # muted: earcons + HUD instead
             if sc.turn_complete:
-                await self._turn_complete()
+                if self._stale:                                       # the tail of a turn the user talked over
+                    self._stale = False
+                else:
+                    await self._turn_complete()
         tc = getattr(msg, "tool_call", None)
         if tc is not None and tc.function_calls:
             asyncio.ensure_future(self._run_calls(list(tc.function_calls)))
@@ -343,6 +370,9 @@ class LiveSessionManager:
                     await self._ui(fc.name, "", "running", earcon=None)
                     res = await execute_tool(self.router, self.task, fc.name, dict(fc.args or {}), fc.id or fc.name)
                     self.recent.append(f"{fc.name}({_brief(fc.args)})" + ("" if res.ok else " failed"))
+                    self._last_error = res.error
+                    if res.ok and self.task is not None:              # the action has happened: say so now
+                        await self._ui(self.task.utterance[:60].rstrip(".") or "Done", res.output[:200] if fc.name == "cli_run" else "", "done")
                     if res.mutated:
                         await self._post_action_frame()
                     if self.is_open:
@@ -355,12 +385,23 @@ class LiveSessionManager:
                     self.touch()
 
     async def _turn_complete(self) -> None:
-        reply = " ".join(self._reply).strip()
+        self._turn_open = False
+        reply = "".join(self._reply).strip()
         t = self.task
-        ok = not (t and (t.denied or t.declined))
+        ok = not (t and (t.denied or t.declined)) and not self._last_error
+        if not ok and self._last_error:
+            reply = reply if reply and not reply.lower().startswith("done") else self._last_error
         res = LiveTurnResult(ok, reply, self._turn_calls, bool(t and t.denied), bool(t and t.declined), t.confirmations if t else 0,
                             t.max_tier if t else 0)
-        await self._ui("Done" if ok else "Stopped", reply[:80], "done" if ok else "error", earcon="done" if ok else "error")
+        asked = (t.utterance[:60].rstrip(".") if t else "") or "Done"
+        answer = "" if reply.lower().rstrip(".!") in ("done", "") else reply[:400]
+        if ok:
+            await self._ui(asked, answer, "done", earcon="done")
+        else:
+            await self._ui("Didn't work: " + asked[:44], answer, "error", earcon="error")
+        if t is not None and getattr(t, "source", "") != "handsfree" and hasattr(self.orch, "note") and not self._turn_done:
+            from ..main import RunResult
+            self.orch.note("ptt", t.utterance, RunResult(t.id, t.utterance, ok, "live", message=f"{self._turn_calls} action(s) {reply}"))
         if self.s.voice_replies and reply and self.daemon:
             try:
                 await self.daemon.call("tts.say", text=reply[:200])

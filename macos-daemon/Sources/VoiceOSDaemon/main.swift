@@ -97,13 +97,16 @@ final class Daemon {
         }
         ptt.onChange = { [self] down in
             Task { @MainActor in
-                if self.gate.paused { return }
+                if self.gate.paused {                       // after a kill switch, holding the key is a deliberate "carry on"
+                    if down { self.gate.resume(); self.server.broadcast(topic: "system.resumed", params: ["reason": "ptt"]) } else { return }
+                }
+                // While a confirmation is on screen the local recogniser keeps listening: "confirm" must be heard on this Mac, not by a model.
+                if down && self.kill.confirmArmed { return }
+                if !down { try? await Task.sleep(nanoseconds: 250_000_000) }   // the microphone buffer still holds the last syllable
                 await self.speech?.setPTT(down)
                 if down {
                     self.earcons.play(.ack)
                     self.hud.update(title: "Listening", detail: "release to send", style: .running, autoHideAfter: nil, badge: "LIVE")
-                } else {
-                    self.earcons.play(.exec)
                 }
             }
         }
@@ -148,7 +151,7 @@ final class Daemon {
         Task { await speech?.abort() }    // drop any in-flight utterance or PTT stream; the orchestrator closes the live session
         let killed = children.killAll()   // 3. SIGTERM -> SIGKILL children
         kill.armConfirm(false)
-        hud.update(title: "STOPPED: kill switch (\(reason))", detail: "All actions cancelled. Say or call resume to continue.", style: .kill, autoHideAfter: nil)
+        hud.update(title: "STOPPED: kill switch (\(reason))", detail: "Everything stopped. Say \"resume\" or hold the talk key to carry on.", style: .kill, autoHideAfter: nil)
         earcons.play(.error)
         server?.broadcast(topic: "system.aborted", params: ["reason": reason, "killed": killed.map { Int($0) }])
         log("ABORT reason=\(reason) killed=\(killed)")
@@ -267,6 +270,19 @@ final class Daemon {
             try await eng.inject(samples: Array(samples), trailingSilenceMs: p.int("trailing_silence_ms") ?? 1600)
             return JObj(["ok": true, "samples": samples.count])
 
+        case "app.open":
+            if gate.paused { throw RPCError.paused() }
+            guard let n = p.string("name"), !n.isEmpty else { throw RPCError.invalid("name required") }
+            return try await AppLauncher.open(name: n)
+
+        case "app.open_url":
+            if gate.paused { throw RPCError.paused() }
+            return try AppLauncher.open(url: p.string("url") ?? "")
+
+        case "app.media":
+            if gate.paused { throw RPCError.paused() }
+            return try AppLauncher.mediaKey(p.string("key") ?? "")
+
         case "screen.capture_frame":
             if gate.paused { throw RPCError.paused() }
             return try await capture.capture(maxWidth: min(2560, max(320, p.int("max_width") ?? 1280)),
@@ -294,7 +310,7 @@ final class Daemon {
             return JObj([
                 "paused": gate.paused, "pending_actions": executor.pending,
                 "kill_switch_installed": kill.isInstalled, "ax_trusted": AXTreeBridge.isTrusted(),
-                "screen_recording": CGPreflightScreenCaptureAccess(), "mic": AudioPipeline.micStatus(),
+                "display_awake": ScreenCapture.displayAwake, "screen_recording": CGPreflightScreenCaptureAccess(), "mic": AudioPipeline.micStatus(),
                 "audio_running": audio.isRunning, "hud_visible": hud.visible, "hud_badge": hud.badge,
                 "ptt_installed": ptt.isInstalled, "ptt_hotkey": ptt.keyName, "speech_running": await speech?.isRunning ?? false,
                 "private_skylight": perms.privateSkylight, "last_earcon": earcons.lastPlayed?.rawValue ?? NSNull(),

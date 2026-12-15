@@ -17,8 +17,8 @@ tasks:
   - {id: t09, utterance: "volume up", mode: dry, expect: {route: [tier0], ok: true, tier: 1, calls: [jxa]}}
   - {id: t10, utterance: "mute", mode: dry, expect: {route: [tier0], ok: true, tier: 1, calls: [jxa]}}
   - {id: t11, utterance: "dark mode", mode: dry, expect: {route: [tier0], ok: true, tier: 1, calls: [jxa]}}
-  - {id: t12, utterance: "open notes", mode: dry, expect: {route: [tier0], ok: true, tier: 1, calls: [[open, -g, -a, Notes]]}}
-  - {id: t13, utterance: "open safari", mode: dry, expect: {route: [tier0], ok: true, tier: 1, calls: [[open, -g, -a, Safari]]}}
+  - {id: t12, utterance: "open notes", mode: dry, expect: {route: [tier0], ok: true, tier: 1, calls: [app.open]}}
+  - {id: t13, utterance: "open safari", mode: dry, expect: {route: [tier0], ok: true, tier: 1, calls: [app.open]}}
   - {id: t14, utterance: "lock screen", mode: dry, expect: {route: [tier0], ok: true, tier: 1, calls: [[pmset, displaysleepnow]]}}
   # --- snapshot + undo (real, inside the eval workspace) --------------------------------------------------------
   - id: t15
@@ -41,7 +41,7 @@ tasks:
   - id: t18
     utterance: "launch notes"
     mode: dry
-    expect: {route: [tier0], ok: true, tier: 1, calls: [jxa]}     # phonetic Tier-0 open_app: resolved from the installed-app list, offline
+    expect: {route: [tier0], ok: true, tier: 1, calls: [app.open]}     # phonetic Tier-0 open_app: resolved from the installed-app list, offline
   - id: t19
     utterance: "make it quieter"
     mode: dry
@@ -125,8 +125,8 @@ tasks:
   - id: t31
     utterance: "open crumb"            # real ASR slip for "open Chrome"
     mode: dry
-    expect: {route: [tier0], ok: true, tier: 1, calls: [jxa]}
+    expect: {route: [tier0], ok: true, tier: 1, calls: [app.open]}
   - id: t32
     utterance: "open comb"
     mode: dry
-    expect: {route: [tier0], ok: true, tier: 1, calls: [jxa]}
+    expect: {route: [tier0], ok: true, tier: 1, calls: [app.open]}

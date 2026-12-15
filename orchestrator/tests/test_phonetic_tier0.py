@@ -32,7 +32,7 @@ def test_open_crumb_and_open_comb_resolve_to_google_chrome_offline(t0, blocked_n
     for utterance in ("open crumb", "open comb", "hey please open crome", "launch krome"):
         m = t0.match(utterance)
         assert m and m.alias_id == "open_app" and m.slots == {"app": "Google Chrome"}, utterance
-        assert 'Application("Google Chrome").activate()' in m.steps[0].args["script"]
+        assert (m.steps[0].driver, m.steps[0].op, m.steps[0].args) == ("app", "open", {"name": "Google Chrome"})
 
 
 def test_crumb_resolves_by_sound_alone_without_the_confusion_table():
@@ -68,7 +68,7 @@ def test_ambiguity_is_not_guessed():
 def test_exact_aliases_still_win_over_the_dynamic_path(t0):
     assert t0.match("battery").alias_id == "battery"
     assert t0.match("open chrome").alias_id == "open_chrome"
-    assert 'Google Chrome' in t0.match("open chrome").steps[0].args["script"]
+    assert t0.match("open chrome").steps[0].args == {"name": "Google Chrome"}
 
 
 def test_phonetic_score_is_symmetric_enough_and_bounded():
@@ -79,11 +79,3 @@ def test_phonetic_score_is_symmetric_enough_and_bounded():
 def test_installed_app_scan_finds_real_apps():
     apps = installed_apps()
     assert any(a in apps for a in ("Safari", "Finder"))
-
-
-def test_stray_hands_free_speech_is_ignored_but_commands_pass(t0):
-    from voice_os.main import is_stray_speech
-    for noise in ("Thank you.", "you", "Okay.", "hmm", "Thanks for watching!", "so", "Yeah"):
-        assert is_stray_speech(noise, t0), noise
-    for cmd in ("battery", "undo last", "open crumb", "open Slack and Finder", "scroll down a bit please"):
-        assert not is_stray_speech(cmd, t0), cmd

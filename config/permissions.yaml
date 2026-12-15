@@ -92,7 +92,7 @@ safety:
   kill_switch_double_escape_ms: 300
   snapshot_dir: "~/.voice-os/snapshots"
   snapshot_max_bytes: 536870912       # 512 MB cap per snapshot; larger paths force Tier 2
-  confirm_phrases: ["confirm", "yes confirm", "do it"]
+  confirm_phrases: ["confirm", "confirmed", "confirme", "yes confirm", "do it"]
 
 battery:
   bypass_local_below_percent: 10

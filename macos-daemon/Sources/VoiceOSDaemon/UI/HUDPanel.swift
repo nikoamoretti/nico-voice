@@ -49,7 +49,9 @@ final class HUDPanel {
         detailLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
         detailLabel.textColor = .secondaryLabelColor
         detailLabel.maximumNumberOfLines = 6
-        detailLabel.lineBreakMode = .byTruncatingTail
+        detailLabel.lineBreakMode = .byWordWrapping
+        detailLabel.cell?.truncatesLastVisibleLine = true
+        detailLabel.preferredMaxLayoutWidth = 408
         badgeLabel.font = .systemFont(ofSize: 10, weight: .heavy)
         badgeLabel.textColor = .white
         badgeLabel.alignment = .center
@@ -101,7 +103,8 @@ final class HUDPanel {
         titleLabel.textColor = style == .kill ? .white : .labelColor
         detailLabel.textColor = style == .kill ? .white : .secondaryLabelColor
 
-        let lines = max(1, min(6, detail.split(separator: "\n", omittingEmptySubsequences: false).count))
+        let wrapped = detail.split(separator: "\n", omittingEmptySubsequences: false).reduce(0) { $0 + max(1, Int((Double($1.count) / 56).rounded(.up))) }
+        let lines = max(1, min(6, wrapped))
         let h: CGFloat = detail.isEmpty ? 48 : 46 + CGFloat(lines) * 15
         let screen = NSScreen.main ?? NSScreen.screens.first
         let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)

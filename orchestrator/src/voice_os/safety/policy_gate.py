@@ -570,12 +570,34 @@ class PolicyGate:
         c.reasons.append(f"unknown builtin '{a.op}' (fail closed)")
         return c
 
+    # -- opening apps and pages (NSWorkspace) -----------------------------------------------------
+    def _classify_app(self, a: Action) -> _Class:
+        """Bringing an installed app to the front grants no control over it: clicks, typing and scripts still need `allowed_apps`."""
+        c = _Class(tier=Tier.REVERSIBLE)
+        if a.op == "open":
+            name = str(a.args.get("name", ""))
+            if not re.fullmatch(r"[^/\\\x00-\x1f]{1,80}", name):
+                c.deny = "invalid app name"
+            return c
+        if a.op == "media":
+            return c
+        if a.op == "open_url":
+            url = str(a.args.get("url", ""))
+            p = urlparse(url)
+            if a.trusted and p.scheme == "https" and p.hostname and p.path in ("", "/") and not (p.query or p.fragment or p.username):
+                return c                       # a bare site the user said out loud, or one from the sites table: carries no data
+            return self._classify_cdp(Action(kind="cdp", op="navigate", args={"url": url}, trusted=a.trusted))
+        c.deny = f"unknown app op '{a.op}'"
+        return c
+
     # -- native input (visual tier) ---------------------------------------------------------------
     def _classify_hid(self, a: Action) -> _Class:
         """Clicks, drags, scrolls, typing, hotkeys. `app`, `target_label` and `window_title` are resolved by the host from the
         daemon's world snapshot; the model only supplies coordinates or text, so it cannot label a button as harmless."""
         c = _Class()
         app = (a.app or "").lower()
+        if a.op == "scroll":
+            return c  # moves a viewport and nothing else: harmless in any app
         if not app:
             c.deny = "no frontmost app resolved for native input (fail closed)"
             return c
@@ -585,8 +607,6 @@ class PolicyGate:
         label = str(a.args.get("target_label", "") or "")
         title = str(a.args.get("window_title", "") or "")
         op = a.op
-        if op == "scroll":
-            return c  # viewport only; reversible and side-effect free
         c.tier = Tier.REVERSIBLE
         if op in ("click", "drag"):
             if label and DANGEROUS_LABEL.search(label):
@@ -635,6 +655,7 @@ class PolicyGate:
         return {
             "cli": self._classify_cli, "jxa": self._classify_jxa, "cdp": self._classify_cdp,
             "ax": self._classify_ax, "builtin": self._classify_builtin, "lsp": self._classify_lsp, "hid": self._classify_hid,
+            "app": self._classify_app,
         }.get(a.kind, lambda _a: _Class(deny=f"unknown driver kind '{a.kind}'"))(a)
 
     def evaluate(self, a: Action, ctx: TaskContext) -> Decision:

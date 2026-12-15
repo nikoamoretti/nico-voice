@@ -16,6 +16,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
+from .brain.hands_free import click_target, find_control, friendly, is_command, means_resume, supports_intent
 from .brain.tier0_aliases import AliasMatch, DAGExecutor, DAGResult, MutationBlocked, Tier0, normalize
 from .brain.tier1_local import Tier1Router
 from .brain.tier2_cloud import Offline, Tier2Client
@@ -52,6 +53,7 @@ class RunResult:
     utterance: str
     ok: bool
     route: str = ""
+    intent: str = ""
     ms: float = 0.0
     message: str = ""
     outcomes: list[dict[str, Any]] = field(default_factory=list)
@@ -75,7 +77,7 @@ class Confirmer:
     def pending(self) -> bool:
         return self._fut is not None and not self._fut.done()
 
-    async def ask(self, diff: str) -> bool:
+    async def ask(self, diff: str, headline: str = "Confirm?") -> bool:
         if self.decider:
             return await self.decider(diff)
         if not self.daemon:
@@ -83,7 +85,7 @@ class Confirmer:
         self._fut = asyncio.get_running_loop().create_future()
         self.pending_diff = diff
         try:
-            await self.daemon.hud("Confirm?", diff + "\n\nSay \"confirm\" or press Return. Anything else cancels.", "confirm")
+            await self.daemon.hud(headline, "Say \"confirm\" or press Return. Anything else cancels.\n" + diff, "confirm")
             return await asyncio.wait_for(self._fut, self.timeout)
         except asyncio.TimeoutError:
             return False
@@ -112,6 +114,23 @@ class Confirmer:
     def cancel(self) -> None:
         if self.pending and self._fut:
             self._fut.set_result(False)
+
+
+def plain_action(a: Action) -> str:
+    """The question a person can answer at a glance; the full technical diff stays underneath."""
+    where = f" in {a.app}" if a.app else ""
+    label = str(a.args.get("target_label") or a.args.get("label") or a.label or "")
+    if a.kind in ("ax", "hid") and label:
+        return f"Press \"{label[:40]}\"{where}?"
+    if a.op == "type" or a.op == "set_state":
+        return f"Type \"{str(a.args.get('text') or a.args.get('value') or '')[:40]}\"{where}?"
+    if a.op == "hotkey":
+        return f"Press {a.args.get('keys')}{where}?"
+    if a.cmd:
+        return f"Run {' '.join(a.cmd)[:50]}?"
+    if a.args.get("url"):
+        return f"Open {str(a.args['url'])[:50]}?"
+    return f"Go ahead{where}?"
 
 
 @dataclass
@@ -160,6 +179,7 @@ class Orchestrator:
         self._prefetch: dict[str, asyncio.Task[DAGResult]] = {}
         self._prefetch_ever: set[str] = set()
         self._settle = asyncio.Event()
+        self.activity_log: str | None = None
         self.live: Any = None            # LiveSessionManager, attached by build_live()
         self.compiler = TraceCompiler(traces) if traces else None
         self.metrics: dict[str, int] = {"mutating_blocked_pre_eou": 0, "mutating_executed_pre_eou": 0, "prefetch_started": 0,
@@ -206,6 +226,10 @@ class Orchestrator:
     async def run_step(self, task: "TaskRun", step: Step, resolved: dict[str, Any], results: dict[str, Any]) -> dict[str, Any]:
         cmd = resolved.get("cmd")
         args = resolved.get("args") or {}
+        if step.driver == "hid" and not step.app and self.daemon:      # "close tab" acts on whatever is in front; the host says what that is
+            w = await self.world(tree=False)
+            step = step.model_copy(update={"app": (w.get("frontmost") or {}).get("name") or None})
+            args = {**args, "window_title": (w.get("window") or {}).get("title", "")}
         action = Action(kind=step.driver, op=step.op, args=args, cmd=[str(c) for c in cmd] if cmd else None,
                         cwd=step.cwd or (self.project_dir if step.driver == "cli" else None), app=step.app,
                         declared_tier=step.tier_hint, trusted=step.trusted, label=step.label)
@@ -236,8 +260,7 @@ class Orchestrator:
                 decision = Decision(Verdict.CONFIRM, 2, decision.reasons + [str(e)], diff=decision.diff or self.gate.describe(action))
         if decision.verdict == Verdict.CONFIRM:
             task.confirmations += 1
-            await self._ui("Needs your OK", decision.diff, "confirm", "confirm")
-            if not await self.confirmer.ask(decision.diff + "\n" + "\n".join("- " + r for r in decision.reasons)):
+            if not await self.confirmer.ask(decision.diff + "\n" + "\n".join("- " + r for r in decision.reasons), plain_action(action)):
                 self.metrics["declined"] += 1
                 task.declined = True
                 raise Declined("declined by user: " + "; ".join(decision.reasons)[:200])
@@ -246,7 +269,7 @@ class Orchestrator:
             self.metrics["mutating_executed_pre_eou"] += 1
 
         if decision.tier > 0:
-            asyncio.ensure_future(self._ui(f"{step.driver} {step.op or ''}".strip(), " ".join(action.cmd or [])[:80], "running", "exec"))
+            asyncio.ensure_future(self._ui(f"{step.driver} {step.op or ''}".strip(), " ".join(action.cmd or [])[:80], "running"))
         result = await self._dispatch(action, step, decision)
         self.gate.after_run(action, decision, result.get("output"), task.ctx)
         if step.taints and not decision.taint_source:
@@ -280,6 +303,10 @@ class Orchestrator:
                 raise StepError("daemon not connected")
             host_only = {"target_label", "window_title", "app"}
             return await self.daemon.call(f"hid.{a.op}", **{kk: vv for kk, vv in a.args.items() if kk not in host_only})
+        if k == "app":
+            if not self.daemon:
+                raise StepError("daemon not connected")
+            return await self.daemon.call(f"app.{a.op}", **a.args)
         if k == "cdp":
             return await self.drivers.cdp.run(a.op, a.args)
         if k == "lsp":
@@ -363,6 +390,7 @@ class Orchestrator:
     # -- main entry -------------------------------------------------------------------------------
     async def handle(self, utterance: str, source: str = "voice") -> RunResult:
         task = TaskRun(uuid.uuid4().hex[:8], utterance)
+        task.source = source
         t0 = time.perf_counter()
         res = RunResult(task.id, utterance, False)
         if self.paused:
@@ -379,16 +407,50 @@ class Orchestrator:
             res.max_tier, res.denied, res.declined = task.max_tier, task.denied, task.declined
             res.confirmations = task.confirmations
             self._prefetch.clear()
-        await self._ui(("Done: " if res.ok else "Could not: ") + utterance[:40], res.message[:120], "done" if res.ok else "error",
-                       "done" if res.ok else "error")
+        if res.intent == "ignored":
+            self.note(source, utterance, why=res.message)
+            return res
+        self.note(source, utterance, res)
+        if res.route == "live":
+            return res                                  # the live session has already shown and sounded its own result
+        if source == "handsfree" and not res.route:
+            if self.daemon:                             # heard a command shape but could not act: show why, without a sound
+                await self._ui(utterance[:60].rstrip("."), res.message[:200], "info")
+            return res
+        title, detail = self._answer(utterance, res)
+        await self._ui(title, detail, "done" if res.ok else "error", "done" if res.ok else "error")
         return res
+
+    @staticmethod
+    def _answer(utterance: str, res: RunResult) -> tuple[str, str]:
+        if not res.ok:
+            why = re.sub(r"^\w+_?\d*: (\w+: )?(\[-?\d+\] )?", "", res.message)
+            return "Didn't work: " + utterance[:40], why[:200]
+        nice = friendly(res.intent, res.message)
+        if nice:
+            return nice, ""
+        quiet = res.intent in ("open_app", "open_site") or res.message.strip() in ("", "ok")
+        return utterance[:60].rstrip("."), "" if quiet else res.message[:300]
+
+    def note(self, source: str, heard: str, res: RunResult | None = None, why: str = "") -> None:
+        """One line per thing heard, in ~/.voice-os/activity.log (0600). Speech that was not a command is logged as a word count only."""
+        if not self.activity_log:
+            return
+        line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {source:<9} " + (
+            f"{heard!r} -> {res.route or 'none'} {'ok' if res.ok else 'FAILED'} {res.ms:.0f}ms {res.message[:160]!r}" if res else f"ignored, {len(heard.split())} words ({why})")
+        try:
+            fd = os.open(self.activity_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
 
     async def _route(self, task: "TaskRun", res: RunResult) -> None:
         u = task.utterance
         # Tier 0
         m = self.tier0.match(u)
         if m:
-            res.route = "tier0"
+            res.route, res.intent = "tier0", m.alias_id
             pre = self._prefetch.get(m.alias_id)
             dag = None
             if pre is not None and m.read_only:
@@ -403,8 +465,21 @@ class Orchestrator:
             return
         world = await self.world(tree=True) if self.daemon else None
         failure = ""
+        # Speech picked up by the open microphone never leaves this Mac: no live tier, no cloud planner.
+        hands_free = task.source == "handsfree"
+        if hands_free and (target := click_target(u)):
+            el = find_control(target, (world or {}).get("tree") or [])
+            if el is None:                              # "press on regardless", "tap water": nothing on screen has that name
+                res.intent, res.message = "ignored", "no control with that name"
+                return
+            res.route, res.intent = "tier0", "click"
+            app = ((world or {}).get("frontmost") or {}).get("name")
+            self._finish(res, await self._run_steps(task, [Step(id="c0", driver="ax", op="press", app=app, mutating=True, tier_hint=1,
+                                                                args={"element": el["id"], "label": str(el.get("label") or "")})]))
+            return
+        live_ok = not hands_free and self.live is not None and self.live.available()
         # Needs the screen: straight to the visual tier (when it is reachable)
-        if VISUAL_INTENT.search(u) and self.live is not None and self.live.available():
+        if live_ok and VISUAL_INTENT.search(u):
             if await self._live_route(task, res):
                 return
         # Tier 1
@@ -416,19 +491,23 @@ class Orchestrator:
                     res.route = "tier0-bypass"
                     self._finish(res, await self._run_steps(task, fz.steps, fz.slots))
                     return
-            elif not r1.escalate:
+            elif not r1.escalate and (not hands_free or supports_intent(u, r1.intent, self.tier0, self.cfg.aliases.get("intent_words"))):
                 steps = self.tier1.to_steps(r1, self.tier0)
                 if steps:
-                    res.route = "tier1"
+                    res.route, res.intent = "tier1", r1.intent
                     dag = await self._run_steps(task, steps)
                     self._finish(res, dag)
                     if dag.ok:
                         self._learn(f"t1:{r1.intent}", u, dag, task, r1.slots, 1)
                     return
         # Visual tier: whatever the local spine could not resolve with confidence
-        if self.live is not None and self.live.available():
+        if live_ok:
             if await self._live_route(task, res):
                 return
+        if hands_free:
+            opened = re.match(r"(?:open|launch)\s+(.+?)[.?!]*$", u.strip(), re.I)
+            res.message = f"{opened[1]} isn't an installed app or a site I know." if opened else "I don't know that one. Hold the talk key to ask Gemini."
+            return
         # Cloud planner (legacy text Tier 2)
         if self.tier2 and self.tier2.available():
             try:
@@ -512,17 +591,24 @@ class Orchestrator:
                 pass
 
     # -- concurrency + kill ---------------------------------------------------------------------
-    def submit(self, utterance: str) -> str:
+    def submit(self, utterance: str, source: str = "voice") -> str:
         """Queue a spoken task; several run concurrently in isolated background workers."""
         tid = uuid.uuid4().hex[:8]
 
         async def guarded() -> RunResult:
             async with self.sem:
-                return await self.handle(utterance)
+                return await self.handle(utterance, source)
         t = asyncio.ensure_future(guarded())
         self.tasks[tid] = t
         t.add_done_callback(lambda _t, tid=tid: None)
         return tid
+
+    def cancel_running(self) -> bool:
+        """Spoken "stop": drop what is running. Unlike the kill switch it does not pause anything."""
+        live = [t for t in self.tasks.values() if not t.done()]
+        for t in live:
+            t.cancel()
+        return bool(live)
 
     async def wait(self, tid: str) -> RunResult:
         return await self.tasks[tid]
@@ -565,6 +651,7 @@ class TaskRun:
     denied: bool = False
     declined: bool = False
     confirmations: int = 0
+    source: str = "voice"
 
     def __post_init__(self) -> None:
         self.ctx = TaskContext(self.id, self.utterance)
@@ -599,7 +686,9 @@ def build_live(orch: Orchestrator, cfg: Config, connector: Any = None, **manager
     client = GeminiLiveClient(settings, connector=connector, offline=cfg.offline_only)
     apps = installed_apps()
     router = LiveToolRouter(orch, apps=apps, phonetic=orch.tier0.phonetic)
-    vocab = apps + [w for ph, _ in orch.tier0.phrases for w in ph.split()]
+    # the recogniser takes a limited word list: the apps people actually say first, then user-installed, then system ones
+    user_apps = installed_apps(("/Applications", os.path.expanduser("~/Applications")))
+    vocab = list(dict.fromkeys([*cfg.allowed_apps, *user_apps, *(s.title() for s in orch.tier0.sites), *apps]))
     mgr = LiveSessionManager(settings, client, orch, orch.daemon, router, cwd=orch.project_dir, apps=vocab, **manager_kw)
     orch.live = mgr
     return mgr
@@ -668,22 +757,6 @@ async def run_voice(orch: Orchestrator, cfg: Config) -> None:
                 orch.submit(text)
 
 
-# What a speech model "hears" in silence or background audio. Never worth a sound or a cloud session.
-_HALLUCINATIONS = {"you", "thank you", "thanks", "thanks for watching", "okay", "ok", "bye", "yeah", "yes", "no", "hmm", "uh", "um", "oh",
-                   "so", "the", "a", "i", "right", "well", "mm", "huh", "hello", "hi", "hey"}
-
-
-def is_stray_speech(text: str, tier0: Tier0) -> bool:
-    """True for hands-free transcripts that should be ignored: filler, a lone word that is not a known command, or too short
-    to be a command. Anything Tier 0 recognises (even one word, like "battery" or "confirm") always passes."""
-    words = normalize(text)
-    if not words:
-        return True
-    if tier0.match(text) is not None:
-        return False
-    return " ".join(words) in _HALLUCINATIONS or len(words) < 2
-
-
 async def run_local_voice(orch: Orchestrator, cfg: Config) -> None:
     """Two-tier voice loop. Local: macos-daemon runs FluidAudio (Parakeet TDT + Silero VAD on the Neural Engine) and emits
     `speech.transcript`. Visual: holding the PTT key streams raw 16 kHz PCM (`audio.ptt_*`) to the on-demand live session."""
@@ -696,19 +769,29 @@ async def run_local_voice(orch: Orchestrator, cfg: Config) -> None:
             return
         if orch.confirmer.offer_transcript(text):   # a spoken "confirm" answers a pending request, whatever it sounds like
             return
+        plain = " ".join(normalize(text))
         if orch.paused:
-            if "resume" in text.lower():
+            if means_resume(text):
                 asyncio.ensure_future(orch.resume())
             return
-        if is_stray_speech(text, orch.tier0):
-            return                                  # room noise / TV / half a word: no sound, no HUD, no model call
-        orch.submit(text)
+        if plain in ("stop", "stop it", "cancel", "cancel that", "stop that", "never mind"):
+            if orch.cancel_running():
+                orch.note("handsfree", text, why="stopped the running task")
+            return
+        if not is_command(text, orch.tier0, cfg.allowed_apps):
+            orch.note("handsfree", text, why="not a command")
+            return                                  # conversation, TV, dictation: no sound, no HUD, no model, no network
+        orch.submit(text, "handsfree")
+
+    def on_resumed(_p: dict[str, Any]) -> None:
+        orch.paused = False
 
     d.on("speech.transcript", on_transcript)
     d.on("confirm.return", orch.confirmer.on_return)
     d.on("system.aborted", orch.on_aborted)
-    d.on("world.changed", lambda p: (orch.on_world_changed(p), asyncio.ensure_future(d.snapshot(include_tree=True)))[0])
-    topics = ["speech.transcript", "speech.error", "confirm.return", "system.aborted", "world.changed"]
+    d.on("system.resumed", on_resumed)
+    d.on("world.changed", orch.on_world_changed)
+    topics = ["system.resumed", "speech.transcript", "speech.error", "confirm.return", "system.aborted", "world.changed"]
     if orch.live is not None:
         d.on("audio.ptt_start", orch.live.on_ptt_start)
         d.on("audio.ptt_chunk", orch.live.on_ptt_chunk)
@@ -720,7 +803,7 @@ async def run_local_voice(orch: Orchestrator, cfg: Config) -> None:
     orch.drivers.lsp.warm(orch.project_dir)
     st = await d.call("speech.start", model=str(sp.get("model_version", "v3")), offline=cfg.offline_only, mic=True, timeout=180)
     await d.call("speech.set_vocabulary", terms=[w for ph, _ in orch.tier0.phrases for w in ph.split()])
-    await d.hud("voice-os listening", f"hold {st.get('ptt_hotkey', 'right_option')} for screen help", "info", 2.0, "LOCAL")
+    await d.hud("voice-os listening", f"hold {str(st.get('ptt_hotkey', 'right_option')).replace(chr(95), chr(32))} for screen help", "info", 2.0, "LOCAL")
     print(f"listening (local, {sp.get('model_version', 'v3')} on Neural Engine). Hold {st.get('ptt_hotkey')} for the visual tier. "
           "Ctrl-C to quit.", flush=True)
     await asyncio.Event().wait()
@@ -763,7 +846,9 @@ async def run_check(cfg: Config) -> int:
     t0 = Tier0(cfg.aliases)
     m = t0.match("open crumb")
     row("phonetic tier-0", bool(m and m.slots.get("app") == "Google Chrome"), f"'open crumb' -> {m.slots if m else None}")
-    if st["screen_recording"]:
+    if st["screen_recording"] and not st.get("display_awake", True):
+        row("screen frame", True, "skipped: the display is asleep")
+    elif st["screen_recording"]:
         fr = await d.call("screen.capture_frame", max_width=1280, quality=70, timeout=15)
         row("screen frame", fr["width"] <= 1280 and "jpeg_b64" in fr, f"{fr['width']}x{fr['height']} {fr.get('bytes', 0) // 1024} KB "
             f"in {fr['total_ms']:.0f} ms, display {fr['display']['width']:.0f}x{fr['display']['height']:.0f} pt")
@@ -807,6 +892,7 @@ async def amain(args: argparse.Namespace) -> int:
     orch = build(cfg, daemon, confirm_decider=None if (daemon and args.cmd == "run" and not args.text) else stdin_confirm)
     if os.environ.get("VOICEOS_LOCAL_ONLY") != "1" and cfg.flags.get("enable_live_tier", True):
         build_live(orch, cfg)
+    orch.activity_log = expand("~/.voice-os/activity.log")
     try:
         if args.cmd == "say":
             r = await orch.handle(" ".join(args.text_words))

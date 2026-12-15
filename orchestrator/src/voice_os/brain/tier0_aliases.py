@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import difflib
-import json
 import re
 import time
 from dataclasses import dataclass, field
@@ -18,6 +17,9 @@ from .phonetic import OPEN_VERBS, PhoneticAppIndex, installed_apps
 
 FILLER = {"please", "can", "you", "could", "would", "hey", "kindly", "now", "me", "just", "um", "uh", "okay", "ok",
           "voice", "computer", "the", "a", "to"}
+
+
+SITE_VERBS = {"open", "go", "visit", "launch", "show", "pull"}
 
 
 def normalize(text: str) -> list[str]:
@@ -60,6 +62,7 @@ class Tier0:
         # dynamic: every installed app is reachable by "open <name>", with phonetic recovery of ASR slips
         self.phonetic = PhoneticAppIndex(installed_apps() if apps is None else apps,
                                          aliases_cfg.get("asr_confusions"), aliases_cfg.get("app_synonyms"))
+        self.sites: dict[str, str] = {" ".join(normalize(k)): v for k, v in (aliases_cfg.get("sites") or {}).items()}
         self.aliases: dict[str, AliasMatch] = {}
         self.phrases: list[tuple[str, str]] = []  # (normalized phrase, alias id) for fuzzy
         self.templates: list[tuple[re.Pattern[str], list[str], str]] = []
@@ -104,6 +107,8 @@ class Tier0:
                 base = self.aliases[aid]
                 return AliasMatch(aid, base.steps, 1.0, True, base.read_only, dict(m.groupdict()), True, base.phrase)
         app_hit = self._match_open_app(toks)
+        if not (app_hit and app_hit.exact):         # a site named outright beats an app that merely sounds like it
+            app_hit = self._match_open_site(text, toks) or app_hit
         if app_hit:
             return app_hit
         if not allow_fuzzy:
@@ -123,6 +128,18 @@ class Tier0:
         return None
 
 
+    def _match_open_site(self, text: str, toks: list[str]) -> AliasMatch | None:
+        """'go to github.com' / 'open YouTube': a spoken domain, or a name from the `sites` table. Opens in the default browser."""
+        if len(toks) < 2 or toks[0] not in SITE_VERBS:
+            return None
+        raw = re.sub(r"\s+dot\s+", ".", text.lower()).strip(" .?!")
+        dom = re.search(r"\b((?:[a-z0-9-]+\.)+[a-z]{2,})$", raw)
+        host = dom[1] if dom else self.sites.get(" ".join(toks[1:]))
+        if not host:
+            return None
+        step = step_from_alias("open_site", 0, {"driver": "app", "op": "open_url", "args": {"url": f"https://{host}"}, "reversibility": 1, "mutating": True})
+        return AliasMatch("open_site", [step], 1.0, True, False, {"site": host}, False, f"open {host}")
+
     def _match_open_app(self, toks: list[str]) -> AliasMatch | None:
         """'open <app>' with the app name resolved exactly or phonetically against what is installed (<5 ms)."""
         if len(toks) < 2 or toks[0] not in OPEN_VERBS:
@@ -133,8 +150,8 @@ class Tier0:
         hit = self.phonetic.resolve(" ".join(rest))
         if not hit:
             return None
-        script = f"Application({json.dumps(hit.app)}).activate()"   # app comes from the installed-apps inventory, never raw speech
-        step = step_from_alias("open_app", 0, {"driver": "jxa", "script": script, "reversibility": 1, "mutating": True})
+        # the name comes from the installed-apps inventory, never from raw speech
+        step = step_from_alias("open_app", 0, {"driver": "app", "op": "open", "args": {"name": hit.app}, "reversibility": 1, "mutating": True})
         return AliasMatch("open_app", [step], hit.score, hit.how in ("exact", "synonym"), False, {"app": hit.app}, False,
                           f"open {hit.app}")
 

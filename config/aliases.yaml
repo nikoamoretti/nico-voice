@@ -12,11 +12,11 @@ aliases:
     steps: [{driver: builtin, op: world_snapshot, reversibility: 0, mutating: false}]
 
   - id: battery
-    phrases: ["battery", "power", "check battery", "show battery", "battery level", "battery status"]
+    phrases: ["battery", "batterie", "check battery", "show battery", "battery level", "battery status", "how much battery", "how much battery is left", "whats my battery"]
     steps: [{driver: cli, cmd: ["pmset", "-g", "batt"], reversibility: 0, mutating: false}]
 
   - id: time
-    phrases: ["time", "what time", "check time", "show time", "current time"]
+    phrases: ["time", "what time", "what time is it", "what is the time", "whats the time", "check time", "show time", "current time"]
     steps: [{driver: cli, cmd: ["date", "+%H:%M"], reversibility: 0, mutating: false}]
 
   - id: git_status
@@ -32,11 +32,11 @@ aliases:
     steps: [{driver: cli, cmd: ["git", "log", "--oneline", "-n", "10"], reversibility: 0, mutating: false}]
 
   - id: volume_up
-    phrases: ["volume up", "louder"]
+    phrases: ["volume up", "louder", "turn volume up", "turn up volume", "turn it up", "make it louder", "raise volume"]
     steps: [{driver: jxa, script: "var a=Application.currentApplication();a.includeStandardAdditions=true;var v=a.getVolumeSettings().outputVolume;a.setVolume(null,{outputVolume:Math.min(100,v+10)});", reversibility: 1, mutating: true}]
 
   - id: volume_down
-    phrases: ["volume down", "quieter"]
+    phrases: ["volume down", "quieter", "turn volume down", "turn down volume", "turn it down", "lower volume"]
     steps: [{driver: jxa, script: "var a=Application.currentApplication();a.includeStandardAdditions=true;var v=a.getVolumeSettings().outputVolume;a.setVolume(null,{outputVolume:Math.max(0,v-10)});", reversibility: 1, mutating: true}]
 
   - id: mute
@@ -44,7 +44,7 @@ aliases:
     steps: [{driver: jxa, script: "var a=Application.currentApplication();a.includeStandardAdditions=true;a.setVolume(null,{outputMuted:true});", reversibility: 1, mutating: true}]
 
   - id: unmute
-    phrases: ["unmute"]
+    phrases: ["unmute", "un mute"]
     steps: [{driver: jxa, script: "var a=Application.currentApplication();a.includeStandardAdditions=true;a.setVolume(null,{outputMuted:false});", reversibility: 1, mutating: true}]
 
   - id: dark_mode
@@ -53,58 +53,58 @@ aliases:
 
   - id: open_safari
     phrases: ["open safari", "safari"]
-    steps: [{driver: cli, cmd: ["open", "-g", "-a", "Safari"], reversibility: 1, mutating: true}]
+    steps: [{driver: app, op: open, args: {name: "Safari"}, reversibility: 1, mutating: true}]
 
   - id: open_finder
     phrases: ["open finder", "finder"]
-    steps: [{driver: cli, cmd: ["open", "-g", "-a", "Finder"], reversibility: 1, mutating: true}]
+    steps: [{driver: app, op: open, args: {name: "Finder"}, reversibility: 1, mutating: true}]
 
   - id: open_terminal
     phrases: ["open terminal", "terminal"]
-    steps: [{driver: cli, cmd: ["open", "-g", "-a", "Terminal"], reversibility: 1, mutating: true}]
+    steps: [{driver: app, op: open, args: {name: "Terminal"}, reversibility: 1, mutating: true}]
 
   - id: open_notes
     phrases: ["open notes", "notes"]
-    steps: [{driver: cli, cmd: ["open", "-g", "-a", "Notes"], reversibility: 1, mutating: true}]
+    steps: [{driver: app, op: open, args: {name: "Notes"}, reversibility: 1, mutating: true}]
 
   - id: open_calendar
     phrases: ["open calendar", "calendar"]
-    steps: [{driver: cli, cmd: ["open", "-g", "-a", "Calendar"], reversibility: 1, mutating: true}]
+    steps: [{driver: app, op: open, args: {name: "Calendar"}, reversibility: 1, mutating: true}]
 
   - id: open_downloads
     phrases: ["open downloads", "downloads"]
-    steps: [{driver: cli, cmd: ["open", "-g", "~/Downloads"], reversibility: 1, mutating: true}]
+    steps: [{driver: cli, cmd: ["open", "~/Downloads"], reversibility: 1, mutating: true}]
 
   - id: open_chrome
     phrases: ["open chrome", "chrome"]
-    steps: [{driver: jxa, script: 'Application("Google Chrome").activate()', reversibility: 1, mutating: true}]
+    steps: [{driver: app, op: open, args: {name: "Google Chrome"}, reversibility: 1, mutating: true}]
 
   - id: new_tab
-    phrases: ["new tab"]
-    steps: [{driver: cdp, op: new_tab, args: {url: "about:blank"}, reversibility: 1, mutating: true}]
+    phrases: ["new tab", "open new tab", "open a new tab"]
+    steps: [{driver: hid, op: hotkey, args: {keys: "cmd+t"}, reversibility: 1, mutating: true}]
 
   - id: close_tab
-    phrases: ["close tab"]
-    steps: [{driver: cdp, op: close_tab, reversibility: 1, mutating: true}]
+    phrases: ["close tab", "close this tab"]
+    steps: [{driver: hid, op: hotkey, args: {keys: "cmd+w"}, reversibility: 1, mutating: true}]
 
   - id: reload
-    phrases: ["reload", "refresh"]
-    steps: [{driver: cdp, op: reload, reversibility: 1, mutating: true}]
+    phrases: ["reload", "refresh", "reload page", "refresh page", "reload this page"]
+    steps: [{driver: hid, op: hotkey, args: {keys: "cmd+r"}, reversibility: 1, mutating: true}]
 
   - id: page_title
     phrases: ["page title", "which page"]
     steps: [{driver: cdp, op: get_title, reversibility: 0, mutating: false, taints: true}]
 
   - id: play_pause
-    phrases: ["play", "pause", "play pause"]
-    steps: [{driver: jxa, script: "Application('Music').playpause();", reversibility: 1, mutating: true}]
+    phrases: ["play", "pause", "play pause", "play music", "pause music", "pause the song", "resume music"]
+    steps: [{driver: app, op: media, args: {key: play_pause}, reversibility: 1, mutating: true}]
 
   - id: next_track
-    phrases: ["next track", "skip"]
-    steps: [{driver: jxa, script: "Application('Music').nextTrack();", reversibility: 1, mutating: true}]
+    phrases: ["next track", "skip", "next song", "skip this song", "skip song"]
+    steps: [{driver: app, op: media, args: {key: next}, reversibility: 1, mutating: true}]
 
   - id: screenshot
-    phrases: ["screenshot", "capture screen"]
+    phrases: ["screenshot", "capture screen", "take screenshot"]
     steps: [{driver: cli, cmd: ["screencapture", "-x", "~/.voice-os/workspace/shot.png"], reversibility: 1, mutating: true, snapshot: ["~/.voice-os/workspace"]}]
 
   - id: read_screen
@@ -116,12 +116,44 @@ aliases:
     steps: [{driver: cli, cmd: ["rm", "-rf", "~/.voice-os/workspace/tmp"], reversibility: 1, mutating: true, snapshot: ["~/.voice-os/workspace"]}]
 
   - id: lock_screen
-    phrases: ["lock screen", "lock"]
+    phrases: ["lock screen", "lock my screen"]
     steps: [{driver: cli, cmd: ["pmset", "displaysleepnow"], reversibility: 1, mutating: true}]
 
   - id: ripgrep_todo
     phrases: ["find todos", "todos"]
     steps: [{driver: cli, cmd: ["rg", "--no-heading", "-n", "TODO|FIXME", "."], reversibility: 0, mutating: false}]
+
+  - id: scroll_down
+    phrases: ["scroll down", "page down", "scroll down a bit", "scroll down more", "keep scrolling"]
+    steps: [{driver: hid, op: scroll, args: {dy: -600}, reversibility: 0, mutating: true}]
+
+  - id: scroll_up
+    phrases: ["scroll up", "page up", "scroll up a bit", "scroll up more"]
+    steps: [{driver: hid, op: scroll, args: {dy: 600}, reversibility: 0, mutating: true}]
+
+  - id: previous_track
+    phrases: ["previous track", "previous song"]
+    steps: [{driver: app, op: media, args: {key: previous}, reversibility: 1, mutating: true}]
+
+  - id: reopen_tab
+    phrases: ["reopen tab", "reopen closed tab"]
+    steps: [{driver: hid, op: hotkey, args: {keys: "cmd+shift+t"}, reversibility: 1, mutating: true}]
+
+  - id: go_back
+    phrases: ["go back"]
+    steps: [{driver: hid, op: hotkey, args: {keys: "cmd+["}, reversibility: 1, mutating: true}]
+
+  - id: copy
+    phrases: ["copy that", "copy this", "copy selection"]
+    steps: [{driver: hid, op: hotkey, args: {keys: "cmd+c"}, reversibility: 1, mutating: true}]
+
+  - id: paste
+    phrases: ["paste that", "paste here", "paste it"]
+    steps: [{driver: hid, op: hotkey, args: {keys: "cmd+v"}, reversibility: 1, mutating: true}]
+
+  - id: select_all
+    phrases: ["select all"]
+    steps: [{driver: hid, op: hotkey, args: {keys: "cmd+a"}, reversibility: 1, mutating: true}]
 
   - id: stop_everything
     phrases: ["stop", "abort", "cancel all"]
@@ -155,3 +187,30 @@ app_synonyms:
   system preferences: "System Settings"
   preferences: "System Settings"
   text messages: "Messages"
+
+# "go to <name>" / "open <name>" when no installed app has that name. Opens in the default browser.
+sites:
+  github: github.com
+  gmail: mail.google.com
+  google mail: mail.google.com
+  google calendar: calendar.google.com
+  google drive: drive.google.com
+  youtube: www.youtube.com
+  you tube: www.youtube.com
+  linkedin: www.linkedin.com
+  linked in: www.linkedin.com
+  twitter: x.com
+  reddit: www.reddit.com
+  wikipedia: www.wikipedia.org
+  amazon: www.amazon.com
+  netflix: www.netflix.com
+  vercel: vercel.com
+  app store connect: appstoreconnect.apple.com
+  hacker news: news.ycombinator.com
+
+# Extra words that make the small router's pick plausible for hands-free speech (the alias phrases themselves always count).
+intent_words:
+  battery: [charge, power, plugged]
+  volume_up: [volume, sound, higher, raise]
+  volume_down: [volume, sound, lower, softer]
+  dark_mode: [light, appearance]

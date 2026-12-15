@@ -48,7 +48,7 @@ final class PTTHotkey: @unchecked Sendable {
                                         eventsOfInterest: CGEventMask((1 << CGEventType.flagsChanged.rawValue) | (1 << CGEventType.keyDown.rawValue)),   // keyDown only tells us the key is being used as a modifier; its content is never read
                                         callback: pttCallback, userInfo: me) else { return false }
         tap = t
-        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0), .commonModes)
+        TapThread.shared.add(CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0))
         CGEvent.tapEnable(tap: t, enable: true)
         return true
     }

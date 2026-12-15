@@ -85,6 +85,12 @@ enum SelfTest {
         check("dirty tiles count", ScreenCapture.dirtyTiles([1, 2, 3, 4], [1, 9, 3, 8]) == 2 && ScreenCapture.dirtyTiles([1], [1]) == 0
               && ScreenCapture.dirtyTiles([1, 2], [1, 2, 3]) == 3)
 
+        let quiet = [Float](repeating: 0.001, count: 4800), word = [Float](repeating: 0.5, count: 8000)
+        check("short clips lose their leading quiet", LocalSpeechEngine.trimLead(quiet + word).count == 8640 && LocalSpeechEngine.trimLead(word).count == 8000)
+        check("app launcher finds Safari by name", AppLauncher.bundleURL(for: "safari") != nil && AppLauncher.bundleURL(for: "No Such App") == nil)
+        check("app launcher only opens http(s)", AppLauncher.webURL("https://github.com") != nil && AppLauncher.webURL("file:///etc/passwd") == nil
+              && AppLauncher.webURL("javascript:alert(1)") == nil)
+
         // 4. Earcons are synthesized, bounded, and non-empty.
         let player = EarconPlayer()
         var earOK = true

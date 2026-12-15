@@ -12,6 +12,8 @@ final class ScreenCapture: @unchecked Sendable {
     private let last = Locked<Last>(Last())
 
     /// Pure helper for the self-test: how many tiles differ.
+    static var displayAwake: Bool { CGDisplayIsAsleep(CGMainDisplayID()) == 0 && CGDisplayIsActive(CGMainDisplayID()) != 0 }
+
     static func dirtyTiles(_ a: [UInt64], _ b: [UInt64]) -> Int {
         guard a.count == b.count else { return max(a.count, b.count) }
         return zip(a, b).reduce(0) { $0 + ($1.0 == $1.1 ? 0 : 1) }
@@ -30,6 +32,8 @@ final class ScreenCapture: @unchecked Sendable {
             if !Self.requestedOnce.with({ r -> Bool in let was = r; r = true; return was }) { _ = CGRequestScreenCaptureAccess() }   // lists the daemon in Settings and prompts once
             throw RPCError.denied("screen recording permission not granted (System Settings > Privacy > Screen Recording)")
         }
+        // ScreenCaptureKit may hang instead of failing while the display sleeps; say so at once.
+        guard Self.displayAwake else { throw RPCError.failed("the display is asleep") }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         let mainID = CGMainDisplayID()
         guard let display = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first else {

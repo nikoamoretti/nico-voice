@@ -264,12 +264,12 @@ class Tier1Router:
             return list(tier0.aliases[r.intent].steps)
         s = r.slots
         if r.intent == "open_app" and s.get("app"):
-            app = self.allowed_apps.get(s["app"].strip().lower())
-            if not app:
+            hit = tier0.phonetic.resolve(s["app"])
+            if not hit:
                 return None
-            return [Step(id="t1_0", driver="cli", cmd=["open", "-g", "-a", app], mutating=True, tier_hint=1)]
+            return [Step(id="t1_0", driver="app", op="open", args={"name": hit.app}, mutating=True, tier_hint=1)]
         if r.intent == "navigate" and s.get("url", "").startswith(("http://", "https://")):
-            return [Step(id="t1_0", driver="cdp", op="new_tab", args={"url": s["url"]}, mutating=True, tier_hint=1)]
+            return [Step(id="t1_0", driver="app", op="open_url", args={"url": s["url"]}, mutating=True, tier_hint=1)]
         if r.intent == "ax_press" and s.get("element", "").startswith("e"):
             return [Step(id="t1_0", driver="ax", op="press", args={"element": s["element"]}, mutating=True, tier_hint=1)]
         sym = s.get("symbol") or s.get("element") or s.get("app")  # a 0.6B model sometimes files it under the wrong slot

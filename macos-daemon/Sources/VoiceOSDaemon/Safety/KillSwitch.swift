@@ -77,6 +77,7 @@ final class KillSwitch: @unchecked Sendable {
     init(windowMs: Int) { windowSeconds = Double(windowMs) / 1000.0 }
 
     var isInstalled: Bool { tap != nil }
+    var confirmArmed: Bool { armed.value }
     func armConfirm(_ on: Bool) { armed.with { $0 = on } }
 
     /// Pure decision logic, exposed for the self-test.
@@ -96,7 +97,7 @@ final class KillSwitch: @unchecked Sendable {
         }
         tap = t
         let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+        TapThread.shared.add(src)
         CGEvent.tapEnable(tap: t, enable: true)
         return true
     }

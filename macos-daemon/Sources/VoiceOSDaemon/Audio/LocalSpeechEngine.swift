@@ -9,6 +9,7 @@ struct SpeechOptions: Sendable {
     var vadThreshold: Float = 0.6
     var minSilence: TimeInterval = 0.5 // silence before the VAD declares end of speech
     var preRollMs = 200                // audio kept from before the VAD onset
+    var pttPreRollMs = 700             // covers the 300 ms hold test plus speech that started with the key press
     var trailMs = 600                  // audio kept after the last speech sample
 }
 
@@ -51,6 +52,7 @@ final class MicCapture: @unchecked Sendable {
     private let engine = AVAudioEngine()
     private let conv = PCM16kConverter()
     private let running = Locked<Bool>(false)
+    private var observer: NSObjectProtocol?
     var isRunning: Bool { running.value }
 
     func start(_ sink: @escaping @Sendable ([Float]) -> Void) async throws {
@@ -61,16 +63,36 @@ final class MicCapture: @unchecked Sendable {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             throw RPCError.denied("microphone permission not granted (System Settings > Privacy > Microphone)")
         }
+        try attach(sink)
+        running.with { $0 = true }
+        // AirPods connecting, a new default input, a call starting: AVAudioEngine stops itself. Re-attach or we go deaf silently.
+        if observer == nil {
+            observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self?.reattach(sink, attempt: 1) }
+            }
+        }
+    }
+
+    private func attach(_ sink: @escaping @Sendable ([Float]) -> Void) throws {
         let input = engine.inputNode
+        input.removeTap(onBus: 0)
         let fmt = input.outputFormat(forBus: 0)
+        guard fmt.sampleRate > 0, fmt.channelCount > 0 else { throw RPCError.failed("no usable microphone input") }
         let c = conv
-        input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { buf, _ in
+        input.installTap(onBus: 0, bufferSize: 2048, format: fmt) { buf, _ in
             let s = c.convert(buf)
             if !s.isEmpty { sink(s) }
         }
         engine.prepare()
         try engine.start()
-        running.with { $0 = true }
+    }
+
+    private func reattach(_ sink: @escaping @Sendable ([Float]) -> Void, attempt: Int) {
+        guard isRunning else { return }
+        do { engine.stop(); try attach(sink); log("microphone re-attached after an input change") } catch {
+            log("microphone re-attach failed (attempt \(attempt)): \(error)")
+            if attempt < 10 { DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.reattach(sink, attempt: attempt + 1) } }
+        }
     }
 
     func stop() {
@@ -217,10 +239,11 @@ actor LocalSpeechEngine {
         if continuation == nil { pendingVocab = t }
     }
 
-    /// Abort path: drop whatever is in flight without transcribing it.
+    /// Abort path: drop whatever is in flight without transcribing it. The microphone stays on, because the only thing the paused
+    /// orchestrator still listens for is "resume"; closing it here left the app deaf until a restart.
     func abort() {
         segStart = nil; pending.removeAll(); pttActive = false; pttCarry.removeAll()
-        mic.stop()
+        vadState = VadStreamState.initial(); vadBase = total
     }
 
     // MARK: processing (single consumer)
@@ -246,7 +269,7 @@ actor LocalSpeechEngine {
         if down, !pttActive {
             pttActive = true
             segStart = nil; pending.removeAll()          // Mode B suppresses local transcription for this turn
-            let pre = Array(ring.suffix(options.preRollMs * 16))
+            let pre = Array(ring.suffix(options.pttPreRollMs * 16))
             emit("audio.ptt_start", JObj(["ts_ms": nowMs(), "rate": 16000, "format": "pcm_s16le", "preroll_ms": pre.count / 16]))
             pttCarry = pre
             flushPTT(final: false)
@@ -304,9 +327,17 @@ actor LocalSpeechEngine {
     private func transcribe(absStart: Int, absEnd: Int) async {
         let a = max(0, absStart - ringStart), b = min(ring.count, absEnd - ringStart)
         guard b > a, let asr else { return }
-        var samples = Array(ring[a..<b])
+        var samples = Self.trimLead(Array(ring[a..<b]))
         if let v = pendingVocab { await asr.setCustomVocabulary(v); vocabCount = v.count; pendingVocab = nil }
         await run(asr: asr, samples: &samples, source: "vad")
+    }
+
+    /// Quiet before a single short word makes the decoder invent a sentence around it ("undo" -> "It can be able to undo it").
+    /// Clips under 2 s start 40 ms before the first 10 ms frame that carries real energy.
+    static func trimLead(_ s: [Float]) -> [Float] {
+        guard s.count < 32_000, let peak = s.map({ abs($0) }).max(), peak > 0 else { return s }
+        let first = stride(from: 0, to: s.count - 160, by: 160).first { i in s[i..<(i + 160)].contains { abs($0) > peak * 0.08 } } ?? 0
+        return Array(s[max(0, first - 640)...])
     }
 
     private func run(asr: AsrManager, samples: inout [Float], source: String) async {
