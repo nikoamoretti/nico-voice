@@ -85,6 +85,8 @@ class Services:
         sock = os.path.join(self.tmp, name)
         env = {**os.environ, "VOICEOS_SOCKET": sock, **(extra_env or {})}
         p = subprocess.Popen([find_daemon_bin()], env=env, stdout=subprocess.DEVNULL, stderr=open(os.path.join(self.tmp, name + ".log"), "wb"))
+        import atexit
+        atexit.register(lambda: p.poll() is None and p.kill())      # a leaked daemon keeps its hotkey tap and beeps
         for _ in range(60):
             if os.path.exists(sock):
                 time.sleep(0.2)
