@@ -49,6 +49,10 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - Keep the input AGC on: with it off the residual echo was worse.
 - While it runs the local recogniser gives up the mic. While a question is on screen the model is muted and the mic goes to the local recogniser only, so a model can never answer its own confirmation. Keep both.
 - `session.toggle` (double-tap Right Option, or ⌃⌥Space, which is only taken over while something subscribes) is sent to the orchestrator; hold-to-talk stays on until `speech.configure {hold_to_talk: false}`.
+- `live/session_manager.py` owns the conversation: `session.toggle` starts and stops it, mic chunks are queued for at most one second, playback and HUD never block the receive loop, and nothing is drawn while a question is on screen (any other HUD update disarms it).
+- gemini-4-live, as measured (15 Dec 2026): `interaction_status` arrives only with `turn_complete`; speech over a pending tool sends `tool_call_cancellation` without `interrupted`; a `realtime_input` text makes it speak, `send_client_content(turn_complete=False)` does not; its call ids are longer than a step id may be.
+- Keep these (each was a real defect in review): taint from pages and files lasts the whole conversation; the kill switch calls `live.halt()` before anything that yields; no code path draws on the HUD while `confirmer.pending`; a new session waits for the old one's teardown; a tool call after IDLE or a barge-in never borrows the previous sentence's words.
+- Echo cancellation holds (none of a played clip came back through the mic); speech or TV in the room does come through and is acted on.
 
 ## Layout
 `macos-daemon/` Swift 6 package. `orchestrator/` Python 3.12 (uv). `config/` YAML. `scripts/` bootstrap, cert, build, run. `evals/` tasks, injections, runner.
@@ -59,16 +63,16 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - Run `scripts/setup-dev-cert.sh` once, then `scripts/build-daemon.sh` after every Swift change.
 
 ## Voice behaviour rules (Dec 2026, learned from real use)
-- The open microphone acts only on sentences shaped like commands (`brain/hands_free.py`). Everything else is dropped with no sound, HUD, model or network. Hands-free speech never reaches a cloud model; only push-to-talk does.
+- The open microphone acts only on sentences shaped like commands (`brain/hands_free.py`). Everything else is dropped with no sound, HUD, model or network. Hands-free speech never reaches a cloud model. A Skydive conversation, which the user starts and ends with the toggle, does: while it is on, all room audio goes to Gemini and local transcripts only answer confirmations.
 - In strict mode `allowed_apps` limits *control* (clicks, typing, scripts); in interactive mode only `denied_apps` does. Any other installed app can be *opened*, in the foreground, through `app.open` (NSWorkspace). Never `open -g`, never JXA `activate()`.
 - Never call `send_context_update(system_instruction=...)`: it replaces the rules. Screen state goes in the turn as labelled, untrusted text.
-- An abort keeps the microphone on, so "resume" (or holding the talk key) works.
+- An abort keeps the microphone on, so "resume" (or the session toggle) works.
 - `~/.voice-os/activity.log` (0600) has one line per thing heard: commands in full, other speech as a word count.
-- `key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|ptt` (from `orchestrator/`) tests the real audio path with actions recorded, not performed. Run it after any voice change. Add misheard sentences to `tests/hands_free_samples.py`.
+- `key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close` (from `orchestrator/`) tests the real audio and Gemini path with actions recorded, not performed. Run it after any voice change. Add misheard sentences to `tests/hands_free_samples.py`.
 - A web site the user names out loud opens without a question (`safety/spoken_site.py` compares the address with the transcript, in host code). In strict mode a plain home page nobody named is asked and an address that could carry screen data is refused; in interactive mode any http(s) address opens. `allowed_domains` is for the background browser and searches, not for this.
 - While a question is on screen, only "confirm"/Return accepts and only "cancel"/"no"/"stop" drops it. Talk in the room does neither.
-- Push-to-talk runs no tool until the user's words have arrived.
+- A conversation does not hold tools back for the transcript. In real runs the words arrive first; when they do not, the check that asks before an unlabelled delete/send/pay click has nothing to read.
 - Tabs are closed by `drivers/tabs.py` (Chrome scripting): by name in any window, then checked. Pressing a tab only selects it. Titles and addresses are not given to a model or logged.
-- "Done" needs proof: the step the user asked for must have worked, not just the last call. A tool call belongs to the press it came from and is dropped if a newer press has started.
+- "Done" needs proof: the step the user asked for must have worked, not just the last call. A tool call the user talked over (barge-in, cancellation, takeover) never starts. A request with a refusal or failure in it is never shown as done.
 - An unlabelled click asks first when the user's own words are a delete/send/pay kind of sentence.
 - `evals/live_e2e.py close` replays closing tabs with a pretend Chrome.

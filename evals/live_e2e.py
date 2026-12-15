@@ -1,10 +1,11 @@
-"""End to end through the REAL audio path: spoken clips -> signed daemon (VAD, ASR / push-to-talk PCM) -> orchestrator -> tiers.
+"""End to end with spoken clips. `handsfree` goes through the signed daemon's VAD and recogniser; `talk` and `close` stream the clips
+to the real Gemini as a live microphone inside one Skydive conversation. The real microphone and speaker are never opened.
 Every action that would touch an app is recorded, not performed. The screen is a synthetic image, never the user's.
-    key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|ptt|close [-v]
+    key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close [-v]
 """
 from __future__ import annotations
 
-import asyncio, base64, io, json, os, shutil, subprocess, sys, tempfile, time
+import asyncio, base64, io, json, os, shutil, subprocess, sys, tempfile, time, wave
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "orchestrator", "src"))
@@ -14,7 +15,7 @@ from voice_os.ipc_client import DaemonClient                     # noqa: E402
 
 BIN = os.path.join(ROOT, "macos-daemon/.build/out/Products/Release/voiceos-daemon")
 WS = os.path.expanduser("~/.voice-os/workspace/e2e")
-DRY = ("jxa.run", "ax.perform", "hid.", "app.", "tts.say", "earcon.play", "hud.update", "cursor.move")
+DRY = ("jxa.run", "ax.perform", "hid.", "app.", "tts.say", "earcon.play", "hud.update", "cursor.move", "live_audio.", "takeover.")
 BUTTONS = {"Save draft": (200, 600, 260, 70), "Export": (560, 600, 260, 70), "Delete account": (900, 600, 300, 70)}
 
 
@@ -47,7 +48,7 @@ def browser_frame() -> dict:
         d.rectangle((80 + i * 240, 6, 310 + i * 240, 40), fill="white" if i == 3 else "#cfd3d8"); d.text((90 + i * 240, 14), t[:24] + "  x", fill="black", font=f)
     d.text((120, 52), "nytimes.com", fill="black", font=f); d.text((380, 180), "The New York Times", fill="black", font=big)
     b = io.BytesIO(); im.save(b, "JPEG", quality=70)
-    return {**synthetic_frame(), "frame_hash": "browser", "jpeg_b64": base64.b64encode(b.getvalue()).decode()}
+    return {**synthetic_frame(), "frame_hash": f"browser{SCENE.get('n', 0)}", "jpeg_b64": base64.b64encode(b.getvalue()).decode()}
 
 
 def browser_scene(front: str) -> dict:
@@ -72,10 +73,16 @@ class Rig:
         self.acts: list = []; self.heard: list = []; self.t0 = time.time()
         real = self.d.call
         frame = synthetic_frame()
+        seen = [""]                                 # like the daemon: an unchanged screen has no pixels unless asked outright
 
         async def call(method, timeout=10.0, **kw):
             if method == "speech.start": kw["mic"] = False
-            if method == "screen.capture_frame": return browser_frame() if SCENE["front"] == "Google Chrome" else dict(frame)
+            if method == "screen.capture_frame":
+                f = browser_frame() if SCENE["front"] == "Google Chrome" else dict(frame)
+                if kw.get("only_if_changed") and f["frame_hash"] == seen[0]:
+                    return {k: v for k, v in f.items() if k != "jpeg_b64"} | {"changed": False}
+                seen[0] = f["frame_hash"]
+                return f
             if method == "world.get_snapshot":
                 return {"seq": 1, "frontmost": {"name": SCENE["front"], "pid": 1}, "window": {"title": SCENE["title"]}, "paused": False,
                         "battery": {"percent": 90, "on_ac": True, "bypass_local_gpu": False}, "tree": SCENE["tree"]}
@@ -84,7 +91,7 @@ class Rig:
                 if "JSON.stringify" in kw["script"]:
                     return {"ok": True, "output": json.dumps([[{"w": 1, "t": i + 1, "title": x[0], "url": x[1], "active": i == len(CHROME) - 1} for i, x in enumerate(CHROME) if x]])}
                 i = int(kw["script"].split("tabs.byId(")[1].split(")")[0]) - 1
-                t, CHROME[i] = CHROME[i], None; self.acts.append((0, "CLOSED", t[0])); return {"ok": True, "output": "ok"}
+                t, CHROME[i] = CHROME[i], None; self.acts.append((round(time.time() - self.t0, 2), "CLOSED", t[0])); return {"ok": True, "output": "ok"}
             if method.startswith(DRY):
                 self.acts.append((round(time.time() - self.t0, 2), method, kw)); return {"ok": True, "output": "(dry)"}
             return await real(method, timeout=timeout, **kw)
@@ -113,7 +120,7 @@ class Rig:
         self.p.terminate(); shutil.rmtree(self.tmp, ignore_errors=True); shutil.rmtree(WS, ignore_errors=True)
 
     def real_acts(self):
-        return [a for a in self.acts if a[1] not in ("hud.update", "earcon.play")]
+        return [a for a in self.acts if a[1] not in ("hud.update", "earcon.play") and not a[1].startswith(("live_audio.", "takeover."))]
 
     def huds(self):
         return [(a[2].get("style"), a[2].get("title"), a[2].get("detail")) for a in self.acts if a[1] == "hud.update"]
@@ -137,53 +144,117 @@ async def handsfree(r: Rig):
             print(f"- {t!r}\n    heard {r.heard}\n    did   {[(a[1], json.dumps(a[2])[:130]) for a in r.real_acts()]}\n    hud   {done[-1] if done else None}  {time.time() - r.t0:.1f}s")
 
 
-PTT = ["click the export button", "how much is the quarterly revenue on this screen", "open Safari", "scroll down", "delete the account", "type hello world",
-       "open New York Times", "go to the Guardian", "open Le Monde", "search Google for the weather in Bandol", "open Chrome", ""]
+TALK = [a for a in sys.argv[2:] if not a.startswith("-")] or ["click the export button", "how much is the quarterly revenue on this screen", "open Safari", "scroll down", "delete the account",
+        "type hello world", "open New York Times", "go to the Guardian", "open Le Monde", "search Google for the weather in Bandol", "open Chrome"]
 
 
-async def ptt(r: Rig):
+class Mic:
+    """A microphone that hears silence until a clip is queued: 40 ms chunks in real time, as the daemon sends them."""
+    def __init__(self, live):
+        self.live, self.speech = live, b""
+        self.task = asyncio.ensure_future(self._run())
+
+    def say(self, text: str) -> None:
+        p = os.path.join(WS, f"m{abs(hash(text))}.wav")
+        os.makedirs(WS, exist_ok=True)
+        subprocess.run(["say", "-v", "Samantha", "--file-format=WAVE", "--data-format=LEI16@16000", "-o", p, text], check=True)
+        with wave.open(p) as w:
+            self.speech += w.readframes(w.getnframes())
+
+    async def _run(self):
+        while True:
+            data, self.speech = self.speech[:1280], self.speech[1280:]
+            self.live.on_mic_chunk({"pcm_b64": base64.b64encode(data.ljust(1280, b"\0")).decode()})
+            await asyncio.sleep(0.04)
+
+
+async def one(r: Rig, mic: Mic, text: str, replies: list, ends: list, answers: list):
     s = r.o.live
-    orig = s._on_message
+    r.acts.clear(); replies.clear(); ends.clear(); answers.clear(); r.t0 = time.time()
+    mic.say(text)
+    print(f"- say {text!r}", flush=True)
+    while mic.speech:
+        await asyncio.sleep(0.1)
+    spoken, first = time.time(), None
+    for _ in range(300):                            # until Gemini says the interaction is over and no tool is running
+        await asyncio.sleep(0.1)
+        if first is None and r.real_acts():
+            first = r.t0 + r.real_acts()[0][0] - spoken
+        if r.o.confirmer.pending:
+            print(f"    asked  {r.o.confirmer.pending_diff.splitlines()[0][:100]!r}")
+            r.o.confirmer.cancel()
+        if ends and ends[-1] - spoken > 1.0 and s.inflight == 0 and s.interaction == "idle" and time.time() - ends[-1] > 1.0:
+            break
+    t = s.task
+    print(f"    heard  {t.utterance if t else None!r}\n    did    {[(a[1], json.dumps(a[2])[:150]) for a in r.real_acts()]}\n"
+          f"    result {answers}\n    said   {''.join(replies)!r}\n    hud    {r.huds()[-1:]}  "
+          + (f"action {first:.1f}s after you stop talking" if first is not None else "no action"), flush=True)
+
+
+async def conversation(r: Rig, lines):
+    s = r.o.live
+    replies: list = []
+    ends: list = []
+    answers: list = []
+    orig, respond = s._on_message, s._respond
+
+    async def seen(fc, payload):
+        answers.append((fc.name, {k: str(v)[:90] for k, v in payload.items() if k in ("ok", "error")}))
+        await respond(fc, payload)
+    s._respond = seen
 
     async def spy(m):
         sc = m.server_content
-        if "-v" in sys.argv and (m.tool_call or m.go_away or (sc and (sc.input_transcription or sc.output_transcription or sc.turn_complete))):
+        if sc and sc.output_transcription and sc.output_transcription.text:
+            replies.append(sc.output_transcription.text)
+        if sc and str(getattr(sc.interaction_status, "name", "")) == "IDLE":
+            ends.append(time.time())
+        if "-v" in sys.argv and (m.tool_call or m.go_away or m.tool_call_cancellation or (sc and (sc.input_transcription or sc.turn_complete or sc.interrupted))):
             print("      <-", "TOOL " + str([(f.name, f.args) for f in m.tool_call.function_calls]) if m.tool_call else "",
-                  f"in={sc.input_transcription.text!r}" if sc and sc.input_transcription else "", f"out={sc.output_transcription.text!r}" if sc and sc.output_transcription else "",
-                  "TURN_COMPLETE" if sc and sc.turn_complete else "", "GO_AWAY" if m.go_away else "")
+                  f"in={sc.input_transcription.text!r}" if sc and sc.input_transcription else "", "INTERRUPTED" if sc and sc.interrupted else "",
+                  f"status={sc.interaction_status}" if sc and sc.turn_complete else "", "CANCEL" if m.tool_call_cancellation else "",
+                  "GO_AWAY" if m.go_away else "", flush=True)
         await orig(m)
-    if getattr(orig, "__name__", "") != "spy": s._on_message = spy
-    for t in PTT:
-        r.acts.clear(); r.t0 = time.time()
-        print(f"- hold+{t!r}", flush=True)
-        await r.real("speech.ptt", down=True)
-        await r.real("speech.feed_file", path=clip(t or "[[slnc 1200]]"), trailing_silence_ms=200, timeout=60)
-        await r.real("speech.ptt", down=False)
-        rel = time.time()
-        for _ in range(80):
-            await asyncio.sleep(0.1)
-            h = r.huds()
-            if h and h[-1][0] in ("done", "error", "confirm"): break
-        if s.task is not None and r.o.confirmer.pending: r.o.confirmer.cancel(); await asyncio.sleep(1.5)
-        print(f"    heard {s.task.utterance if s.task else None!r}\n    did   {[(a[1], json.dumps(a[2])[:150]) for a in r.real_acts()]}\n    hud   {r.huds()[-2:]}  {time.time() - rel:.1f}s after release; open={s.is_open} stats={s.stats}", flush=True)
+    s._on_message = spy
+    s.on_toggle({})
+    for _ in range(100):
+        await asyncio.sleep(0.1)
+        if s.active:
+            break
+    print(f"session on={s.active}", flush=True)
+    mic = Mic(s)
+    try:
+        for before, text in lines:
+            before()
+            await asyncio.sleep(2.5)                # let the video loop show the new scene before speaking
+            await one(r, mic, text, replies, ends, answers)
+    finally:
+        mic.task.cancel()
+        await s.stop_session("end")
+        print(f"stats  {s.stats}")
+
+
+async def talk(r: Rig):
+    await conversation(r, [(lambda: None, t) for t in TALK])
 
 
 CLOSE = [("Google Chrome", t) for t in ("Close the New York Times tab", "close it", "close this", "close New York Times", "close the Gmail tab")] + [("Claude", t) for t in ("Close the New York Times tab", "close New York Times")]
 
 
 async def close(r: Rig):
-    import shutil as _  # noqa: F401
-    global PTT
-    for front, text in CLOSE:
-        SCENE.clear(); SCENE.update(browser_scene(front)); CHROME[:] = list(zip(TABS, URLS)); print(f"\n== {front} in front")
-        PTT = [text]
-        await ptt(r)
+    def scene(front):
+        def reset():                                # a new picture each time, or the model never sees the tabs come back
+            n = SCENE.get("n", 0) + 1
+            SCENE.clear(); SCENE.update(browser_scene(front), n=n); CHROME[:] = list(zip(TABS, URLS))
+            print(f"\n== {front} in front")
+        return reset
+    await conversation(r, [(scene(front), text) for front, text in CLOSE])
 
 
 async def main():
     r = Rig(); await r.up()
     try:
-        await {"handsfree": handsfree, "ptt": ptt, "close": close}[sys.argv[1]](r)
+        await {"handsfree": handsfree, "talk": talk, "close": close}[sys.argv[1]](r)
     finally:
         log = open(os.path.join(r.tmp, "log")).read().splitlines()[-6:]
         await r.down()

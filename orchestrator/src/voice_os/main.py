@@ -220,8 +220,8 @@ class Orchestrator:
             pass
 
     async def _ui(self, title: str, detail: str = "", style: str = "info", earcon: str | None = None) -> None:
-        if not self.daemon or not self.daemon.connected:
-            return
+        if not self.daemon or not self.daemon.connected or self.confirmer.pending:
+            return                      # any other message over a question would disarm it in the daemon
         try:
             await self.daemon.hud(title, detail, style)
             if earcon:
@@ -528,7 +528,7 @@ class Orchestrator:
                 return
         if hands_free:
             opened = re.match(r"(?:open|launch)\s+(.+?)[.?!]*$", u.strip(), re.I)
-            res.message = f"{opened[1]} isn't an installed app or a site I know." if opened else "I don't know that one. Hold the talk key to ask Gemini."
+            res.message = f"{opened[1]} isn't an installed app or a site I know." if opened else "I don't know that one. Double-tap Right Option to talk with Gemini."
             return
         # Cloud planner (legacy text Tier 2)
         if self.tier2 and self.tier2.available():
@@ -647,6 +647,8 @@ class Orchestrator:
     async def abort(self, reason: str = "kill switch") -> None:
         """Host-side emergency stop: no LLM involved. Cancel tasks, kill children, pause."""
         self.paused = True
+        if self.live is not None:
+            self.live.halt()            # before anything yields: a declined question must not let the next queued call start
         self.confirmer.cancel()
         self.drop_prefetch()
         for t in list(self.tasks.values()):
@@ -707,7 +709,7 @@ def build(cfg: Config, daemon: DaemonClient | None, confirm_decider: Callable[[s
 
 
 def build_live(orch: Orchestrator, cfg: Config, connector: Any = None, **manager_kw: Any) -> Any:
-    """Attach the on-demand gemini-4-live tier. Nothing connects until the first push-to-talk press or escalation."""
+    """Attach the gemini-4-live tier. Nothing connects until the session toggle or a typed request that needs the screen."""
     from .brain.phonetic import installed_apps
     from .live.gemini_live_client import GeminiLiveClient, LiveSettings
     from .live.session_manager import LiveSessionManager
@@ -790,7 +792,8 @@ async def run_voice(orch: Orchestrator, cfg: Config) -> None:
 
 async def run_local_voice(orch: Orchestrator, cfg: Config) -> None:
     """Two-tier voice loop. Local: macos-daemon runs FluidAudio (Parakeet TDT + Silero VAD on the Neural Engine) and emits
-    `speech.transcript`. Visual: holding the PTT key streams raw 16 kHz PCM (`audio.ptt_*`) to the on-demand live session."""
+    `speech.transcript`. Conversation: the session toggle starts a Skydive session, which takes the microphone
+    (`live_audio.mic_chunk`, echo-cancelled) until it is toggled off."""
     assert orch.daemon
     d = orch.daemon
 
@@ -809,6 +812,8 @@ async def run_local_voice(orch: Orchestrator, cfg: Config) -> None:
             if orch.cancel_running():
                 orch.note("handsfree", text, why="stopped the running task")
             return
+        if orch.live is not None and orch.live.active:
+            return                                  # the conversation has this sentence; only a confirmation is answered here
         if not is_command(text, orch.tier0, cfg.allowed_apps):
             orch.note("handsfree", text, why="not a command")
             return                                  # conversation, TV, dictation: no sound, no HUD, no model, no network
@@ -825,19 +830,21 @@ async def run_local_voice(orch: Orchestrator, cfg: Config) -> None:
     d.on("user.takeover", orch.on_user_takeover)
     topics = ["system.resumed", "speech.transcript", "speech.error", "confirm.return", "system.aborted", "world.changed",
               "user.takeover"]
-    if orch.live is not None:
-        d.on("audio.ptt_start", orch.live.on_ptt_start)
-        d.on("audio.ptt_chunk", orch.live.on_ptt_chunk)
-        d.on("audio.ptt_end", orch.live.on_ptt_end)
-        topics += ["audio.ptt_start", "audio.ptt_chunk", "audio.ptt_end"]
+    if orch.live is not None:                       # the daemon only claims the toggle chord once someone subscribes to it
+        d.on("session.toggle", orch.live.on_toggle)
+        d.on("live_audio.mic_chunk", orch.live.on_mic_chunk)
+        topics += ["session.toggle", "live_audio.mic_chunk"]
     await d.subscribe(topics)
     sp = cfg.models.get("speech", {})
-    await d.call("speech.configure", ptt_key=sp.get("ptt_key", "right_option"))
+    toggle_key = str(sp.get("toggle_key", "right_option"))
+    await d.call("speech.configure", toggle=str(sp.get("toggle", "both")), toggle_key=toggle_key,
+                 hold_to_talk=bool(sp.get("hold_to_talk", False)))
     orch.drivers.lsp.warm(orch.project_dir)
-    st = await d.call("speech.start", model=str(sp.get("model_version", "v3")), offline=cfg.offline_only, mic=True, timeout=180)
+    await d.call("speech.start", model=str(sp.get("model_version", "v3")), offline=cfg.offline_only, mic=True, timeout=180)
     await d.call("speech.set_vocabulary", terms=[w for ph, _ in orch.tier0.phrases for w in ph.split()])
-    await d.hud("voice-os listening", f"hold {str(st.get('ptt_hotkey', 'right_option')).replace(chr(95), chr(32))} for screen help", "info", 2.0, "LOCAL")
-    print(f"listening (local, {sp.get('model_version', 'v3')} on Neural Engine). Hold {st.get('ptt_hotkey')} for the visual tier. "
+    talk = f"double-tap {toggle_key.replace('_', ' ')} to talk with Gemini" if orch.live is not None else ""
+    await d.hud("voice-os listening", talk, "info", 2.0, "LOCAL")
+    print(f"listening (local, {sp.get('model_version', 'v3')} on Neural Engine). {talk[:1].upper() + talk[1:]}{'. ' if talk else ''}"
           "Ctrl-C to quit.", flush=True)
     await asyncio.Event().wait()
 
@@ -895,7 +902,7 @@ async def run_check(cfg: Config) -> int:
         row("tier-1 llama-server", not cfg.models.get("tier1", {}).get("enable_local_llm", True), "not running")
     from .live.gemini_live_client import GeminiLiveClient, LiveSettings
     cl = GeminiLiveClient(LiveSettings.from_config(cfg.models), offline=cfg.offline_only or os.environ.get("VOICEOS_LOCAL_ONLY") == "1")
-    row("live tier", True, f"{cl.s.model}: " + ("ready (connects on first PTT press)" if cl.available()
+    row("live tier", True, f"{cl.s.model}: " + ("ready (connects when you start a conversation)" if cl.available()
                                                     else "off (local-only or no GEMINI_API_KEY)"))
     await d.call("speech.stop")
     await d.close()

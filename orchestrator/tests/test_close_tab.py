@@ -10,8 +10,8 @@ from voice_os.drivers.tabs import TabError, close_tab
 from voice_os.live.coord_mapper import DisplayGeometry
 
 from fakes import FakeDaemon, frame_meta
-from live_fakes import server, tool_call
-from test_live_session import ptt, rig, spin  # noqa: F401
+from live_fakes import tool_call
+from test_live_session import heard, done, rig, spin, talk  # noqa: F401
 
 NYT = ("The New York Times: Digital Subscriptions", "https://www.nytimes.com/subscription")
 TABS = [[("Inbox (3) - Gmail", "https://mail.google.com/mail/u/0/"), ("new york times - Google Search", "https://www.google.com/search?q=new+york+times"), NYT],
@@ -77,46 +77,13 @@ def test_hands_free_phrases(cfg):
     assert t0.match("close this tab").alias_id == "close_tab"
 
 
-async def test_push_to_talk_closes_it_from_another_app(rig):
-    r = rig(frames=[frame_meta("a")], front="Claude")
+async def test_a_conversation_closes_it_from_another_app(rig):
     chrome = Chrome(front="Claude", frames=[frame_meta("a")])
-    r.orch.daemon = r.mgr.daemon = chrome
-    await ptt(r.mgr)
-    s = r.conn.sessions[0]
-    s.push(server(input_text="Close the New York Times tab."))
-    s.push(tool_call("close_tab", {"name": "New York Times"})); await spin(80)
+    r, s = await talk(rig, daemon=chrome, front="Claude")
+    s.push(heard("Close the New York Times tab."))
+    s.push(tool_call("close_tab", {"name": "New York Times"})); await spin(150)
     assert chrome.closed == [NYT[0]] and r.asked == []
-    s.push(server(output_text="Done.", turn_complete=True)); await spin()
-    assert "Didn't work" not in str(chrome.huds[-1])
-    assert "Digital" not in str([kw for k, kw in s.sent if k == "tool_response"])     # titles are not handed to the model
-    await r.mgr.close("test")
-
-
-async def test_leftover_action_never_runs_under_the_next_press(rig):
-    r = rig(frames=[frame_meta("a")])
-    await ptt(r.mgr)                                              # nothing said, the model guesses
-    s = r.conn.sessions[0]
-    waiting = asyncio.Event()
-
-    async def hold(_):
-        await waiting.wait()
-        await asyncio.sleep(0)
-    r.mgr._sleep = hold
-    s.push(tool_call("press_hotkey", {"keys": "cmd+w"}, id="old")); await spin()
-    await ptt(r.mgr)
-    s.push(server(input_text="Scroll down.")); await spin()
-    waiting.set(); await spin()
-    assert "hid.hotkey" not in r.daemon.names()
-    await r.mgr.close("test")
-
-
-async def test_bringing_chrome_forward_is_not_closing_a_tab(rig):
-    r = rig(frames=[frame_meta("a")], front="Claude")
-    await ptt(r.mgr)
-    s = r.conn.sessions[0]
-    s.push(server(input_text="Close the tab."))
-    s.push(tool_call("press_hotkey", {"keys": "cmd+w"}, id="a")); await spin()
-    s.push(tool_call("open_app", {"app_name": "Google Chrome"}, id="b")); await spin()
-    s.push(server(output_text="Done.", turn_complete=True)); await spin()
-    assert "Didn't work" in str(r.daemon.huds[-1])
-    await r.mgr.close("test")
+    s.push(done()); await spin()
+    assert chrome.huds[-1][1] == "done"
+    assert "Digital" not in str(s.responses())     # tab titles are not handed to the model
+    await r.mgr.stop_session()

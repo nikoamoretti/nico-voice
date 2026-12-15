@@ -67,7 +67,12 @@ class FakeDaemon:
     async def call(self, method, timeout=10.0, **params):
         self.calls.append((method, params))
         if method == "screen.capture_frame":
-            return self.frames.pop(0) if self.frames else frame_meta("same", changed=False)
+            if self.frames:
+                return self.frames.pop(0)
+            m = frame_meta("same", changed=False)
+            if not params.get("only_if_changed"):               # the real daemon sends pixels when asked outright
+                m["jpeg_b64"] = frame_meta("same")["jpeg_b64"]
+            return m
         return {"ok": True, "output": "(dry)", "rung": 1}
 
     async def hud(self, title, detail="", style="info", auto_hide_s=None, badge=None): self.huds.append((title, style, badge, detail))

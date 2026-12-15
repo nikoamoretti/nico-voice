@@ -6,6 +6,7 @@ Every call goes through `Orchestrator.run_step`, i.e. the same PolicyGate + tain
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import shlex
 from dataclasses import dataclass, field
@@ -28,8 +29,9 @@ READ_ONLY_CDP = {"get_title", "get_url", "get_text", "get_html", "read_dom", "qu
 TOOL_SPECS: list[dict[str, Any]] = [
     {"name": "open_app", "description": "Bring an installed macOS app to the front (launches it if needed). Prefer this to clicking the Dock.",
      "properties": {"app_name": {"type": "string"}}, "required": ["app_name"]},
-    {"name": "ax_action", "description": "Press or set a control by its element id from the accessibility snapshot (ids look like e12). "
-     "Prefer this to click_xy whenever the control has an id.",
+    {"name": "list_controls", "description": "The named controls of the window in front, each with an element id (e12) for ax_action.",
+     "properties": {}, "required": []},
+    {"name": "ax_action", "description": "Press or set a control by its element id from list_controls. More precise than click_xy.",
      "properties": {"element_id": {"type": "string"}, "action": {"type": "string", "enum": ["press", "set_value"]},
                     "value": {"type": "string"}}, "required": ["element_id", "action"]},
     {"name": "click_xy", "description": "Click a point on the screenshot you were shown. x,y are 0..1000 (0,0 top-left; 1000,1000 bottom-right). "
@@ -61,7 +63,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
 ]
 
 
-def build_declarations(thinking_level: str = "MINIMAL") -> list[types.FunctionDeclaration]:
+def build_declarations(thinking_level: str = "LOW") -> list[types.FunctionDeclaration]:
     """At MINIMAL thinking tools block; above it they must be NON_BLOCKING (gemini-4-live rule)."""
     behavior = types.Behavior.BLOCKING if thinking_level == "MINIMAL" else types.Behavior.NON_BLOCKING
     out = []
@@ -78,11 +80,12 @@ class ToolResult:
     output: str = ""
     error: str = ""
     mutated: bool = False
+    cap: int = 600
 
     def payload(self) -> dict[str, Any]:
         d: dict[str, Any] = {"ok": self.ok}
         if self.output:
-            d["output"] = self.output[:600]
+            d["output"] = self.output[: self.cap]
         if self.error:
             d["error"] = self.error[:300]
         return d
@@ -101,6 +104,23 @@ class LiveToolRouter:
             self.geometry = g
 
     # -- host-resolved context ---------------------------------------------------------------------
+    async def list_controls(self, task: Any) -> ToolResult:
+        """Read-only, and only when asked for: the screen is already in the video, so no dump travels with every turn."""
+        world = await self._world()
+        if self.orch.gate.is_denied_app((world.get("frontmost") or {}).get("name") or ""):
+            return ToolResult(False, error="this app's controls are not available")
+        rows = []
+        for el in world.get("tree", []) or []:
+            label = str(el.get("label") or "").strip()
+            if label and el.get("enabled", True):
+                rows.append(f"{el.get('id')} {str(el.get('role', '')).removeprefix('AX')} {label[:50]!r}"
+                            + (" (focused)" if el.get("focused") else ""))
+            if len(rows) >= 60:
+                break
+        listing = "; ".join(rows) or "none listed"
+        task.ctx.mark_tainted(listing, "ax_tree")
+        return ToolResult(True, listing, cap=4000)
+
     async def _world(self) -> dict[str, Any]:
         try:
             return await self.orch.world(tree=True)
@@ -134,7 +154,7 @@ class LiveToolRouter:
 
     # -- call -> step ----------------------------------------------------------------------------------
     async def to_step(self, name: str, a: dict[str, Any], call_id: str) -> Step | ToolResult:
-        sid = f"live_{call_id}"[:40]
+        sid = "live_" + hashlib.sha1(call_id.encode()).hexdigest()[:20]     # the model's ids are too long and too alike to cut short
         world = await self._world()
         front = (world.get("frontmost") or {}).get("name") or ""
         title = (world.get("window") or {}).get("title") or ""
@@ -219,6 +239,8 @@ async def execute_tool(router: LiveToolRouter, task: Any, name: str, args: dict[
     """Run one model tool call through the gate. Never raises: the model gets a plain error string it can react to."""
     from ..brain.tier0_aliases import MutationBlocked
     from ..main import Declined, PolicyDenied, StepError
+    if name == "list_controls":
+        return await router.list_controls(task)
     step = await router.to_step(name, args, call_id)
     if isinstance(step, ToolResult):
         return step

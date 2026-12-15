@@ -244,19 +244,21 @@ def rig(cfg, tmp_path, monkeypatch):
         async def fast_sleep(_):
             await asyncio.sleep(0)
 
-        m = build_live(o, cfg, connector=conn, clock=Clock(), sleep=fast_sleep, watchdog_interval=3600)
+        async def never(_):
+            await asyncio.Event().wait()
+
+        m = build_live(o, cfg, connector=conn, clock=Clock(), sleep=fast_sleep, ticker=never)
         m.router.set_geometry(DisplayGeometry(0, 0, 1440, 900, 2.0))
         return type("Rig", (), dict(orch=o, daemon=daemon, mgr=m, conn=conn, asked=asked))
     return make
 
 
 async def press(r, said, name, args):
-    """One real push-to-talk turn with one tool call."""
-    r.mgr.on_ptt_start(); r.mgr.on_ptt_end()
-    await r.mgr.drain()
+    """One real spoken turn with one tool call."""
+    assert await r.mgr.start_session()
     s = r.conn.sessions[0]
-    s.push(server(input_text=said)); s.push(tool_call(name, args, id="p1"))
-    for _ in range(80):
+    s.push(server(input_text=said, status="IN_PROGRESS")); s.push(tool_call(name, args, id="p1"))
+    for _ in range(150):
         await asyncio.sleep(0)
     await r.mgr.close("test")
 

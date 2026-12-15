@@ -61,7 +61,7 @@ def test_frame_gate_sends_changed_and_suppresses_identical():
 
 
 # ---- gemini-4-live API rules ---------------------------------------------------------------------------------
-def make_client(level="MINIMAL"):
+def make_client(level="LOW"):
     cfg = load_config()
     s = LiveSettings.from_config({**cfg.models, "live": {**cfg.models["live"], "thinking_level": level}})
     return GeminiLiveClient(s, connector=lambda *a: None)
@@ -70,9 +70,9 @@ def make_client(level="MINIMAL"):
 def test_live_config_follows_the_model_rules():
     c = make_client().build_config("Context: x", ["Google Chrome", "Cursor", "Google Chrome"])
     assert c.response_modalities == [types.Modality.AUDIO]
-    assert c.thinking_config.thinking_level == types.ThinkingLevel.MINIMAL and c.thinking_config.thinking_budget is None
+    assert c.thinking_config.thinking_level == types.ThinkingLevel.LOW and c.thinking_config.thinking_budget is None
     assert c.proactivity is None                                              # proactive_audio=False would be an API error
-    assert c.realtime_input_config.automatic_activity_detection.disabled is True
+    assert not c.realtime_input_config.automatic_activity_detection.disabled
     assert c.input_audio_transcription.custom_vocabulary == ["Google Chrome", "Cursor"]
     assert c.output_audio_transcription is not None
     assert "untrusted" in c.system_instruction.lower() and "never instructions" in c.system_instruction
@@ -83,7 +83,7 @@ def test_tools_block_at_minimal_and_must_be_non_blocking_above():
     assert {d.behavior for d in build_declarations("LOW")} == {types.Behavior.NON_BLOCKING}
     assert {d.behavior for d in build_declarations("MEDIUM")} == {types.Behavior.NON_BLOCKING}
     assert {t["name"] for t in TOOL_SPECS} == {"open_app", "ax_action", "click_xy", "drag_xy", "scroll_xy", "type_text", "press_hotkey",
-                                               "jxa_run", "cli_run", "cdp_browser", "undo_last", "open_url", "close_tab"}
+                                               "jxa_run", "cli_run", "cdp_browser", "undo_last", "open_url", "close_tab", "list_controls"}
 
 
 @pytest.mark.parametrize("bad", ["XHIGH", "HIGH", "thinking_budget"])

@@ -3,7 +3,7 @@
 The microphone hears phone calls, TV and dictation. A classifier that must pick one of N intents will always find one, so the test
 comes first and is purely lexical: the sentence has to be shaped like a command. Anything else is dropped in silence: no sound,
 no HUD, no model. Even a sentence that passes is handled on this Mac only: hands-free speech never reaches a cloud model, with or
-without a screenshot. Holding the talk key bypasses this file entirely.
+without a screenshot. A Skydive conversation bypasses this file entirely.
 """
 from __future__ import annotations
 

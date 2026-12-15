@@ -30,7 +30,9 @@ speech:
   # Local ASR runs inside macos-daemon: FluidAudio (Parakeet TDT 0.6B v3 + Silero VAD on the Apple Neural Engine).
   engine: "fluidaudio"              # fluidaudio | sherpa (legacy python pipeline)
   model_version: "v3"               # v3 | ultra
-  ptt_key: "right_option"           # hold to talk to the visual tier: right_option | left_option | right_command | right_control | fn
+  toggle: "both"                    # start/end a conversation: double_tap | chord (Control-Option-Space) | both | off
+  toggle_key: "right_option"        # the key to double-tap: right_option | left_option | right_command | right_control | fn
+  hold_to_talk: false
   vocabulary_boost: true            # installed /Applications names + alias words, boosted at decode time on-device
 
 tier1:
@@ -63,15 +65,21 @@ tier2:
   ttft_budget_ms: 750
 
 live:
-  # Tier 2: on-demand push-to-talk visual fallback. No connection until the first PTT press / escalation.
+  # Skydive: a continuous voice conversation with the screen. Starts on the session toggle (double-tap Right Option), and
+  # nothing connects before that except a typed request that needs the screen.
   model: "gemini-4-live"            # override with VOICE_OS_LIVE_MODEL
-  thinking_level: "MINIMAL"         # MINIMAL | LOW | MEDIUM  (never a thinking_budget, never XHIGH)
-  idle_seconds: 60                  # close the session after this long with no PTT audio and no tool in flight
-  max_session_seconds: 480
+  thinking_level: "LOW"             # MINIMAL | LOW | MEDIUM  (never a thinking_budget, never XHIGH)
+  voice_name: "Aoede"
+  voice_replies: true               # false: HUD and earcons only
+  media_resolution: "MEDIUM"        # LOW | MEDIUM | HIGH
+  video_fps: 1.0                    # at most one frame a second, and none while the screen is still
+  post_action_settle_ms: 400        # look again this long after an action, and once more 350 ms later if nothing moved
+  silence_duration_ms: 600          # the pause that ends your sentence
+  inactivity_close_seconds: 90      # no microphone audio at all (the server gives up at 120)
+  quiet_close_seconds: 300          # nobody has said or done anything: end the session, it costs money while open
+  max_session_seconds: 3600
   frame_max_width: 1280
   jpeg_quality: 70
-  post_action_delay_ms: 150
-  voice_replies: false              # silent by default: earcons + HUD; true speaks the model's short reply
   api_version: "v1beta"             # verified 2026-12-15: v1 (SDK default) gives HTTP 404 for Live; v1beta connects
   key_envs: ["GEMINI_LIVE_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"]
 
