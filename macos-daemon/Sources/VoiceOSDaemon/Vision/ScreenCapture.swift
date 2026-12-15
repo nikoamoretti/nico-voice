@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 /// One-shot screen frames for the visual Tier-2 session. Never a stream: every call is a single JPEG,
 /// and with `only_if_changed` an unchanged screen costs no upload (tile hashes decide).
 final class ScreenCapture: @unchecked Sendable {
+    private static let requestedOnce = Locked<Bool>(false)
     private struct Last { var hashes: [UInt64] = []; var size = CGSize.zero }
     private let last = Locked<Last>(Last())
 
@@ -26,6 +27,7 @@ final class ScreenCapture: @unchecked Sendable {
     func capture(maxWidth: Int, quality: Double, onlyIfChanged: Bool, minDirtyTiles: Int) async throws -> JObj {
         let t0 = nowMs()
         guard CGPreflightScreenCaptureAccess() else {
+            if !Self.requestedOnce.with({ r -> Bool in let was = r; r = true; return was }) { _ = CGRequestScreenCaptureAccess() }   // lists the daemon in Settings and prompts once
             throw RPCError.denied("screen recording permission not granted (System Settings > Privacy > Screen Recording)")
         }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
