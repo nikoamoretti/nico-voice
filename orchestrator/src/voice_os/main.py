@@ -172,10 +172,11 @@ class Orchestrator:
     def __init__(self, cfg: Config, daemon: DaemonClient | None, drivers: Drivers, gate: PolicyGate,
                  snapshots: SnapshotManager, tier0: Tier0, tier1: Tier1Router | None, tier2: Tier2Client | None,
                  tier3: Tier3 | None, traces: TraceStore | None, confirmer: Confirmer,
-                 project_dir: str = "~/voice-os", concurrency: int = 4):
+                 project_dir: str = "~/voice-os", concurrency: int = 4, supervised: bool = False):
         self.cfg, self.daemon, self.drivers, self.gate, self.snapshots = cfg, daemon, drivers, gate, snapshots
         self.tier0, self.tier1, self.tier2, self.tier3, self.traces, self.confirmer = tier0, tier1, tier2, tier3, traces, confirmer
         self.project_dir = expand(project_dir)
+        self.supervised = supervised          # a person is at this Mac driving the session; only the CLI entry points say so
         self.sem = asyncio.Semaphore(concurrency)
         self.tasks: dict[str, asyncio.Task[RunResult]] = {}
         self.paused = False
@@ -192,6 +193,11 @@ class Orchestrator:
             for dag in traces.load_compiled():
                 if not dag.needs_resolution:
                     tier0.add_compiled(dag.intent_key, dag.trigger_template, dag.steps, dag.read_only)
+
+    def new_task(self, task_id: str, utterance: str) -> "TaskRun":
+        task = TaskRun(task_id, utterance)
+        task.ctx.interactive = self.supervised and self.gate.interactive_mode
+        return task
 
     # -- world state ------------------------------------------------------------------------------
     async def world(self, tree: bool = False) -> dict[str, Any]:
@@ -263,12 +269,18 @@ class Orchestrator:
             except SnapshotTooLarge as e:
                 decision = Decision(Verdict.CONFIRM, 2, decision.reasons + [str(e)], diff=decision.diff or self.gate.describe(action))
         if decision.verdict == Verdict.CONFIRM:
+            approved_snapshot = sorted(set(decision.snapshot_paths))
             task.confirmations += 1
             if not await self.confirmer.ask(decision.diff + "\n" + "\n".join("- " + r for r in decision.reasons), plain_action(action)):
                 self.metrics["declined"] += 1
                 task.declined = True
                 raise Declined("declined by user: " + "; ".join(decision.reasons)[:200])
             self.metrics["confirmed"] += 1
+            if approved_snapshot:
+                try:
+                    self.snapshots.snapshot(task.id, approved_snapshot)
+                except SnapshotTooLarge:
+                    pass                      # they have already said yes to losing it
         if decision.tier > 0 and _pre_eou.get():
             self.metrics["mutating_executed_pre_eou"] += 1
 
@@ -300,12 +312,12 @@ class Orchestrator:
         if k == "ax":
             if not self.daemon:
                 raise StepError("daemon not connected")
-            params = {kk: vv for kk, vv in a.args.items() if kk != "label"}
+            params = {kk: vv for kk, vv in a.args.items() if kk not in ("label", "window_title")}
             return await self.daemon.call("ax.perform", op=a.op, **params)
         if k == "hid":
             if not self.daemon:
                 raise StepError("daemon not connected")
-            host_only = {"target_label", "window_title", "app"}
+            host_only = {"target_label", "window_title", "focused_button", "app"}
             return await self.daemon.call(f"hid.{a.op}", **{kk: vv for kk, vv in a.args.items() if kk not in host_only})
         if k == "app":
             if not self.daemon:
@@ -374,7 +386,7 @@ class Orchestrator:
         if any(getattr(st, "driver", None) == "builtin" and st.op not in SPECULATIVE_BUILTINS for st in m.steps):
             return
         self.metrics["prefetch_started"] += 1
-        task = TaskRun(f"pre-{uuid.uuid4().hex[:6]}", text)
+        task = self.new_task(f"pre-{uuid.uuid4().hex[:6]}", text)
 
         async def go() -> DAGResult:
             tok = _pre_eou.set(True)
@@ -399,7 +411,7 @@ class Orchestrator:
 
     # -- main entry -------------------------------------------------------------------------------
     async def handle(self, utterance: str, source: str = "voice") -> RunResult:
-        task = TaskRun(uuid.uuid4().hex[:8], utterance)
+        task = self.new_task(uuid.uuid4().hex[:8], utterance)
         task.source = source
         t0 = time.perf_counter()
         res = RunResult(task.id, utterance, False)
@@ -674,7 +686,8 @@ def _ref_ids(step: Step) -> set[str]:
 
 # --------------------------------------------------------------------------------------------------
 def build(cfg: Config, daemon: DaemonClient | None, confirm_decider: Callable[[str], Awaitable[bool]] | None = None,
-          use_llama: bool = True, traces_path: str = "~/.voice-os/trajectories.db", snapshot_dir: str | None = None) -> Orchestrator:
+          use_llama: bool = True, traces_path: str = "~/.voice-os/trajectories.db", snapshot_dir: str | None = None,
+          supervised: bool = False) -> Orchestrator:
     tier0 = Tier0(cfg.aliases)
     drivers = Drivers(CLIDriver(deny_paths=cfg.denied_paths), CDPDriver(), LSPDriver(), daemon)
     gate = PolicyGate(cfg)
@@ -683,7 +696,8 @@ def build(cfg: Config, daemon: DaemonClient | None, confirm_decider: Callable[[s
     t1 = Tier1Router(cfg.models, tier0, cfg.tau, allowed_apps=cfg.allowed_apps) if use_llama else None
     t2 = Tier2Client(cfg.models, offline=cfg.offline_only)
     confirmer = Confirmer(daemon, cfg.safety.get("confirm_phrases", ["confirm"]), decider=confirm_decider)
-    return Orchestrator(cfg, daemon, drivers, gate, snaps, tier0, t1, t2, Tier3(t2), TraceStore(traces_path), confirmer)
+    return Orchestrator(cfg, daemon, drivers, gate, snaps, tier0, t1, t2, Tier3(t2), TraceStore(traces_path), confirmer,
+                        supervised=supervised)
 
 
 def build_live(orch: Orchestrator, cfg: Config, connector: Any = None, **manager_kw: Any) -> Any:
@@ -899,7 +913,9 @@ async def amain(args: argparse.Namespace) -> int:
         line = await asyncio.get_running_loop().run_in_executor(None, sys.stdin.readline)
         return line.strip().lower() == "confirm"
 
-    orch = build(cfg, daemon, confirm_decider=None if (daemon and args.cmd == "run" and not args.text) else stdin_confirm)
+    # `run` and `say` are a person at this Mac: the one place a session counts as watched (see PolicyGate).
+    orch = build(cfg, daemon, confirm_decider=None if (daemon and args.cmd == "run" and not args.text) else stdin_confirm,
+                 supervised=True)
     if os.environ.get("VOICEOS_LOCAL_ONLY") != "1" and cfg.flags.get("enable_live_tier", True):
         build_live(orch, cfg)
     orch.activity_log = expand("~/.voice-os/activity.log")

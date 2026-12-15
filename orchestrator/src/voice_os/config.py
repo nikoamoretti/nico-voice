@@ -44,6 +44,19 @@ class Config:
         return list(self.permissions.get("allowed_apps", []))
 
     @property
+    def denied_apps(self) -> list[str]:
+        return list(self.permissions.get("denied_apps") or [])
+
+    @property
+    def denied_bundle_ids(self) -> list[str]:
+        return list(self.permissions.get("denied_bundle_ids") or [])
+
+    @property
+    def policy_mode(self) -> str:
+        """"interactive" only when the file says so and names the apps to keep out; anything else is strict."""
+        return "interactive" if self.permissions.get("policy_mode") == "interactive" and self.denied_apps else "strict"
+
+    @property
     def allowed_paths(self) -> list[str]:
         return [expand(p) for p in self.permissions.get("allowed_paths", [])]
 

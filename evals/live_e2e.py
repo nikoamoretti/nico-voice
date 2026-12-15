@@ -91,7 +91,8 @@ class Rig:
         self.d.call = call
         self.real = real
         cfg = load_config()
-        self.o = M.build(cfg, self.d, traces_path=os.path.join(self.tmp, "t.db"), snapshot_dir=os.path.join(self.tmp, "s"))
+        self.o = M.build(cfg, self.d, traces_path=os.path.join(self.tmp, "t.db"), snapshot_dir=os.path.join(self.tmp, "s"),
+                         supervised=True)     # the real audio path is a watched session
         rc = self.o.drivers.cli.run
 
         async def cli(argv, *a, **k):

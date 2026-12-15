@@ -87,8 +87,17 @@ final class ActionExecutor: @unchecked Sendable {
         for m in Self.appRegex.matches(in: source, range: NSRange(location: 0, length: ns.length)) {
             let r = m.range(at: 1).location != NSNotFound ? m.range(at: 1) : m.range(at: 2)
             let name = ns.substring(with: r)
-            if name != "System Events" && !perms.isAppAllowed(name) { throw RPCError.denied("app '\(name)' is not in allowed_apps") }
+            if name != "System Events" && !perms.isAppAllowed(name) { throw RPCError.denied(refusal(name)) }
         }
+        if let name = perms.deniedAppMentioned(source) { throw RPCError.denied(refusal(name)) }
+        // System Events typing or clicking is native input by another door: same refusals (password fields, denied apps).
+        if source.contains("System Events"), ["keystroke", "keyCode", "key code", "click", "AXPress", "perform("].contains(where: source.contains) {
+            try checkTyping()
+        }
+    }
+
+    private func refusal(_ name: String) -> String {
+        perms.isAppDenied(name) ? "app '\(name)' is in denied_apps" : "app '\(name)' is not in allowed_apps"
     }
 
     func runJXA(_ source: String, isolated: Bool, timeoutMs: Int) async throws -> JObj {
@@ -137,7 +146,7 @@ final class ActionExecutor: @unchecked Sendable {
         guard let app = NSRunningApplication(processIdentifier: pid), let name = app.localizedName else {
             throw RPCError.failed("process \(pid) is gone")
         }
-        guard perms.isAppAllowed(name) else { throw RPCError.denied("app '\(name)' is not in allowed_apps") }
+        guard perms.isAppAllowed(app) else { throw RPCError.denied(refusal(name)) }
     }
 
     func axPerform(_ p: JObj) async throws -> JObj {
@@ -224,7 +233,9 @@ final class ActionExecutor: @unchecked Sendable {
             throw RPCError.failed("SkyLight posting is gated on and intentionally not wired; use Rung 1/2")
         }
         let appName = p.string("app")
-        if let appName, !perms.isAppAllowed(appName) { throw RPCError.denied("app '\(appName)' is not in allowed_apps") }
+        if let appName, !perms.isAppAllowed(appName) { throw RPCError.denied(refusal(appName)) }
+        if sub == "key" { try checkTyping() }                // the same refusals as hid.type and hid.hotkey
+        if sub == "click", let x = p.double("x"), let y = p.double("y") { try checkTarget(CGPoint(x: x, y: y)) }
         let cursor = onCursor
         return try await submit {
             switch sub {

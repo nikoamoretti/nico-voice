@@ -272,8 +272,7 @@ class LiveSessionManager:
                 await self.close("error")
 
     async def _begin_task(self, utterance: str = "") -> None:
-        from ..main import TaskRun
-        self.task = TaskRun(uuid.uuid4().hex[:8], utterance)
+        self.task = self.orch.new_task(uuid.uuid4().hex[:8], utterance)
         self._utter, self._reply, self._turn_calls, self._did, self._last_tool = [], [], 0, [], ""
 
     async def _ptt_start(self) -> None:

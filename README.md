@@ -54,9 +54,14 @@ every 3 s and installs the kill switch the moment you toggle it, with no restart
 * **Tier 0** reversible/read-only runs immediately. **Tier 1** file mutations run after an APFS `cp -cR` snapshot in
   `~/.voice-os/snapshots/<task>`; say **"undo last"** to restore. **Tier 2** (irreversible, outbound, destructive) hard-pauses
   until you say **"confirm"** or press Return.
-* **Taint tracking**: anything read from a web page, file or the screen is untrusted. Model-written arguments that came from it can
-  never reach a sink (network, mail, clipboard write, `git push`, `rm`…) without confirmation; the gate fails closed.
-* Allow-lists live in `config/permissions.yaml` (apps, paths, domains). `~/.ssh`, keychains, browser profiles, `.env` and the daemon socket are always denied.
+* **Two modes** (`policy_mode` in `config/permissions.yaml`). In a session you are driving (`run`, `say`) under `interactive`, any
+  app except password managers can be controlled, what is on your screen is not treated as hostile, and web addresses open.
+  Payments, sends, deletes, `rm`, network and unrecognised commands, and most model-written scripts still ask. Set `strict` to go
+  back to the app allow-list with everything on screen untrusted; unattended runs are always strict.
+* **Taint tracking**: anything a tool reads from a web page or file (in strict mode, the screen too) is untrusted. Model-written
+  arguments that came from it can never reach a sink (network, mail, clipboard write, `git push`, `rm`…) without confirmation.
+* Allow-lists and deny-lists live in `config/permissions.yaml`. `~/.ssh`, keychains, browser profiles, `.env`, the daemon socket
+  and password managers are denied in both modes.
 * The daemon socket is `0600` in a `0700` directory, JSON-RPC over a Unix socket only. There is no TCP or WebSocket server.
 * Chrome runs from an isolated profile (`~/.voice-os/chrome-profile`) over a pipe; your normal Chrome is never touched.
 * Silent by default (earcons + HUD); speech only to disambiguate or confirm.

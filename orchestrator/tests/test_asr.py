@@ -32,7 +32,10 @@ async def test_deepgram_stream_and_keyterm_refresh_reconnects_at_utterance_bound
     sent, opened = [], []
     class WS:
         def __init__(self, url): self.url, self.q = url, asyncio.Queue(); opened.append(url)
-        async def send(self, m): sent.append(m)
+        async def send(self, m):
+            sent.append(m)
+            if "Finalize" in str(m):       # Deepgram answers it at once; without a reply the test sat out the 1.5 s timeout
+                self.q.put_nowait(json.dumps({"type": "Results", "is_final": True, "from_finalize": True, "channel": {"alternatives": [{}]}}))
         async def close(self): pass
         def __aiter__(self): return self
         async def __anext__(self):
@@ -90,11 +93,19 @@ def _speech(tmp_path, text):
 needs_models = pytest.mark.skipif(not os.path.exists(expand("~/.voice-os/models/silero_vad.onnx")), reason="run scripts/bootstrap.sh")
 
 
+@pytest.fixture(scope="module")
+def recognizer(cfg):
+    """The offline model takes over a second to load: once for the file, with a fresh stream per test."""
+    asr = SherpaASR(cfg.models["asr"]["offline"]["dir"])
+    asyncio.run(asr.start())
+    return asr
+
+
 @needs_models
-async def test_vad_and_streaming_asr_on_real_speech(cfg, tmp_path):
+async def test_vad_and_streaming_asr_on_real_speech(cfg, tmp_path, recognizer):
     x = np.concatenate([np.zeros(8000, np.int16), _speech(tmp_path, "what is the battery level"), np.zeros(16000 * 2, np.int16)])
     vad = SileroVAD(cfg.model_path("vad"))
-    asr = SherpaASR(cfg.models["asr"]["offline"]["dir"]); await asr.start()
+    asr = recognizer; asr.reset()
     eou = EOUDetector(vad, 350, 1200)
     probs, final, kinds = [], "", []
     for i in range(0, len(x) - 511, 512):
@@ -111,10 +122,10 @@ async def test_vad_and_streaming_asr_on_real_speech(cfg, tmp_path):
 
 
 @needs_models
-async def test_eou_waits_through_an_unfinished_sentence(cfg, tmp_path):
+async def test_eou_waits_through_an_unfinished_sentence(cfg, tmp_path, recognizer):
     x = np.concatenate([np.zeros(8000, np.int16), _speech(tmp_path, "open the"), np.zeros(16000 * 3, np.int16)])
     vad = SileroVAD(cfg.model_path("vad"))
-    asr = SherpaASR(cfg.models["asr"]["offline"]["dir"]); await asr.start()
+    asr = recognizer; asr.reset()
     eou = EOUDetector(vad, 350, 1200)
     when = None
     for i in range(0, len(x) - 511, 512):

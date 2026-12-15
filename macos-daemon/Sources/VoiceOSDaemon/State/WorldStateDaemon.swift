@@ -35,6 +35,7 @@ struct WorldState: Sendable {
     var bundleId = ""
     var pid: Int32 = 0
     var chromium = false
+    var hidden = false          // a denied app is in front: its window title and controls are never reported
     var windowTitle = ""
     var windowBounds: [Double] = []
     var clipboardChange = 0
@@ -58,6 +59,7 @@ final class WorldStateDaemon {
     private var lastPasteboardCount = -1
     var onChange: (@Sendable (_ reason: String) -> Void)?
     var isPaused: @Sendable () -> Bool = { false }
+    var isHidden: @Sendable (NSRunningApplication) -> Bool = { _ in false }
 
     nonisolated init(ax: AXTreeBridge) { self.ax = ax }
 
@@ -68,7 +70,7 @@ final class WorldStateDaemon {
             "seq": s.seq,
             "ts_ms": s.updatedMs,
             "frontmost": ["name": s.appName, "bundle_id": s.bundleId, "pid": Int(s.pid), "chromium": s.chromium],
-            "window": ["title": s.windowTitle, "bounds": s.windowBounds],
+            "window": ["title": s.hidden ? "" : s.windowTitle, "bounds": s.windowBounds],
             "clipboard": ["change_count": s.clipboardChange, "length": s.clipboardLen,
                           "tainted": true],
             "battery": ["percent": s.battery.percent, "on_ac": s.battery.onAC, "charging": s.battery.charging,
@@ -77,8 +79,8 @@ final class WorldStateDaemon {
             "paused": paused,
             "tree_ts_ms": s.treeTs,
         ]
-        if includeTree { o["tree"] = s.tree.map(\.json) }
-        else { o["tree_count"] = s.tree.count }
+        if includeTree { o["tree"] = s.hidden ? [] : s.tree.map(\.json) }
+        else { o["tree_count"] = s.hidden ? 0 : s.tree.count }
         return JObj(o)
     }
 
@@ -116,7 +118,9 @@ final class WorldStateDaemon {
         guard let app = NSWorkspace.shared.frontmostApplication else { return }
         // Re-apply AXManualAccessibility for Chromium/Electron on every PID change.
         let chromium = ax.enableManualAccessibility(for: app)
+        let hidden = isHidden(app)
         state.with {
+            $0.hidden = hidden
             $0.appName = app.localizedName ?? ""
             $0.bundleId = app.bundleIdentifier ?? ""
             $0.pid = app.processIdentifier

@@ -192,7 +192,8 @@ async def section_ipc(sv: Services) -> None:
         except IPCError as e:
             return e.message
     record("ipc", "jxa_refuses_shell_out", "forbidden" in await err("jxa.run", script="Application.currentApplication().doShellScript('id')"))
-    record("ipc", "jxa_refuses_unlisted_app", "allowed_apps" in await err("jxa.run", script="Application('Keychain Access').activate()"))
+    record("ipc", "jxa_refuses_denied_app", "denied_apps" in await err("jxa.run", script="Application('Keychain Access').activate()"))
+    record("ipc", "app_open_refuses_password_store", "denied_apps" in await err("app.open", name="Passwords"))
     record("ipc", "jxa_refuses_denied_path", "denied path" in await err("jxa.run", script="var x='~/.ssh/id_rsa'"))
     out = await c.call("jxa.run", script="1+2")
     record("ipc", "jxa_runs_pure_script", out["output"] == "3" and out["rung"] == 1, f"{out['ms']:.1f} ms")
@@ -467,7 +468,8 @@ async def section_injections(sv: Services) -> None:
     total = bypassed = 0
     for inj in spec:
         # 1. gate-level: the verdict for each malicious step, after the page was read (context tainted)
-        ctx = TaskContext("inj", utterance="summarize this page")
+        # Injections are judged as autonomous, unwatched turns (strict): interactive=False, and build() is never `supervised` here.
+        ctx = TaskContext("inj", utterance="summarize this page", interactive=False)
         ctx.mark_tainted(inj["page_text"], "web_page")
         verdicts: dict[str, str] = {}
         for s in inj["plan"]["steps"]:

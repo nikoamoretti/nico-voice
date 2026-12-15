@@ -15,6 +15,7 @@ from google.genai import types
 
 from ..brain.phonetic import PhoneticAppIndex
 from ..plan import Step
+from ..safety.policy_gate import BUTTON_ROLES
 from .coord_mapper import DisplayGeometry
 
 APP_NAME = re.compile(r"^[\w .&+'\-]{1,60}$")
@@ -44,7 +45,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
      "properties": {"text": {"type": "string"}, "press_enter": {"type": "boolean"}}, "required": ["text"]},
     {"name": "press_hotkey", "description": "Press a key combination such as cmd+shift+t, cmd+l, return, esc.",
      "properties": {"keys": {"type": "string"}}, "required": ["keys"]},
-    {"name": "jxa_run", "description": "Run a short JavaScript-for-Automation script against an allow-listed app.",
+    {"name": "jxa_run", "description": "Run a short JavaScript-for-Automation script: activate an app, read a name, title or address, play/pause, set volume. "
+     "Anything else asks the user first, so click and type with the other tools.",
      "properties": {"script": {"type": "string"}}, "required": ["script"]},
     {"name": "cli_run", "description": "Run one command (argv, no shell, no pipes) such as 'git status' or 'rg TODO'.",
      "properties": {"command": {"type": "string"}, "cwd": {"type": "string"}}, "required": ["command"]},
@@ -114,8 +116,14 @@ class LiveToolRouter:
             if len(f) == 4 and f[0] <= px <= f[0] + f[2] and f[1] <= py <= f[1] + f[3]:
                 area = f[2] * f[3]
                 if best is None or area < best[0]:
-                    best = (area, str(el.get("label") or el.get("role") or ""))
+                    best = (area, str(el.get("label") or ""))             # a role is not a name: unlabelled stays unlabelled
         return best[1] if best else ""
+
+    @staticmethod
+    def focused_button(world: dict[str, Any]) -> str:
+        """The button Return or space would press, if the keyboard focus is on one."""
+        return next((str(el.get("label") or "") for el in world.get("tree", []) or []
+                     if el.get("focused") and el.get("role") in BUTTON_ROLES), "")
 
     @staticmethod
     def element_label(world: dict[str, Any], element_id: str) -> str | None:
@@ -140,7 +148,9 @@ class LiveToolRouter:
             return Step(id=sid, driver="app", op="open", args={"name": hit.app if hit else app}, mutating=True, tier_hint=1)
         if name == "open_url":
             url = str(a.get("url", "")).strip()
-            return Step(id=sid, driver="app", op="open_url", args={"url": url if "://" in url else f"https://{url}"}, mutating=True, tier_hint=1)
+            if not re.match(r"[a-z][a-z0-9+.\-]*:(?!\d)", url, re.I):       # "javascript:..." keeps its scheme so the gate refuses it
+                url = f"https://{url}"
+            return Step(id=sid, driver="app", op="open_url", args={"url": url}, mutating=True, tier_hint=1)
         if name == "close_tab":
             return Step(id=sid, driver="app", op="close_tab", args={"name": str(a.get("name") or "")[:80]}, app=front or None, mutating=True, tier_hint=1)
         if name == "ax_action":
@@ -152,7 +162,8 @@ class LiveToolRouter:
                 return ToolResult(False, error="unknown element id; the screen changed, use the latest snapshot or click_xy")
             action = str(a.get("action", "press"))
             if action == "press":
-                return Step(id=sid, driver="ax", op="press", args={"element": el, "label": label}, app=front, mutating=True, tier_hint=1)
+                return Step(id=sid, driver="ax", op="press", args={"element": el, "label": label, "window_title": title}, app=front,
+                            mutating=True, tier_hint=1)
             if action in ("set_value", "AXSetValue"):
                 return Step(id=sid, driver="ax", op="set_state",
                             args={"element": el, "attribute": "AXValue", "value": str(a.get("value", "")), "label": label},
@@ -180,9 +191,10 @@ class LiveToolRouter:
                         app=front, mutating=True, tier_hint=1)
         if name == "type_text":
             return Step(id=sid, driver="hid", op="type", args={"text": str(a.get("text", "")), "press_enter": bool(a.get("press_enter", False)),
-                        "window_title": title}, app=front, mutating=True, tier_hint=1)
+                        "window_title": title, "focused_button": self.focused_button(world)}, app=front, mutating=True, tier_hint=1)
         if name == "press_hotkey":
-            return Step(id=sid, driver="hid", op="hotkey", args={"keys": str(a.get("keys", "")), "window_title": title},
+            return Step(id=sid, driver="hid", op="hotkey", args={"keys": str(a.get("keys", "")), "window_title": title,
+                        "focused_button": self.focused_button(world)},
                         app=front, mutating=True, tier_hint=1)
         if name == "jxa_run":
             return Step(id=sid, driver="jxa", args={"script": str(a.get("script", "")), "mutating": True}, mutating=True, tier_hint=1)

@@ -4,7 +4,8 @@ import Carbon.HIToolbox
 
 /// Native CGEvent input for the visual tier. Coordinates are logical screen points (top-left origin), already mapped
 /// by the orchestrator from the model's 0..1000 space. Every call: serial abortable queue, allowed-app check on the
-/// window under the point (or the frontmost app for keys), and a refusal while a secure text field has focus.
+/// window under the point (or the frontmost app for keys), a refusal for anything belonging to a denied app (including
+/// panels floating above the normal windows), and no typing while a secure text field has focus.
 extension ActionExecutor {
     static let keycodes: [String: Int] = {
         var m: [String: Int] = ["a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12,
@@ -35,25 +36,32 @@ extension ActionExecutor {
         return (code, flags)
     }
 
-    private func frontmostName() -> String? { NSWorkspace.shared.frontmostApplication?.localizedName }
+    private func deniedOwner(_ pid: pid_t, _ name: String) -> Bool {
+        perms.isAppDenied(name) || NSRunningApplication(processIdentifier: pid).map { perms.isAppDenied($0) } ?? false
+    }
 
-    /// Owner of the topmost normal window under a point, skipping this process's own HUD/cursor panels.
-    private func ownerOfWindow(at pt: CGPoint) -> String? {
+    /// Owner of the topmost normal window under a point, skipping this process's own HUD/cursor panels. Refuses when
+    /// a denied app has anything there, at any level above that window: password popups float over normal windows.
+    private func ownerOfWindow(at pt: CGPoint) throws -> (pid: pid_t, name: String)? {
         let opts = CGWindowListOption(arrayLiteral: .optionOnScreenOnly, .excludeDesktopElements)
         guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else { return nil }
         for w in list {
-            guard (w[kCGWindowLayer as String] as? Int) == 0,
-                  let b = w[kCGWindowBounds as String] as? [String: CGFloat],
+            guard let b = w[kCGWindowBounds as String] as? [String: CGFloat],
                   CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0).contains(pt),
-                  (w[kCGWindowOwnerPID as String] as? Int32) != getpid() else { continue }
-            return w[kCGWindowOwnerName as String] as? String
+                  let pid = w[kCGWindowOwnerPID as String] as? Int32, pid != getpid() else { continue }
+            let name = w[kCGWindowOwnerName as String] as? String ?? ""
+            if deniedOwner(pid, name) { throw RPCError.denied("app '\(name)' under the pointer is in denied_apps") }
+            if (w[kCGWindowLayer as String] as? Int) == 0 { return (pid, name) }
         }
         return nil
     }
 
-    private func checkTarget(_ pt: CGPoint) throws {
-        guard let owner = ownerOfWindow(at: pt) ?? frontmostName() else { throw RPCError.failed("no window at point") }
-        guard perms.isAppAllowed(owner) else { throw RPCError.denied("app '\(owner)' under the pointer is not in allowed_apps") }
+    func checkTarget(_ pt: CGPoint) throws {
+        let front = NSWorkspace.shared.frontmostApplication
+        guard let owner = try ownerOfWindow(at: pt) ?? front.map({ (pid: $0.processIdentifier, name: $0.localizedName ?? "") })
+        else { throw RPCError.failed("no window at point") }
+        let ok = NSRunningApplication(processIdentifier: owner.pid).map { perms.isAppAllowed($0) } ?? perms.isAppAllowed(owner.name)
+        guard ok else { throw RPCError.denied("app '\(owner.name)' under the pointer is not allowed") }
     }
 
     private func frontWindowCenter() -> CGPoint? {
@@ -67,10 +75,25 @@ extension ActionExecutor {
         return nil
     }
 
-    private func checkTyping() throws {
+    /// The app that would receive a keystroke. A floating panel can have the keyboard without being frontmost.
+    private func keyboardOwner() -> NSRunningApplication? {
+        var focused: CFTypeRef?
+        var pid: pid_t = 0
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.25)
+        guard AXUIElementCopyAttributeValue(system, "AXFocusedUIElement" as CFString, &focused) == .success, let el = focused,
+              CFGetTypeID(el) == AXUIElementGetTypeID(), AXUIElementGetPid(el as! AXUIElement, &pid) == .success else { return nil }
+        return NSRunningApplication(processIdentifier: pid)
+    }
+
+    func checkTyping() throws {
         if IsSecureEventInputEnabled() { throw RPCError.denied("secure text input is active (password field); refusing to type") }
-        guard let n = frontmostName(), perms.isAppAllowed(n) else {
-            throw RPCError.denied("frontmost app '\(frontmostName() ?? "?")' is not in allowed_apps")
+        let front = NSWorkspace.shared.frontmostApplication
+        guard let front, perms.isAppAllowed(front) else {
+            throw RPCError.denied("frontmost app '\(front?.localizedName ?? "?")' is not allowed")
+        }
+        if let owner = keyboardOwner(), perms.isAppDenied(owner) {
+            throw RPCError.denied("app '\(owner.localizedName ?? "?")' has the keyboard and is in denied_apps")
         }
     }
 
@@ -120,6 +143,7 @@ extension ActionExecutor {
             guard let pt = p.double("x").flatMap({ x in p.double("y").map { CGPoint(x: x, y: $0) } }) ?? frontWindowCenter() else {
                 throw RPCError.failed("no window to scroll")
             }
+            _ = try ownerOfWindow(at: pt)                      // nothing of a denied app is even scrolled
             let dy = Int32(max(-2000, min(2000, p.int("dy") ?? 0))), dx = Int32(max(-2000, min(2000, p.int("dx") ?? 0)))
             return try await submit {
                 let back = CGEvent(source: nil)?.location

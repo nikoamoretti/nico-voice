@@ -35,7 +35,10 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 
 ## Security (enforced in host code, outside any LLM)
 - IPC: Unix socket `~/Library/Application Support/VoiceOS/daemon.sock`, mode 0600, newline-delimited JSON-RPC 2.0. No TCP or WebSocket server is ever bound. The only loopback port is the Tier-1 llama-server on 127.0.0.1:8089 (a client of it, not ours to expose) and CDP in the isolated profile.
-- `config/permissions.yaml`: `allowed_apps`, `allowed_paths`, `denied_paths` (`~/.ssh`, `~/.aws`, Keychain), `allowed_domains`, taint sinks.
+- `config/permissions.yaml`: `policy_mode`, `denied_apps` / `denied_bundle_ids`, `allowed_apps`, `allowed_paths`, `denied_paths` (`~/.ssh`, `~/.aws`, Keychain), `allowed_domains`, taint sinks.
+- Two policy modes. **Interactive** (`policy_mode: interactive` and a session started by `voice-os run`/`say`, i.e. `supervised`): any app but `denied_apps` can be controlled, what is on screen (frames, AX tree) does not taint the turn, any http(s) address opens in the user's browser, and `rm` asks. **Strict** (everything else, including the injection evals): `allowed_apps`, `allowed_domains`, everything seen is untrusted. The Swift daemon only knows the config mode.
+- Denied in both modes: `denied_paths`, `denied_apps` (password managers, Keychain Access, Passwords; their windows and controls are also left out of screenshots and the AX tree), non-http(s) addresses, JS exfiltration, `key` and `security`, typing while secure input is on.
+- Model-written JXA and terminal input run unasked only in recognised harmless shapes (`harmless_script`, `risky_shell_line`). Do not turn either back into a list of bad patterns.
 - Browser automation: isolated profile `~/.voice-os/chrome-profile`, debugging pipe or loopback port for that profile only.
 - Reversibility gate: Tier 0 read-only auto-runs. Tier 1 reversible mutation auto-runs after an APFS `cp -cR` snapshot into `~/.voice-os/snapshots/<task_id>`; "undo last" is a Tier-0 alias. Tier 2 (irreversible, or tainted data reaching a sink) hard-pauses, shows the diff in the HUD, plays the confirm earcon, and needs a spoken "confirm" or physical Return.
 - Kill switch (`KillSwitch.swift`): double-tap Escape within 300 ms or ⌃⌥⌘K. Clears actuation queues, SIGTERM then SIGKILL on children, pauses the orchestrator, red HUD banner. No LLM involved.
@@ -50,12 +53,12 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 
 ## Voice behaviour rules (Dec 2026, learned from real use)
 - The open microphone acts only on sentences shaped like commands (`brain/hands_free.py`). Everything else is dropped with no sound, HUD, model or network. Hands-free speech never reaches a cloud model; only push-to-talk does.
-- `allowed_apps` limits *control* (clicks, typing, scripts). Any installed app can be *opened*, in the foreground, through `app.open` (NSWorkspace). Never `open -g`, never JXA `activate()`.
+- In strict mode `allowed_apps` limits *control* (clicks, typing, scripts); in interactive mode only `denied_apps` does. Any other installed app can be *opened*, in the foreground, through `app.open` (NSWorkspace). Never `open -g`, never JXA `activate()`.
 - Never call `send_context_update(system_instruction=...)`: it replaces the rules. Screen state goes in the turn as labelled, untrusted text.
 - An abort keeps the microphone on, so "resume" (or holding the talk key) works.
 - `~/.voice-os/activity.log` (0600) has one line per thing heard: commands in full, other speech as a word count.
 - `key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|ptt` (from `orchestrator/`) tests the real audio path with actions recorded, not performed. Run it after any voice change. Add misheard sentences to `tests/hands_free_samples.py`.
-- A web site the user names out loud opens without a question (`safety/spoken_site.py` compares the address with the transcript, in host code). A plain home page nobody named is asked. An address that could carry screen data is refused. `allowed_domains` is for the background browser and searches, not for this.
+- A web site the user names out loud opens without a question (`safety/spoken_site.py` compares the address with the transcript, in host code). In strict mode a plain home page nobody named is asked and an address that could carry screen data is refused; in interactive mode any http(s) address opens. `allowed_domains` is for the background browser and searches, not for this.
 - While a question is on screen, only "confirm"/Return accepts and only "cancel"/"no"/"stop" drops it. Talk in the room does neither.
 - Push-to-talk runs no tool until the user's words have arrived.
 - Tabs are closed by `drivers/tabs.py` (Chrome scripting): by name in any window, then checked. Pressing a tab only selects it. Titles and addresses are not given to a model or logged.

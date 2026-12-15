@@ -2,7 +2,7 @@ import AppKit
 
 /// Opens installed apps and web pages through NSWorkspace: no Apple Events (so no per-app Automation prompt), always in the
 /// foreground, and only for bundles found in the applications folders. Opening an app grants no control over it: clicks, typing
-/// and accessibility actions stay limited to `allowed_apps`.
+/// and accessibility actions are checked on their own (Permissions.isAppAllowed).
 enum AppLauncher {
     static func bundleURL(for name: String) -> URL? {
         for d in VocabularyBuilder.appDirs {

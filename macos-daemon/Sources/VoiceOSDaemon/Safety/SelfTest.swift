@@ -111,6 +111,35 @@ enum SelfTest {
         check("skylight flag defaults off", perms.privateSkylight == false)
         check("kill window from config", perms.killDoubleTapMs == 300, "\(perms.killDoubleTapMs)")
 
+        // 5b. Interactive mode: any app but the password stores; strict mode: the allowlist, and the stores are still refused.
+        let stores = ["Passwords", "Keychain Access", "1Password", "1Password 7 - Password Manager", "Bitwarden", "Dashlane",
+                      "LastPass", "KeePassXC", "System Information", "SecurityAgent", "passwords.app", "com.apple.Passwords",
+                      "com.apple.keychainaccess", "com.1password.1password", "/System/Applications/Passwords.app"]
+        check("policy mode parsed", perms.interactive)
+        check("interactive allows ordinary apps", ["Claude", "Arc", "Notion", "Discord", "Antigravity", "Google Chrome", "Terminal"]
+              .allSatisfy { perms.isAppAllowed($0) })
+        check("password stores refused (interactive)", stores.allSatisfy { !perms.isAppAllowed($0) && perms.isAppDenied($0) })
+        var strict = perms
+        strict.scalars["policy_mode"] = "strict"
+        check("strict mode keeps the allowlist", !strict.isAppAllowed("Claude") && strict.isAppAllowed("Google Chrome")
+              && stores.allSatisfy { !strict.isAppAllowed($0) })
+        var unnamed = perms
+        unnamed.lists["denied_apps"] = []
+        check("interactive without denied_apps is strict", !unnamed.interactive && !unnamed.isAppAllowed("Claude"))
+        check("denied paths ignore case", perms.isPathDenied("~/.SSH/id_ed25519") && perms.mentionsDeniedPath("cat ~/.Aws/x") != nil
+              && perms.mentionsDeniedPath("$HOME/.ssh/id") != nil)
+        for (what, js) in [("by bundle id", "Application('com.apple.Passwords').activate()"),
+                           ("through System Events", "Application('System Events').processes['1Password'].windows()"),
+                           ("by path", "Application('/System/Applications/Passwords.app').activate()")] {
+            check("jxa cannot reach a password store \(what)", perms.deniedAppMentioned(js) != nil)
+        }
+        check("jxa for an ordinary app is not refused", perms.deniedAppMentioned("Application('Arc').windows[0].name()") == nil)
+        check("jxa disguised names are refused", perms.deniedAppMentioned(#"Application('Passw\u006frds')"#) != nil
+              && perms.deniedAppMentioned("se.processes[`1Password`]") != nil)
+        check("a note about passwords is not the app", perms.deniedAppMentioned("notes.byName('Bitwarden renewal due')") == nil)
+        check("system roots match whole paths only", !perms.isPathDenied("~/projects/src/system/x") && perms.mentionsDeniedPath("src/systems") == nil
+              && perms.isPathDenied("/etc/passwd") && perms.mentionsDeniedPath("cat /etc/passwd") != nil)
+
         // 6. Child registry: SIGTERM -> SIGKILL reaches orchestrator descendants.
         let reg = ChildRegistry()
         let sh = Process()

@@ -95,13 +95,17 @@ final class LocalOCR: @unchecked Sendable {
         return (out, cols, rows)
     }
 
-    func scanWindow(pid wanted: pid_t?, requestPermission: Bool) async throws -> JObj {
+    func scanWindow(pid wanted: pid_t?, requestPermission: Bool,
+                    hidden: @Sendable (NSRunningApplication) -> Bool = { _ in false }) async throws -> JObj {
         let t0 = nowMs()
         guard CGPreflightScreenCaptureAccess() else {
             if requestPermission { _ = CGRequestScreenCaptureAccess() }
             throw RPCError.denied("screen recording permission not granted (System Settings > Privacy > Screen Recording)")
         }
         let pid = wanted ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        if let app = NSRunningApplication(processIdentifier: pid), hidden(app) {
+            throw RPCError.denied("app '\(app.localizedName ?? "?")' is in denied_apps")
+        }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         guard let win = content.windows
             .filter({ $0.owningApplication?.processID == pid && $0.windowLayer == 0 && $0.frame.width > 40 })

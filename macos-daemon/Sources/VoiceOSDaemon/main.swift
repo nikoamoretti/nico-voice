@@ -79,6 +79,8 @@ final class Daemon {
             if srv.hasSubscribers("world.changed") { srv.broadcast(topic: "world.changed", params: ["reason": reason]) }
         }
         executor.onCursor = { [self] x, y in Task { @MainActor in self.cursor.move(toX: x, y: y) } }
+        let rules = perms
+        world.isHidden = { rules.isAppDenied($0) }
         world.start()
 
         kill.onTrigger = { [self] why in Task { @MainActor in _ = self.abortAll(reason: why) } }
@@ -182,7 +184,9 @@ final class Daemon {
 
         case "ocr.scan_window":
             if gate.paused { throw RPCError.paused() }
-            return try await ocr.scanWindow(pid: p.int("pid").map { pid_t($0) }, requestPermission: p.bool("request_permission") ?? false)
+            let rules = perms
+            return try await ocr.scanWindow(pid: p.int("pid").map { pid_t($0) }, requestPermission: p.bool("request_permission") ?? false,
+                                            hidden: { rules.isAppDenied($0) })
 
         case "hud.update":
             let style = HUDStyle(rawValue: p.string("style") ?? "info") ?? .info
@@ -273,6 +277,7 @@ final class Daemon {
         case "app.open":
             if gate.paused { throw RPCError.paused() }
             guard let n = p.string("name"), !n.isEmpty else { throw RPCError.invalid("name required") }
+            if perms.isAppDenied(n) { throw RPCError.denied("app '\(n)' is in denied_apps") }
             return try await AppLauncher.open(name: n)
 
         case "app.open_url":
@@ -285,10 +290,12 @@ final class Daemon {
 
         case "screen.capture_frame":
             if gate.paused { throw RPCError.paused() }
+            let rules = perms
             return try await capture.capture(maxWidth: min(2560, max(320, p.int("max_width") ?? 1280)),
                                              quality: min(1, max(0.2, (p.double("quality") ?? 70) / 100)),
                                              onlyIfChanged: p.bool("only_if_changed") ?? false,
-                                             minDirtyTiles: p.int("min_dirty_tiles") ?? 1)
+                                             minDirtyTiles: p.int("min_dirty_tiles") ?? 1,
+                                             hide: { rules.isAppDenied($0) || rules.isAppDenied($1) })
 
         case "hid.click", "hid.drag", "hid.scroll", "hid.type", "hid.hotkey":
             return try await executor.hid(method, p)

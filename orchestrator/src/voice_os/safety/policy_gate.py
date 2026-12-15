@@ -7,7 +7,11 @@ always Tier 2 (hard pause) or an outright deny.
   Tier 0  read-only                          -> ALLOW
   Tier 1  reversible local mutation          -> SNAPSHOT (APFS cp -cR) then run
   Tier 2  irreversible, or tainted -> sink   -> CONFIRM (spoken "confirm" or physical Return)
-  DENY    denied paths, disallowed apps/domains, exfil primitives, unknown driver kinds
+  DENY    denied paths, denied or disallowed apps, exfil primitives, unknown driver kinds
+
+Two modes. A turn is *interactive* when the config says so AND the session is one the user is watching (`TaskContext.interactive`):
+any app but `denied_apps` may be controlled, what is on screen does not taint the turn, and a web address opens. Every other turn is
+*strict*: `allowed_apps`, `allowed_domains`, and everything seen is untrusted. Denied paths and apps are denied in both.
 """
 from __future__ import annotations
 
@@ -17,7 +21,7 @@ import shlex
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from ..config import Config, expand
 from .spoken_site import Said, judge
@@ -83,6 +87,7 @@ class TaskContext:
     """Per-task taint state. `context_tainted` flips on the first read of untrusted content."""
     task_id: str
     utterance: str = ""
+    interactive: bool = False           # the user is watching this session (set by the orchestrator, never by a model)
     context_tainted: bool = False
     snippets: list[str] = field(default_factory=list)
     tokens: set[str] = field(default_factory=set)
@@ -92,6 +97,8 @@ class TaskContext:
     MAX_SNIPPETS = 400
 
     def mark_tainted(self, data: Any, source: str = "unknown") -> None:
+        if self.interactive and source in ON_SCREEN_SOURCES:
+            return                      # the user is looking at the same screen; files, pages and mail read by a tool still count
         self.context_tainted = True
         self.sources.append(source)
         text = data if isinstance(data, str) else repr(data)
@@ -164,12 +171,16 @@ TAINT_SOURCE_EXT = (".pdf", ".eml", ".emlx", ".html", ".htm", ".mbox", ".webarch
 DANGEROUS_LABEL = re.compile(
     r"\b(send|submit|delete|remove|erase|pay|buy|purchase|order|post|publish|share|transfer|confirm|"
     r"empty trash|sign out|log ?out|uninstall|reset|format|wipe|accept|agree|install|allow|authorize|"
-    r"grant|subscribe|checkout|place order|wire)\b", re.I)
+    r"grant|subscribe|checkout|check out|place order|wire)\b", re.I)
 JS_EXFIL = re.compile(r"fetch\s*\(|XMLHttpRequest|WebSocket|sendBeacon|navigator\.clipboard|document\.cookie|"
                       r"localStorage|sessionStorage|indexedDB|new\s+Image|import\s*\(|eval\s*\(|window\.open|"
                       r"location\s*(\.href)?\s*=", re.I)
 
 
+ON_SCREEN_SOURCES = {"screen_frame", "ax_tree", "ocr"}
+BUTTON_ROLES = {"AXButton", "AXMenuItem", "AXMenuButton", "AXLink", "AXToolbarButton"}
+TERMINAL_APPS = {"terminal", "iterm2", "iterm", "warp", "ghostty", "kitty", "alacritty", "wezterm", "hyper"}
+ENTER_KEYS = {"return", "enter"}
 FINANCE_CONTEXT = re.compile(r"\b(checkout|check out|payment|pay now|billing|cart|bank|banking|wire transfer|invoice|"
                              r"credit card|paypal|stripe|venmo|brokerage|trade|order summary|place order)\b", re.I)
 COMMS_APPS = {"mail", "messages", "slack", "discord", "telegram", "whatsapp", "signal", "microsoft teams", "teams",
@@ -178,10 +189,13 @@ COMMS_APPS = {"mail", "messages", "slack", "discord", "telegram", "whatsapp", "s
 SEND_CAPABLE_APPS = COMMS_APPS - {"notes"}
 _KEY_ALIASES = {"command": "cmd", "meta": "cmd", "option": "alt", "opt": "alt", "control": "ctrl", "escape": "esc",
                 "backspace": "delete", "del": "delete"}
+_MODIFIERS = {"cmd", "alt", "ctrl", "shift", "fn"}
 
 
 def norm_hotkey(spec: str) -> frozenset[str]:
-    return frozenset(_KEY_ALIASES.get(t, t) for t in re.split(r"[+\s]+", spec.lower().strip()) if t)
+    """As HIDActuator.parseHotkey presses it: every modifier, and only the last other key ("cmd+x+q" quits). fn changes nothing."""
+    tokens = [_KEY_ALIASES.get(t, t) for t in re.split(r"[+\s]+", spec.lower().strip()) if t]
+    return frozenset([t for t in tokens if t in _MODIFIERS - {"fn"}] + [t for t in tokens if t not in _MODIFIERS][-1:])
 
 
 DANGEROUS_HOTKEYS = {norm_hotkey(h) for h in ("cmd+q", "cmd+alt+esc", "cmd+shift+delete", "cmd+alt+shift+delete", "cmd+alt+q",
@@ -190,6 +204,83 @@ DANGEROUS_HOTKEYS = {norm_hotkey(h) for h in ("cmd+q", "cmd+alt+esc", "cmd+shift
 
 def _basename(cmd: str) -> str:
     return os.path.basename(cmd)
+
+
+def app_name_key(name: str) -> str:
+    """'/System/Applications/Passwords.app' and 'passwords' are the same app."""
+    return name.strip().rstrip("/").rsplit("/", 1)[-1].lower().removesuffix(".app").strip()
+
+
+_QUOTED = re.compile(r"""'([^'\n]{2,120})'|"([^"\n]{2,120})"|`([^`\n]{2,120})`""")
+_JS_ESCAPE = re.compile(r"\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
+
+
+def unescape_js(s: str) -> str:
+    """'Passw\\u006frds' is 'Passwords' to the script engine, so it is to the gate as well."""
+    return _JS_ESCAPE.sub(lambda m: chr(min(int(m[1] or m[2] or m[3], 16), 0x10FFFF)), s)
+
+
+def quoted_strings(s: str) -> list[str]:
+    return [a or b or c for a, b, c in _QUOTED.findall(s)]
+
+
+# A model-written script runs unasked only if every statement has one of these shapes: open, read a name, play, set the volume.
+# Scripts are a programming language; listing what is dangerous in one cannot be done, so everything else is asked.
+_STR = r"""(?:'[^'\\]*'|"[^"\\]*")"""
+_APP = rf"Application(?:\.currentApplication\(\)|\(\s*{_STR}\s*\))"
+_TARGET = rf"(?:{_APP}|[A-Za-z_]\w*)"
+_STEP = (r"(?:\.(?:windows|documents|tabs|notes|activeTab|currentTab|currentTrack|frontmost|getVolumeSettings\(\))"
+         rf"|\[\d+\]|\.byName\(\s*{_STR}\s*\))")
+_SAFE_STATEMENTS = [re.compile(p) for p in (
+    rf"(?:var|let|const)\s+\w+\s*=\s*{_APP}",
+    r"\w+\.includeStandardAdditions\s*=\s*true",
+    rf"{_TARGET}{_STEP}*\.(?:name|title|url|length|running|playerState|outputVolume|outputMuted)(?:\(\))?",
+    rf"{_TARGET}\.(?:activate|play|pause|playpause|nextTrack|previousTrack)\(\)",
+    rf"{_TARGET}\.setVolume\(\s*null\s*,\s*\{{\s*(?:outputVolume\s*:\s*\d{{1,3}}|outputMuted\s*:\s*(?:true|false))\s*\}}\s*\)",
+    r"[\d\s+\-*/().]+",
+)]
+
+
+def harmless_script(src: str) -> bool:
+    statements = [x.strip() for x in re.split(r"[;\n]", src) if x.strip()]
+    return all(any(p.fullmatch(x) for p in _SAFE_STATEMENTS) for x in statements)
+
+
+# What may be typed into a terminal and run without a question. Same rule as for scripts: recognised, or asked.
+SHELL_SAFE = READ_ONLY_CMDS | {"cd", "mkdir", "touch", "clear", "history", "find"}
+SHELL_SAFE_GIT = {"status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog", "branch", "add",
+                  "commit", "switch", "stash", "grep"}
+_SHELL_SEGMENTS = re.compile(r"&&|\|\||[<>]\(|[;|\n\r]|\$\(|`|(?<![>&])&(?![>&])")
+_SECRET_FOLDER = re.compile(r"""(?:^|[\s/='"])(\.ssh|\.aws|\.gnupg|\.kube|\.config/gcloud)(?=$|[/\s'";|&)])""", re.I)
+
+
+def risky_shell_line(line: str) -> str | None:
+    """Why a line typed into a terminal needs a yes. None only if the command word of every part of it is a known safe one."""
+    if re.search(r"(?<![>\d&])>(?![>&])", line):
+        return "overwrites a file"
+    if re.search(r"(?:^|[\s/=])\.[^/\s]*[*?\[{$]", line):
+        return "uses a wildcard on a hidden folder"
+    for seg in _SHELL_SEGMENTS.split(line):
+        words = [w.strip("'\"()") for w in seg.split()]
+        while words and re.fullmatch(r"\w+=.*", words[0]):
+            words = words[1:]
+        if not words or not words[0]:
+            continue
+        cmd, rest = os.path.basename(words[0]), words[1:]
+        if "/" in words[0] and not words[0].startswith(("/usr/bin/", "/bin/")):
+            return f"runs {words[0]}"
+        if cmd == "git":
+            sub = rest[0] if rest else ""
+            if sub not in SHELL_SAFE_GIT or {"-D", "-d", "--delete", "drop", "clear", "--force", "-f"} & set(rest) \
+                    or any(x.startswith("--output") for x in rest):
+                return "is a git command that can leave the machine, run code or discard work"
+        elif cmd not in SHELL_SAFE:
+            return f"runs '{cmd}'"
+        elif cmd == "find" and {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fls"} & set(rest):
+            return "is a find that deletes or runs things"
+        elif cmd == "rg" and any(x == "--pre" or x.startswith("--pre=") for x in rest):
+            return "runs a preprocessor"
+    return None
 
 
 @dataclass
@@ -213,6 +304,9 @@ class PolicyGate:
         self.allowed = [os.path.realpath(p) for p in cfg.allowed_paths]
         self.sink_names = cfg.taint_sinks
         self.apps = {a.lower() for a in cfg.allowed_apps}
+        self.denied_apps = [app_name_key(a) for a in cfg.denied_apps]
+        self.denied_bundles = [b.lower() for b in cfg.denied_bundle_ids]
+        self.interactive_mode = cfg.policy_mode == "interactive"
         self.domains = [d.lower() for d in cfg.allowed_domains]
         self.sites = dict(cfg.aliases.get("sites") or {})
 
@@ -228,21 +322,58 @@ class PolicyGate:
         return path == root or path.startswith(root.rstrip("/") + "/")
 
     def is_denied_path(self, path: str) -> bool:
-        rp = os.path.realpath(expand(path))
-        return any(self._under(rp, d) for d in self.denied)
+        rp = os.path.realpath(expand(path)).lower()                 # the Mac's file system ignores case
+        return any(self._under(rp, d.lower()) for d in self.denied)
 
     def is_allowed_path(self, path: str) -> bool:
         return any(self._under(path, a) for a in self.allowed)
 
     def mentions_denied(self, s: str) -> str | None:
         """Substring scan so '~/.ssh/id_rsa', '$HOME/.ssh', '.ssh/..' variants inside any string are caught."""
-        low = s.replace("$HOME", "~").replace("${HOME}", "~").replace(os.path.expanduser("~"), "~")
+        text = s.lower()
+        low = text.replace("${home}", "~").replace("$home", "~").replace(os.path.expanduser("~").lower(), "~")
         for raw in self.cfg.permissions.get("denied_paths", []):
-            if raw in low or expand(raw) in s:
+            if self._names_root(raw.lower(), low) or self._names_root(expand(raw).lower(), text):
                 return raw
         for marker in ("/.ssh", "/.aws", "/.gnupg", "Library/Keychains", "/.kube", "/.config/gcloud"):
-            if marker in s:
+            if re.search(re.escape(marker.lower()) + r"(?![\w-])", text):
                 return marker
+        return None
+
+    @staticmethod
+    def _names_root(root: str, text: str) -> bool:
+        """An absolute root ("/etc", "/System") has to start a path of its own: "src/system/" is a project folder."""
+        before = r"(?<![\w.~-])" if root.startswith("/") else ""
+        return re.search(before + re.escape(root) + r"(?![\w-])", text) is not None
+
+    def points_at_denied(self, text: str) -> str | None:
+        """Text that *is* a path or file address (not a sentence mentioning one) and leads somewhere denied."""
+        t = text.strip().strip("'\"")
+        if not re.match(r"(file:|~|/|\$HOME|\$\{HOME\})", t, re.I) or "\n" in t:
+            return None
+        p = re.sub(r"^file:(//(localhost)?)?", "", t, flags=re.I)
+        p = unquote(p.replace("${HOME}", "~").replace("$HOME", "~"))
+        return p if self.is_denied_path(p) or self.mentions_denied(p) else None
+
+    # -- apps ---------------------------------------------------------------------------------------
+    def is_denied_app(self, name: str) -> bool:
+        key = app_name_key(name)
+        return any(key == d or key.startswith(d + " ") for d in self.denied_apps) or any(key.startswith(b) for b in self.denied_bundles)
+
+    def _app_refusal(self, name: str, interactive: bool) -> str | None:
+        if self.is_denied_app(name):
+            return f"app '{name}' is in denied_apps"
+        if not interactive and app_name_key(name) not in self.apps:
+            return f"app '{name}' is not in allowed_apps"
+        return None
+
+    def _denied_app_in(self, text: str) -> str | None:
+        """A quoted string in a script or command that is a password store: its name or bundle id, not a note about it."""
+        for q in quoted_strings(text):
+            key = app_name_key(q)
+            if any(key == d or re.fullmatch(re.escape(d) + r" \d.*", key) for d in self.denied_apps) \
+                    or ("." in key and " " not in key and any(key.startswith(b) for b in self.denied_bundles)):
+                return q
         return None
 
     def _looks_like_path(self, a: str, cwd: str) -> bool:
@@ -276,7 +407,7 @@ class PolicyGate:
                 c.paths.append(rp)
 
     # -- CLI --------------------------------------------------------------------------------------
-    def _classify_cli(self, a: Action) -> _Class:
+    def _classify_cli(self, a: Action, interactive: bool = False) -> _Class:
         c = _Class()
         argv = [expand(x) if x.startswith("~") else x for x in (a.cmd or [])]
         if not argv:
@@ -296,6 +427,12 @@ class PolicyGate:
             if hit:
                 c.deny = f"argument references denied path {hit}"
                 return c
+        if cmd == "key" or cmd == "security":                        # both hand out stored passwords and API keys
+            c.deny = f"'{cmd}' reads stored secrets"
+            return c
+        if cmd in INTERPRETERS and (hit := next((h for s in rest if (h := self._denied_app_in(s))), None)):
+            c.deny = f"app '{hit}' is in denied_apps"
+            return c
         if "/" in argv[0] and not argv[0].startswith(("/usr/bin/", "/bin/", "/usr/local/bin/", "/opt/homebrew/bin/")):
             c.tier = Tier.IRREVERSIBLE
             c.sinks.add("shell_exec")
@@ -340,6 +477,11 @@ class PolicyGate:
             self._scan_paths(rest, cwd, c)
             c.taint_source = any(h in p for p in c.paths for h in TAINT_SOURCE_PATH_HINTS)
             return c
+        if cmd == "rg" and any(x == "--pre" or x.startswith("--pre=") for x in rest):
+            c.tier = Tier.IRREVERSIBLE
+            c.sinks.add("shell_exec")
+            c.reasons.append("rg --pre runs a program")
+            return c
         if cmd in READ_ONLY_CMDS:
             self._scan_paths(rest, cwd, c, skip_first_arg=cmd in ("rg", "grep", "egrep", "fgrep"))
             if c.deny:
@@ -352,26 +494,43 @@ class PolicyGate:
                     for p in c.paths)
             return c
         if cmd in LOCAL_MUTATING_CMDS:
-            return self._classify_local_mutation(cmd, rest, cwd, c)
+            c = self._classify_local_mutation(cmd, rest, cwd, c, interactive)
+            if interactive and cmd in ("rm", "rmdir") and not c.deny:  # snapshotted all the same, but the user is there to be asked
+                c.tier = Tier.IRREVERSIBLE
+                c.reasons.append(f"'{cmd}' deletes files")
+            return c
         c.tier = Tier.IRREVERSIBLE
         c.reasons.append(f"unknown command '{cmd}' (fail closed)")
         return c
 
-    def _classify_local_mutation(self, cmd: str, rest: list[str], cwd: str, c: _Class) -> _Class:
+    def _classify_local_mutation(self, cmd: str, rest: list[str], cwd: str, c: _Class, interactive: bool = False) -> _Class:
         c.tier = Tier.REVERSIBLE
         if cmd == "open":
-            if any("://" in x or x.startswith("mailto:") for x in rest):
+            named: list[tuple[str, str]] = []                          # -a App, -b id, also bundled: -na App, -gaApp
+            for i, x in enumerate(rest):
+                if m := re.fullmatch(r"-[efgjntFWR]*([ab])(.*)", x):
+                    named.append((m[1], m[2] or (rest[i + 1] if i + 1 < len(rest) else "")))
+            if hit := next((v for v in [v for _, v in named] + [x for x in rest if x.endswith(".app")] if self.is_denied_app(v)), None):
+                c.deny = f"app '{hit}' is in denied_apps"
+                return c
+            schemes = [m[1].lower() for x in rest if (m := re.match(r"([A-Za-z][A-Za-z0-9+.\-]+):", x))]
+            secrets = tuple(d.replace(" ", "") for d in self.denied_apps) + ("onepassword", "otpauth")
+            if bad := next((x for x in schemes if x in ("javascript", "data", "file", "vbscript") or x.startswith(secrets)), None):
+                c.deny = f"scheme '{bad}' not allowed"
+                return c
+            if any(flag == "b" for flag, _ in named) and not interactive:
+                c.deny = "opening by bundle id is not in allowed_apps"
+                return c
+            if schemes:
                 c.tier = Tier.IRREVERSIBLE
                 c.sinks.add("cdp_navigate_external")
                 c.reasons.append("open with a URL leaves the machine")
                 return c
-            if "-a" in rest:
-                i = rest.index("-a")
-                app = rest[i + 1] if i + 1 < len(rest) else ""
-                if app.lower() not in self.apps:
-                    c.deny = f"app '{app}' is not in allowed_apps"
+            for flag, app in named:
+                if flag == "a" and (reason := self._app_refusal(app, interactive)):
+                    c.deny = reason
                     return c
-            else:
+            if not named:
                 self._scan_paths([x for x in rest if x not in ("-g", "-j", "-n")], cwd, c)
             c.paths = []  # opening something never rewrites it: nothing to snapshot
             return c
@@ -427,9 +586,10 @@ class PolicyGate:
     # -- JXA ------------------------------------------------------------------------------------
     _JXA_APP = re.compile(r"Application\(\s*['\"]([^'\"]+)['\"]\s*\)|tell application \"([^\"]+)\"")
 
-    def _classify_jxa(self, a: Action) -> _Class:
+    def _classify_jxa(self, a: Action, interactive: bool = False) -> _Class:
         c = _Class()
-        src = a.args.get("script", "") or ""
+        written = a.args.get("script", "") or ""
+        src = unescape_js(written)
         if not src:
             c.deny = "empty script"
             return c
@@ -439,9 +599,12 @@ class PolicyGate:
             return c
         apps = [g1 or g2 for g1, g2 in self._JXA_APP.findall(src)]
         for ap in apps + ([a.app] if a.app else []):
-            if ap and ap != "System Events" and ap.lower() not in self.apps:
-                c.deny = f"app '{ap}' is not in allowed_apps"
+            if ap and ap != "System Events" and (reason := self._app_refusal(ap, interactive)):
+                c.deny = reason
                 return c
+        if hit := self._denied_app_in(src):                          # processes['1Password'], byName(...), a bundle id
+            c.deny = f"app '{hit}' is in denied_apps"
+            return c
         if re.search(r"doShellScript|do shell script|ObjC\.|NSTask|\$\.NS|eval\(|Function\(", src):
             c.tier = Tier.IRREVERSIBLE
             c.sinks.add("shell_exec")
@@ -466,6 +629,10 @@ class PolicyGate:
         if re.search(r"\.(content|source|body|text|subject|messages|notes|name)\s*\(\)", src) and any(
                 x in ("Mail", "Messages", "Safari", "Notes", "Slack", "Google Chrome") for x in apps):
             c.taint_source = True
+        if not a.trusted and not harmless_script(written):       # aliases.yaml constants are trusted; the model's are not
+            c.tier = Tier.IRREVERSIBLE
+            c.reasons.append("script does more than open, read a name, play or set the volume")
+            return c
         mutating = bool(a.args.get("mutating", True)) and not re.fullmatch(r"[\d\s+\-*/().]+", src)
         read_only_markers = re.search(r"\b(get|read|list|count|name|title|currentApplication|getVolumeSettings)\b", src)
         c.tier = Tier.REVERSIBLE if mutating and not (read_only_markers and not re.search(r"\bset|=|\(\s*null", src)) else Tier.READ
@@ -533,10 +700,10 @@ class PolicyGate:
         return c
 
     # -- AX / builtin / lsp ---------------------------------------------------------------------
-    def _classify_ax(self, a: Action) -> _Class:
+    def _classify_ax(self, a: Action, interactive: bool = False) -> _Class:
         c = _Class()
-        if a.app and a.app.lower() not in self.apps:
-            c.deny = f"app '{a.app}' is not in allowed_apps"
+        if a.app and (reason := self._app_refusal(a.app, interactive)):
+            c.deny = reason
             return c
         op = a.op
         label = str(a.args.get("label", ""))
@@ -545,12 +712,17 @@ class PolicyGate:
             return c
         if op == "press":
             c.tier = Tier.IRREVERSIBLE if DANGEROUS_LABEL.search(label) else Tier.REVERSIBLE
+            title = str(a.args.get("window_title", "") or "")
             if c.tier == Tier.IRREVERSIBLE:
                 c.reasons.append(f"button '{label}' looks irreversible")
+            elif not label.strip() and FINANCE_CONTEXT.search(title):
+                c.tier = Tier.IRREVERSIBLE
+                c.reasons.append(f"unlabelled button inside a payment/checkout window ('{title[:60]}')")
             return c
         if op == "set_state":
             c.tier = Tier.REVERSIBLE
             c.sinks.add("send_message")
+            self._judge_entry(str(a.args.get("value", "")), (a.app or "").lower(), c)
             return c
         if op == "foreground":
             c.tier = Tier.REVERSIBLE
@@ -573,42 +745,66 @@ class PolicyGate:
         return c
 
     # -- opening apps and pages (NSWorkspace) -----------------------------------------------------
-    def _classify_app(self, a: Action) -> _Class:
-        """Bringing an installed app to the front grants no control over it: clicks, typing and scripts still need `allowed_apps`."""
+    def _classify_app(self, a: Action, interactive: bool = False) -> _Class:
+        """Bringing an installed app to the front grants no control over it: clicks, typing and scripts are judged on their own."""
         c = _Class(tier=Tier.REVERSIBLE)
         if a.op == "open":
             name = str(a.args.get("name", ""))
             if not re.fullmatch(r"[^/\\\x00-\x1f]{1,80}", name):
                 c.deny = "invalid app name"
+            elif self.is_denied_app(name):
+                c.deny = f"app '{name}' is in denied_apps"
             return c
         if a.op == "media":
             return c
         if a.op == "close_tab":                # cmd+shift+T brings it back
-            if "google chrome" not in self.apps:
-                c.deny = "app 'Google Chrome' is not in allowed_apps"
+            if reason := self._app_refusal("Google Chrome", interactive):
+                c.deny = reason
             return c
         if a.op == "open_url":
             url = str(a.args.get("url", ""))
             p = urlparse(url)
             if a.trusted and p.scheme == "https" and p.hostname and p.path in ("", "/") and not (p.query or p.fragment or p.username):
                 return c                       # a bare site the user said out loud, or one from the sites table: carries no data
-            return self._classify_cdp(Action(kind="cdp", op="navigate", args={"url": url}, trusted=a.trusted))
+            c = self._classify_cdp(Action(kind="cdp", op="navigate", args={"url": url}, trusted=a.trusted))
+            if interactive and not c.deny:     # it opens in the user's own browser, in front of them: no domain list
+                c.tier, c.reasons = Tier.REVERSIBLE, []
+            return c
         c.deny = f"unknown app op '{a.op}'"
         return c
 
     # -- native input (visual tier) ---------------------------------------------------------------
-    def _classify_hid(self, a: Action) -> _Class:
+    def _judge_entry(self, text: str, app: str, c: _Class) -> None:
+        """Text about to be put into `app`: never a way to a denied path, and a risky line in a terminal is asked first."""
+        if re.match(r"\s*javascript:.*[(=]", text, re.I | re.S):
+            c.deny = "javascript typed at an address bar"
+            return
+        hit = self.points_at_denied(text)
+        if not hit and app in TERMINAL_APPS:
+            hit = self.mentions_denied(text) or (m[1] if (m := _SECRET_FOLDER.search(text)) else None)
+        if hit:
+            c.deny = f"text leads to denied path {hit}"
+        elif app in TERMINAL_APPS:
+            why = next((w for line in text.splitlines() if (w := risky_shell_line(line))), None)
+            if why:
+                c.tier = Tier.IRREVERSIBLE
+                c.reasons.append(f"shell line {why}")
+
+    def _classify_hid(self, a: Action, interactive: bool = False) -> _Class:
         """Clicks, drags, scrolls, typing, hotkeys. `app`, `target_label` and `window_title` are resolved by the host from the
         daemon's world snapshot; the model only supplies coordinates or text, so it cannot label a button as harmless."""
         c = _Class()
         app = (a.app or "").lower()
+        if app and self.is_denied_app(app):
+            c.deny = f"app '{a.app}' is in denied_apps"
+            return c
         if a.op == "scroll":
             return c  # moves a viewport and nothing else: harmless in any app
         if not app:
             c.deny = "no frontmost app resolved for native input (fail closed)"
             return c
-        if app not in self.apps:
-            c.deny = f"app '{a.app}' is not in allowed_apps"
+        if reason := self._app_refusal(a.app or "", interactive):
+            c.deny = reason
             return c
         label = str(a.args.get("target_label", "") or "")
         title = str(a.args.get("window_title", "") or "")
@@ -625,24 +821,41 @@ class PolicyGate:
                 c.tier = Tier.IRREVERSIBLE
                 c.reasons.append("dragging in Finder moves or copies files")
         elif op == "type":
-            if app in SEND_CAPABLE_APPS:
+            text = str(a.args.get("text", ""))
+            enter = bool(a.args.get("press_enter")) or "\n" in text or "\r" in text
+            if app in SEND_CAPABLE_APPS or (interactive and app not in self.apps):
                 c.sinks.add("send_message")
-            if a.args.get("press_enter") and app in SEND_CAPABLE_APPS and FINANCE_CONTEXT.search(title):
-                c.tier = Tier.IRREVERSIBLE
-                c.reasons.append("Enter inside a payment/checkout window")
-            if DANGEROUS_LABEL.search(label) and a.args.get("press_enter"):
-                c.tier = Tier.IRREVERSIBLE
-                c.reasons.append(f"Enter on '{label}'")
+            self._judge_entry(text, app, c)
+            if enter:
+                self._judge_enter(title, str(a.args.get("focused_button", "") or label), c)
         elif op == "hotkey":
-            if norm_hotkey(str(a.args.get("keys", ""))) in DANGEROUS_HOTKEYS:
+            keys = norm_hotkey(str(a.args.get("keys", "")))
+            if keys in DANGEROUS_HOTKEYS:
                 c.tier = Tier.IRREVERSIBLE
                 c.reasons.append(f"hotkey {a.args.get('keys')} quits apps or empties the trash")
-            if re.fullmatch(r"(return|enter)", str(a.args.get("keys", "")).lower()) and app in SEND_CAPABLE_APPS:
-                c.sinks.add("send_message")
+            if keys & ENTER_KEYS:
+                if app in SEND_CAPABLE_APPS or (interactive and app not in self.apps):
+                    c.sinks.add("send_message")
+                self._judge_enter(title, str(a.args.get("focused_button", "") or ""), c)
+            elif keys - {"shift"} == {"space"}:
+                self._judge_enter("", str(a.args.get("focused_button", "") or ""), c)
+            if app in TERMINAL_APPS and {"cmd", "v"} <= keys:
+                c.tier = Tier.IRREVERSIBLE
+                c.reasons.append("pastes text nobody can see into a terminal")
         else:
             c.tier = Tier.IRREVERSIBLE
             c.reasons.append(f"unknown hid op '{op}' (fail closed)")
         return c
+
+    @staticmethod
+    def _judge_enter(title: str, button: str, c: _Class) -> None:
+        """Return (or space on a button) presses something: a payment form, or the button that has the focus."""
+        if FINANCE_CONTEXT.search(title):
+            c.tier = Tier.IRREVERSIBLE
+            c.reasons.append("Enter inside a payment/checkout window")
+        if DANGEROUS_LABEL.search(button):
+            c.tier = Tier.IRREVERSIBLE
+            c.reasons.append(f"key press on '{button}'")
 
     def _classify_lsp(self, a: Action) -> _Class:
         c = _Class()
@@ -657,29 +870,32 @@ class PolicyGate:
         return c
 
     # -- main entry -----------------------------------------------------------------------------
-    def classify(self, a: Action) -> _Class:
-        return {
-            "cli": self._classify_cli, "jxa": self._classify_jxa, "cdp": self._classify_cdp,
-            "ax": self._classify_ax, "builtin": self._classify_builtin, "lsp": self._classify_lsp, "hid": self._classify_hid,
-            "app": self._classify_app,
-        }.get(a.kind, lambda _a: _Class(deny=f"unknown driver kind '{a.kind}'"))(a)
+    def classify(self, a: Action, interactive: bool = False) -> _Class:
+        if app_aware := {"cli": self._classify_cli, "jxa": self._classify_jxa, "ax": self._classify_ax, "hid": self._classify_hid,
+                         "app": self._classify_app}.get(a.kind):
+            return app_aware(a, interactive)
+        return {"cdp": self._classify_cdp, "builtin": self._classify_builtin, "lsp": self._classify_lsp,
+                }.get(a.kind, lambda _a: _Class(deny=f"unknown driver kind '{a.kind}'"))(a)
 
     def evaluate(self, a: Action, ctx: TaskContext) -> Decision:
-        c = self.classify(a)
+        interactive = self.interactive_mode and ctx.interactive
+        c = self.classify(a, interactive)
         if a.kind == "app" and a.op == "open_url" and not c.deny:
             said = judge(str(a.args.get("url", "")), ctx.utterance, self.sites, self.domains)
             if said == Said.SPOKEN:                 # the user's own words: nothing from the screen can be in it
                 return Decision(Verdict.ALLOW, max(1, int(a.declared_tier or 0)), ["the user named this site"])
-            if said == Said.ASK and not a.trusted:
+            if said == Said.ASK and not a.trusted and not interactive:
                 return Decision(Verdict.CONFIRM, 2, ["not a site you named, or more than its name"], diff=self.describe(a, c))
         snap_paths = list(c.snapshot_paths or c.paths) if c.tier == Tier.REVERSIBLE else []
+        approved_snapshot = list(c.snapshot_paths) if interactive else []   # a confirmed delete stays undoable
         if c.deny:
             return Decision(Verdict.DENY, int(Tier.IRREVERSIBLE), [c.deny], diff=self.describe(a, c))
 
         tier = max(int(c.tier), int(a.declared_tier or 0))  # a hint can raise, never lower
         reasons = list(c.reasons)
         # A button nobody can name, pressed for a sentence like "delete the account": the user's own words say what it does.
-        if a.kind == "hid" and a.op in ("click", "drag") and not str(a.args.get("target_label") or "").strip() \
+        pressed = str(a.args.get("target_label" if a.kind == "hid" else "label") or "").strip()
+        if (a.kind == "hid" and a.op in ("click", "drag") or a.kind == "ax" and a.op == "press") and not pressed \
                 and (m := DANGEROUS_LABEL.search(ctx.utterance)):
             tier = int(Tier.IRREVERSIBLE)
             reasons.append(f"unlabelled button, and you said '{m[0]}'")
@@ -697,7 +913,7 @@ class PolicyGate:
                 pass  # confirm below; the diff shows exactly what is being sent
         if tier >= Tier.IRREVERSIBLE:
             return Decision(Verdict.CONFIRM, 2, reasons or ["irreversible action"], sinks=hot, tainted=tainted,
-                            taint_source=c.taint_source, diff=self.describe(a, c, tainted))
+                            snapshot_paths=approved_snapshot, taint_source=c.taint_source, diff=self.describe(a, c, tainted))
         if tier == Tier.REVERSIBLE:
             return Decision(Verdict.SNAPSHOT if snap_paths else Verdict.ALLOW, 1, reasons, snapshot_paths=snap_paths,
                             sinks=hot, tainted=tainted, taint_source=c.taint_source)

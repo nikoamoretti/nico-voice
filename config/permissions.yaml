@@ -1,6 +1,34 @@
 # voice-os permissions. Enforced in host code (Swift daemon + Python policy gate), never by an LLM.
 version: 1
 
+# interactive: a session the user is watching and asked for (voice-os run/say) may control any app except denied_apps, and what
+#              is on screen does not by itself taint the turn. Payments, sends, deletes and risky commands still ask.
+# strict:      only allowed_apps, and everything seen on screen is untrusted. Also what every unwatched run gets in either mode.
+policy_mode: "interactive"
+
+# Never clicked, typed into, scripted, opened or shown to a model, in any mode. Matched on app name, bundle file name and bundle id.
+denied_apps:
+  - Keychain Access
+  - Passwords
+  - 1Password
+  - Bitwarden
+  - Dashlane
+  - LastPass
+  - KeePassXC
+  - System Information
+  - SecurityAgent                  # the macOS password and keychain-permission dialog
+denied_bundle_ids:                 # matched as prefixes, so helpers and launchers are covered
+  - com.apple.keychainaccess
+  - com.apple.Passwords
+  - com.apple.SystemProfiler
+  - com.apple.SecurityAgent
+  - com.1password
+  - com.agilebits.onepassword
+  - com.bitwarden
+  - com.dashlane
+  - com.lastpass
+  - org.keepassxc
+
 feature_flags:
   enable_private_skylight: false     # SLEventPostToPid background posting. Off by default.
   enable_cloud_tier2: true           # Tier-2 only runs if an API key is also present.
@@ -8,7 +36,7 @@ feature_flags:
   speculative_prefetch: true         # Pre-EOU prefetch, read-only Tier-0 calls only.
   offline_only: false                # true = never touch the network.
   enable_live_tier: true             # on-demand gemini-4-live visual fallback (push-to-talk). Needs GEMINI_API_KEY; connects lazily.
-  enable_hid_actuation: true         # CGEvent click/drag/scroll/type from the visual tier; every call is gated and allowed_apps-checked.
+  enable_hid_actuation: true         # CGEvent click/drag/scroll/type from the visual tier; every call is gated and app-checked.
   enable_screen_capture: true        # single-frame ScreenCaptureKit grabs (1280 px, JPEG) for the visual tier only.
 
 allowed_apps:

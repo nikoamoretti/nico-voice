@@ -26,7 +26,8 @@ final class ScreenCapture: @unchecked Sendable {
         return CGImageDestinationFinalize(dest) ? data as Data : nil
     }
 
-    func capture(maxWidth: Int, quality: Double, onlyIfChanged: Bool, minDirtyTiles: Int) async throws -> JObj {
+    func capture(maxWidth: Int, quality: Double, onlyIfChanged: Bool, minDirtyTiles: Int,
+                 hide: @Sendable (_ name: String, _ bundleId: String) -> Bool = { _, _ in false }) async throws -> JObj {
         let t0 = nowMs()
         guard CGPreflightScreenCaptureAccess() else {
             if !Self.requestedOnce.with({ r -> Bool in let was = r; r = true; return was }) { _ = CGRequestScreenCaptureAccess() }   // lists the daemon in Settings and prompts once
@@ -39,8 +40,8 @@ final class ScreenCapture: @unchecked Sendable {
         guard let display = content.displays.first(where: { $0.displayID == mainID }) ?? content.displays.first else {
             throw RPCError.failed("no display")
         }
-        // Keep our own HUD / cursor overlay out of the frame the model sees.
-        let own = content.applications.filter { $0.processID == getpid() }
+        // Keep our own HUD / cursor overlay, and every window of a denied app, out of the frame the model sees.
+        let own = content.applications.filter { $0.processID == getpid() || hide($0.applicationName, $0.bundleIdentifier) }
         let filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [])
         let pointsW = Double(display.frame.width), pointsH = Double(display.frame.height)
         let scale = min(1.0, Double(maxWidth) / pointsW)
