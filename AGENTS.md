@@ -58,3 +58,7 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - A web site the user names out loud opens without a question (`safety/spoken_site.py` compares the address with the transcript, in host code). A plain home page nobody named is asked. An address that could carry screen data is refused. `allowed_domains` is for the background browser and searches, not for this.
 - While a question is on screen, only "confirm"/Return accepts and only "cancel"/"no"/"stop" drops it. Talk in the room does neither.
 - Push-to-talk runs no tool until the user's words have arrived.
+- Tabs are closed by `drivers/tabs.py` (Chrome scripting): by name in any window, then checked. Pressing a tab only selects it. Titles and addresses are not given to a model or logged.
+- "Done" needs proof: the step the user asked for must have worked, not just the last call. A tool call belongs to the press it came from and is dropped if a newer press has started.
+- An unlabelled click asks first when the user's own words are a delete/send/pay kind of sentence.
+- `evals/live_e2e.py close` replays closing tabs with a pretend Chrome.

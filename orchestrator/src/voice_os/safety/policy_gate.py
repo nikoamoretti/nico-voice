@@ -583,6 +583,10 @@ class PolicyGate:
             return c
         if a.op == "media":
             return c
+        if a.op == "close_tab":                # cmd+shift+T brings it back
+            if "google chrome" not in self.apps:
+                c.deny = "app 'Google Chrome' is not in allowed_apps"
+            return c
         if a.op == "open_url":
             url = str(a.args.get("url", ""))
             p = urlparse(url)
@@ -674,6 +678,11 @@ class PolicyGate:
 
         tier = max(int(c.tier), int(a.declared_tier or 0))  # a hint can raise, never lower
         reasons = list(c.reasons)
+        # A button nobody can name, pressed for a sentence like "delete the account": the user's own words say what it does.
+        if a.kind == "hid" and a.op in ("click", "drag") and not str(a.args.get("target_label") or "").strip() \
+                and (m := DANGEROUS_LABEL.search(ctx.utterance)):
+            tier = int(Tier.IRREVERSIBLE)
+            reasons.append(f"unlabelled button, and you said '{m[0]}'")
         tainted = ctx.action_tainted(a)
         hot = c.sinks & self.sink_names
         if tainted and hot:

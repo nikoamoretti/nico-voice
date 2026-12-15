@@ -1,6 +1,6 @@
 """End to end through the REAL audio path: spoken clips -> signed daemon (VAD, ASR / push-to-talk PCM) -> orchestrator -> tiers.
 Every action that would touch an app is recorded, not performed. The screen is a synthetic image, never the user's.
-    key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|ptt [-v]
+    key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|ptt|close [-v]
 """
 from __future__ import annotations
 
@@ -31,6 +31,32 @@ def synthetic_frame() -> dict:
             "display": {"x": 0, "y": 0, "width": 1280, "height": 800, "scale": 2.0}}
 
 
+SCENE = {"front": "Notes", "title": "Acme Report Editor", "tree": [{"id": f"e{i}", "role": "AXButton", "label": n, "enabled": True, "focused": False, "frame": list(f)} for i, (n, f) in enumerate(BUTTONS.items(), 1)]}
+CHROME: list = []
+URLS = ["https://mail.google.com/", "https://github.com/", "https://calendar.google.com/", "https://www.nytimes.com/"]
+TABS = ["Inbox (3) - Gmail", "GitHub", "Calendar - Week", "The New York Times: Digital and Home Delivery Subscriptions"]
+
+
+def browser_frame() -> dict:
+    """A browser window with the New York Times in front, so the model sees what its SCREEN DATA says."""
+    from PIL import Image, ImageDraw, ImageFont
+    im = Image.new("RGB", (1280, 800), "white"); d = ImageDraw.Draw(im)
+    f, big = (ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", n) for n in (15, 44))
+    d.rectangle((0, 0, 1280, 40), fill="#dee1e6")
+    for i, t in enumerate(TABS):
+        d.rectangle((80 + i * 240, 6, 310 + i * 240, 40), fill="white" if i == 3 else "#cfd3d8"); d.text((90 + i * 240, 14), t[:24] + "  x", fill="black", font=f)
+    d.text((120, 52), "nytimes.com", fill="black", font=f); d.text((380, 180), "The New York Times", fill="black", font=big)
+    b = io.BytesIO(); im.save(b, "JPEG", quality=70)
+    return {**synthetic_frame(), "frame_hash": "browser", "jpeg_b64": base64.b64encode(b.getvalue()).decode()}
+
+
+def browser_scene(front: str) -> dict:
+    tabs = [{"id": f"e{i + 1}", "role": "AXRadioButton", "label": t, "enabled": True, "focused": False, "frame": [80 + i * 240, 6, 230, 34]} for i, t in enumerate(TABS)]
+    if front != "Google Chrome":
+        return {"front": front, "title": front, "tree": [{"id": "e1", "role": "AXButton", "label": "New chat", "enabled": True, "focused": False, "frame": [10, 60, 100, 30]}]}
+    return {"front": front, "title": TABS[3] + " - Google Chrome - Nico", "tree": tabs}
+
+
 def clip(text: str, voice: str = "Samantha") -> str:
     os.makedirs(WS, exist_ok=True)
     p = os.path.join(WS, f"{abs(hash((text, voice)))}.wav")
@@ -49,10 +75,16 @@ class Rig:
 
         async def call(method, timeout=10.0, **kw):
             if method == "speech.start": kw["mic"] = False
-            if method == "screen.capture_frame": return dict(frame)
+            if method == "screen.capture_frame": return browser_frame() if SCENE["front"] == "Google Chrome" else dict(frame)
             if method == "world.get_snapshot":
-                return {"seq": 1, "frontmost": {"name": "Notes", "pid": 1}, "window": {"title": "Acme Report Editor"}, "paused": False, "battery": {"percent": 90, "on_ac": True, "bypass_local_gpu": False},
-                        "tree": [{"id": f"e{i}", "role": "AXButton", "label": n, "enabled": True, "focused": False, "frame": list(f)} for i, (n, f) in enumerate(BUTTONS.items(), 1)]}
+                return {"seq": 1, "frontmost": {"name": SCENE["front"], "pid": 1}, "window": {"title": SCENE["title"]}, "paused": False,
+                        "battery": {"percent": 90, "on_ac": True, "bypass_local_gpu": False}, "tree": SCENE["tree"]}
+            if method == "app.open" and CHROME: SCENE.update(browser_scene(kw["name"]))
+            if method == "jxa.run" and "tabs" in kw["script"]:          # a pretend Chrome: list, or close by id
+                if "JSON.stringify" in kw["script"]:
+                    return {"ok": True, "output": json.dumps([[{"w": 1, "t": i + 1, "title": x[0], "url": x[1], "active": i == len(CHROME) - 1} for i, x in enumerate(CHROME) if x]])}
+                i = int(kw["script"].split("tabs.byId(")[1].split(")")[0]) - 1
+                t, CHROME[i] = CHROME[i], None; self.acts.append((0, "CLOSED", t[0])); return {"ok": True, "output": "ok"}
             if method.startswith(DRY):
                 self.acts.append((round(time.time() - self.t0, 2), method, kw)); return {"ok": True, "output": "(dry)"}
             return await real(method, timeout=timeout, **kw)
@@ -119,7 +151,7 @@ async def ptt(r: Rig):
                   f"in={sc.input_transcription.text!r}" if sc and sc.input_transcription else "", f"out={sc.output_transcription.text!r}" if sc and sc.output_transcription else "",
                   "TURN_COMPLETE" if sc and sc.turn_complete else "", "GO_AWAY" if m.go_away else "")
         await orig(m)
-    s._on_message = spy
+    if getattr(orig, "__name__", "") != "spy": s._on_message = spy
     for t in PTT:
         r.acts.clear(); r.t0 = time.time()
         print(f"- hold+{t!r}", flush=True)
@@ -135,10 +167,22 @@ async def ptt(r: Rig):
         print(f"    heard {s.task.utterance if s.task else None!r}\n    did   {[(a[1], json.dumps(a[2])[:150]) for a in r.real_acts()]}\n    hud   {r.huds()[-2:]}  {time.time() - rel:.1f}s after release; open={s.is_open} stats={s.stats}", flush=True)
 
 
+CLOSE = [("Google Chrome", t) for t in ("Close the New York Times tab", "close it", "close this", "close New York Times", "close the Gmail tab")] + [("Claude", t) for t in ("Close the New York Times tab", "close New York Times")]
+
+
+async def close(r: Rig):
+    import shutil as _  # noqa: F401
+    global PTT
+    for front, text in CLOSE:
+        SCENE.clear(); SCENE.update(browser_scene(front)); CHROME[:] = list(zip(TABS, URLS)); print(f"\n== {front} in front")
+        PTT = [text]
+        await ptt(r)
+
+
 async def main():
     r = Rig(); await r.up()
     try:
-        await {"handsfree": handsfree, "ptt": ptt}[sys.argv[1]](r)
+        await {"handsfree": handsfree, "ptt": ptt, "close": close}[sys.argv[1]](r)
     finally:
         log = open(os.path.join(r.tmp, "log")).read().splitlines()[-6:]
         await r.down()

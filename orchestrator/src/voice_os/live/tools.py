@@ -21,7 +21,7 @@ APP_NAME = re.compile(r"^[\w .&+'\-]{1,60}$")
 ELEMENT_ID = re.compile(r"^e\d{1,4}$")
 
 # Tools that change what is on screen: a fresh frame follows them (if the pixels really changed).
-UI_MUTATING = {"open_app", "open_url", "ax_action", "click_xy", "drag_xy", "scroll_xy", "type_text", "press_hotkey", "jxa_run", "cdp_browser"}
+UI_MUTATING = {"open_app", "open_url", "close_tab", "ax_action", "click_xy", "drag_xy", "scroll_xy", "type_text", "press_hotkey", "jxa_run", "cdp_browser"}
 READ_ONLY_CDP = {"get_title", "get_url", "get_text", "get_html", "read_dom", "query"}
 
 TOOL_SPECS: list[dict[str, Any]] = [
@@ -50,6 +50,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
      "properties": {"command": {"type": "string"}, "cwd": {"type": "string"}}, "required": ["command"]},
     {"name": "open_url", "description": "Open a web address in the user's default browser.",
      "properties": {"url": {"type": "string"}}, "required": ["url"]},
+    {"name": "close_tab", "description": "Close a browser tab, in any window, even when the browser is not in front. Leave name empty for the tab in front.",
+     "properties": {"name": {"type": "string", "description": "the site or page as the user said it, e.g. New York Times"}}, "required": []},
     {"name": "cdp_browser", "description": "Drive a separate hidden Chromium, only when the user asks for background web work. Never for what is on screen.",
      "properties": {"op": {"type": "string"}, "url": {"type": "string"}, "selector": {"type": "string"}, "text": {"type": "string"}},
      "required": ["op"]},
@@ -139,6 +141,8 @@ class LiveToolRouter:
         if name == "open_url":
             url = str(a.get("url", "")).strip()
             return Step(id=sid, driver="app", op="open_url", args={"url": url if "://" in url else f"https://{url}"}, mutating=True, tier_hint=1)
+        if name == "close_tab":
+            return Step(id=sid, driver="app", op="close_tab", args={"name": str(a.get("name") or "")[:80]}, app=front or None, mutating=True, tier_hint=1)
         if name == "ax_action":
             el = str(a.get("element_id", ""))
             if not ELEMENT_ID.match(el):

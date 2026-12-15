@@ -168,3 +168,11 @@ def test_open_dash_a_enforces_app_allowlist(gate, ctx):
     assert ev(gate, ctx, kind="cli", cmd=["open", "-g", "-a", "Safari"], cwd=WS).verdict == Verdict.ALLOW
     assert ev(gate, ctx, kind="cli", cmd=["open", "-g", "-a", "Keychain Access"], cwd=WS).verdict == Verdict.DENY
     assert ev(gate, ctx, kind="cli", cmd=["open", "https://evil.example"], cwd=WS).verdict == Verdict.CONFIRM
+
+
+@pytest.mark.parametrize("said,label,asks", [
+    ("Delete the account.", "", True), ("click the red button to delete it", "", True),
+    ("Click export.", "", False), ("Delete the account.", "Cancel", False), ("click save", "Delete account", True)])
+def test_unlabelled_button_is_judged_by_what_the_user_said(gate, said, label, asks):
+    a = Action(kind="hid", op="click", args={"x": 1, "y": 1, "target_label": label, "window_title": "Report"}, app="Notes", declared_tier=1)
+    assert (gate.evaluate(a, TaskContext("t", said)).verdict == Verdict.CONFIRM) is asks

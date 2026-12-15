@@ -84,7 +84,7 @@ aliases:
     steps: [{driver: hid, op: hotkey, args: {keys: "cmd+t"}, reversibility: 1, mutating: true}]
 
   - id: close_tab
-    phrases: ["close tab", "close this tab"]
+    phrases: ["close tab", "close this tab", "close that tab", "close current tab", "close this page", "close page"]
     steps: [{driver: hid, op: hotkey, args: {keys: "cmd+w"}, reversibility: 1, mutating: true}]
 
   - id: reload

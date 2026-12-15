@@ -26,6 +26,7 @@ from .config import Config, expand, load_config
 from .drivers.cdp_driver import CDPDriver
 from .drivers.cli_driver import CLIDriver
 from .drivers.lsp_driver import LSPDriver
+from .drivers.tabs import TabError, close_tab
 from .ipc_client import DaemonClient
 from .live.coord_mapper import DisplayGeometry  # noqa: F401  (re-exported for callers)
 from .plan import Plan, Step
@@ -129,6 +130,8 @@ def plain_action(a: Action) -> str:
         return f"Press {a.args.get('keys')}{where}?"
     if a.cmd:
         return f"Run {' '.join(a.cmd)[:50]}?"
+    if a.kind == "hid" and a.op in ("click", "drag"):
+        return f"Click a button with no name{where}?"
     if a.args.get("url"):
         return f"Open {str(a.args['url'])[:50]}?"
     return f"Go ahead{where}?"
@@ -307,6 +310,12 @@ class Orchestrator:
         if k == "app":
             if not self.daemon:
                 raise StepError("daemon not connected")
+            if a.op == "close_tab":
+                front = a.app or ((await self.world(tree=False)).get("frontmost") or {}).get("name")
+                try:
+                    return await close_tab(self.daemon, str(a.args.get("name", "")), front, self.gate.sites)
+                except TabError as e:
+                    raise StepError(str(e)) from None
             return await self.daemon.call(f"app.{a.op}", **a.args)
         if k == "cdp":
             return await self.drivers.cdp.run(a.op, a.args)
@@ -438,7 +447,7 @@ class Orchestrator:
         if not self.activity_log:
             return
         line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {source:<9} " + (
-            f"{heard!r} -> {res.route or 'none'} {'ok' if res.ok else 'FAILED'} {res.ms:.0f}ms {res.message[:160]!r}" if res else f"ignored, {len(heard.split())} words ({why})")
+            f"{heard!r} -> {res.route or 'none'} {'ok' if res.ok else 'FAILED'} {res.ms:.0f}ms {res.message[:300]!r}" if res else f"ignored, {len(heard.split())} words ({why})")
         try:
             fd = os.open(self.activity_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             with os.fdopen(fd, "a") as f:

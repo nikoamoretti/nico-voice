@@ -106,6 +106,9 @@ class Tier0:
             if m:
                 base = self.aliases[aid]
                 return AliasMatch(aid, base.steps, 1.0, True, base.read_only, dict(m.groupdict()), True, base.phrase)
+        tab = self._match_close_tab(text, toks)
+        if tab:
+            return tab
         app_hit = self._match_open_app(toks)
         if not (app_hit and app_hit.exact):         # a site named outright beats an app that merely sounds like it
             app_hit = self._match_open_site(text, toks) or app_hit
@@ -127,6 +130,21 @@ class Tier0:
                 return AliasMatch(base.alias_id, base.steps, best[0], False, base.read_only, {}, base.compiled)
         return None
 
+
+    def _match_close_tab(self, text: str, toks: list[str]) -> AliasMatch | None:
+        """'close the New York Times tab' / 'close nytimes.com' / 'close YouTube' (a known site). 'close the door' is not one."""
+        if len(toks) < 2 or toks[0] != "close" or len(toks) > 8:
+            return None
+        rest = toks[1:]
+        if rest[-1] in ("tab", "page", "website", "site"):
+            rest = rest[:-1]
+        elif " ".join(rest) not in self.sites and not re.search(r"\b(?:[a-z0-9-]+\.)+[a-z]{2,}$", text.lower().strip(" .?!")):
+            return None
+        name = " ".join(rest)
+        if not name or rest[0] in ("this", "that", "your", "all", "every"):
+            return None
+        step = step_from_alias("close_named_tab", 0, {"driver": "app", "op": "close_tab", "args": {"name": name}, "reversibility": 1, "mutating": True})
+        return AliasMatch("close_named_tab", [step], 1.0, True, False, {"tab": name}, False, f"close {name} tab")
 
     def _match_open_site(self, text: str, toks: list[str]) -> AliasMatch | None:
         """'go to github.com' / 'open YouTube': a spoken domain, or a name from the `sites` table. Opens in the default browser."""

@@ -1,6 +1,6 @@
 """What people say near the microphone. Shared by the unit tests and evals/live_e2e.py."""
 COMMANDS = ["open Chrome", "open Slack", "open YouTube", "new tab", "pause the music", "how much battery is left", "turn it up", "hey can you open Spotify please", "make it quieter", "open WhatsApp", "open Obsidian", "open Notes", "switch to Cursor", "what time is it", "battery", "mute",
-            "volume up", "turn the volume down", "take a screenshot", "go to github.com", "scroll down", "click Export"]
+            "volume up", "turn the volume down", "take a screenshot", "go to github.com", "scroll down", "click Export", "close the New York Times tab"]
 CHATTER = ["It's time to meet quick at the four four", "I was telling her that the battery in my car died yesterday", "we should open the window, it is hot in here",
            "so anyway he said he would call me back tomorrow", "the volume of that concert was crazy", "can you believe what happened on the news", "let me finish this email and then we can go",
            "stop it, that's not funny", "go home and get some sleep", "show me what you bought", "take care of yourself", "open it up and see what is inside",

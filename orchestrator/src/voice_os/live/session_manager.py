@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import re
 import time
 import uuid
 from collections import deque
@@ -28,6 +29,8 @@ from .gemini_live_client import GeminiLiveClient, LiveSettings
 from .tools import LiveToolRouter, execute_tool
 
 NOT_HEARD = "I didn't hear anything. Hold the key while you speak."
+BLOCKED = "I wasn't allowed to do that here."
+OPENING = re.compile(r"\b(open|launch|start|go to|switch|show|bring|visit|search|look up|ouvre|lance|va sur)\b", re.I)
 HEARD_WAIT_STEPS = 40                   # x 50 ms
 SILENT_AFTER_S = 5.0                    # transcripts arrive well within 2 s of letting go
 
@@ -85,6 +88,9 @@ class LiveSessionManager:
         self._turn_open = False                 # the model still owes us a turn_complete
         self._stale = False                     # ignoring the tail of a turn the user talked over
         self._last_error = ""
+        self._last_tool = ""
+        self._did: list[str] = []               # tool calls of this turn, for the activity log
+        self._pressed_at = self._held = 0.0
 
     # -- state ---------------------------------------------------------------------------------------
     @property
@@ -257,6 +263,7 @@ class LiveSessionManager:
                 elif kind == "end" and self.ptt_active and self.is_open:
                     await self.session.send_realtime_input(activity_end=types.ActivityEnd())
                     self.ptt_active = False
+                    self._held = self.clock() - self._pressed_at
                     self.touch()
                     await self._ui("Working", "", "running")
                     asyncio.ensure_future(self._say_if_silent(self.task))
@@ -267,7 +274,7 @@ class LiveSessionManager:
     async def _begin_task(self, utterance: str = "") -> None:
         from ..main import TaskRun
         self.task = TaskRun(uuid.uuid4().hex[:8], utterance)
-        self._utter, self._reply, self._turn_calls = [], [], 0
+        self._utter, self._reply, self._turn_calls, self._did, self._last_tool = [], [], 0, [], ""
 
     async def _ptt_start(self) -> None:
         if not self.client.available():
@@ -275,7 +282,7 @@ class LiveSessionManager:
             return
         await self.ensure_open()
         await self._begin_task()
-        self.ptt_active = True
+        self.ptt_active, self._pressed_at = True, self.clock()
         self.touch()
         await self._open_turn()
 
@@ -356,11 +363,12 @@ class LiveSessionManager:
                     await self._turn_complete()
         tc = getattr(msg, "tool_call", None)
         if tc is not None and tc.function_calls:
-            asyncio.ensure_future(self._run_calls(list(tc.function_calls)))
+            # Tied to the press it came from. A leftover of the previous press must never run under the next one's words.
+            asyncio.ensure_future(self._run_calls(list(tc.function_calls), None if self._stale else self.task))
         if getattr(msg, "tool_call_cancellation", None):
             pass  # calls run to completion serially; a cancelled one simply returns an error response next to nobody
 
-    async def _run_calls(self, calls: list[Any]) -> None:
+    async def _run_calls(self, calls: list[Any], task: Any) -> None:
         async with self._tool_lock:                     # UI actions are ordered
             for fc in calls:
                 if not self.is_open:
@@ -368,21 +376,25 @@ class LiveSessionManager:
                 self.inflight += 1
                 self.touch()
                 try:
-                    if self.task is None:
-                        await self._begin_task()
-                    self.stats.tool_calls += 1
-                    self._turn_calls += 1
-                    if not await self._heard_something():             # an empty press: the model is guessing from the screen
-                        self._last_error = NOT_HEARD
+                    if task is self.task and task is not None:
+                        self.stats.tool_calls += 1
+                        self._turn_calls += 1
+                    if not await self._heard_something(task):         # an empty press (the model is guessing), or a newer press
+                        if task is self.task:
+                            self._last_error = NOT_HEARD
+                            self._did.append(f"{fc.name} dropped")
                         await self.session.send_tool_response(function_responses=[
                             types.FunctionResponse(id=fc.id, name=fc.name, response={"ok": False, "error": "the user said nothing; do nothing"})])
                         continue
                     await self._ui(fc.name, "", "running", earcon=None)
-                    res = await execute_tool(self.router, self.task, fc.name, dict(fc.args or {}), fc.id or fc.name)
+                    res = await execute_tool(self.router, task, fc.name, dict(fc.args or {}), fc.id or fc.name)
                     self.recent.append(f"{fc.name}({_brief(fc.args)})" + ("" if res.ok else " failed"))
-                    self._last_error = res.error                      # a later call that works clears an earlier failure
-                    if res.ok and self.task is not None:              # the action has happened: say so now
-                        await self._ui(self.task.utterance[:60].rstrip(".") or "Done", res.output[:200] if fc.name == "cli_run" else "", "done")
+                    if task is self.task:                             # else the user has already pressed again
+                        self._did.append(f"{fc.name}({_brief(fc.args)})" + (" ok" if res.ok else f" FAILED: {res.error[:80]}"))
+                        self._last_tool = fc.name
+                        self._last_error = res.error                  # a later call that works clears an earlier failure
+                        if res.ok:                                    # the action has happened: say so now
+                            await self._ui(task.utterance[:60].rstrip(".") or "Done", res.output[:200] if fc.name == "cli_run" else "", "done")
                     if res.mutated:
                         await self._post_action_frame()
                     if self.is_open:
@@ -400,13 +412,13 @@ class LiveSessionManager:
         if self.is_open and self.task is task and task is not None and not task.utterance and not self._turn_calls and not self._reply and not self.ptt_active:
             await self._ui(NOT_HEARD, "", "error")
 
-    async def _heard_something(self) -> bool:
+    async def _heard_something(self, task: Any) -> bool:
         """The transcript travels separately from the tool call. Nothing runs until it is here: it is also what the gate compares with."""
         for _ in range(HEARD_WAIT_STEPS):
-            if self.task is None or self.task.utterance.strip() or not self.is_open:
+            if task is None or task is not self.task or task.utterance.strip() or not self.is_open:
                 break
             await self._sleep(0.05)
-        return bool(self.task and self.task.utterance.strip()) and self.is_open
+        return bool(task is not None and task is self.task and task.utterance.strip()) and self.is_open
 
     async def _turn_complete(self) -> None:
         self._turn_open = False
@@ -414,9 +426,12 @@ class LiveSessionManager:
         t = self.task
         said_done = reply.lower().rstrip(".!") == "done"
         # A refused first try followed by one that worked is a success; a refusal the model then talks about is not.
-        ok = not self._last_error and (not (t and (t.denied or t.declined)) or said_done)
-        if t is not None and not t.utterance and not self._turn_calls and not reply:
-            ok, reply = False, NOT_HEARD
+        refused = bool(t and (t.denied or t.declined))
+        ok = not self._last_error and (not refused or said_done)
+        if ok and refused and self._last_tool in ("open_app", "open_url") and not OPENING.search(t.utterance):
+            ok, reply = False, BLOCKED                                # only brought an app forward: the thing asked for did not happen
+        if t is not None and not t.utterance.strip():
+            ok, reply, self._last_error = False, NOT_HEARD, NOT_HEARD
         if not ok and self._last_error:
             reply = reply if reply and not reply.lower().startswith("done") else self._last_error
         res = LiveTurnResult(ok, reply, self._turn_calls, bool(t and t.denied), bool(t and t.declined), t.confirmations if t else 0,
@@ -426,10 +441,11 @@ class LiveSessionManager:
         if ok:
             await self._ui(asked, answer, "done", earcon="done")
         else:
-            await self._ui("Didn't work: " + asked[:44], answer, "error", earcon="error")
+            silent = reply == NOT_HEARD
+            await self._ui(NOT_HEARD if silent else "Didn't work: " + asked[:44], "" if silent else answer, "error", earcon="error")
         if t is not None and getattr(t, "source", "") != "handsfree" and hasattr(self.orch, "note") and not self._turn_done:
             from ..main import RunResult
-            self.orch.note("ptt", t.utterance, RunResult(t.id, t.utterance, ok, "live", message=f"{self._turn_calls} action(s) {reply}"))
+            self.orch.note("ptt", t.utterance, RunResult(t.id, t.utterance, ok, "live", message=f"held {self._held:.1f}s [{'; '.join(self._did)}] {reply}"[:300]))
         if self.s.voice_replies and reply and self.daemon:
             try:
                 await self.daemon.call("tts.say", text=reply[:200])

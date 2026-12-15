@@ -84,6 +84,11 @@ def _named(host: str, utterance: str, sites: Mapping[str, str]) -> bool:
     return False
 
 
+def names_host(host: str, name: str, sites: Mapping[str, str]) -> bool:
+    """Is `host` the site called `name`? For finding an open tab, so any ordinary subdomain counts (mail.google.com is not "google")."""
+    return bool(host) and _named(host, f"open {name}", sites)
+
+
 def judge(url: str, utterance: str, sites: Mapping[str, str], allowed_hosts: Iterable[str] = ()) -> Said | None:
     try:
         p = urlparse(url)
