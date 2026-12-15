@@ -44,7 +44,8 @@ class LiveSettings:
     jpeg_quality: int = 70
     voice_replies: bool = False
     post_action_delay_ms: int = 150
-    key_envs: list[str] = field(default_factory=lambda: ["GEMINI_API_KEY", "GOOGLE_API_KEY"])
+    api_version: str = "v1beta"           # the SDK default (v1) answers 404 for Live on this account; v1beta/v1alpha connect
+    key_envs: list[str] = field(default_factory=lambda: ["GEMINI_LIVE_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"])
     vocabulary_cap: int = 200
 
     @classmethod
@@ -99,4 +100,5 @@ class GeminiLiveClient:
         if not key:
             raise RuntimeError("no GEMINI_API_KEY / GOOGLE_API_KEY in the environment")
         from google import genai
-        return genai.Client(api_key=key).aio.live.connect(model=self.s.model, config=config)
+        client = genai.Client(api_key=key, http_options=types.HttpOptions(api_version=self.s.api_version))
+        return client.aio.live.connect(model=self.s.model, config=config)

@@ -99,10 +99,10 @@ cd "$ROOT/orchestrator"
 RUN=(uv run)
 if [ "$LOCAL" = "1" ]; then
   export VOICEOS_OFFLINE=1 VOICEOS_LOCAL_ONLY=1
-  RUN=(env -u GEMINI_API_KEY -u GOOGLE_API_KEY -u ANTHROPIC_API_KEY -u DEEPGRAM_API_KEY -u OPENAI_API_KEY uv run)
+  RUN=(env -u GEMINI_LIVE_API_KEY -u GEMINI_API_KEY -u GOOGLE_API_KEY -u ANTHROPIC_API_KEY -u DEEPGRAM_API_KEY -u OPENAI_API_KEY uv run)
   echo "[run] local-only: no network tiers, no API keys"
-elif [ -z "${GEMINI_API_KEY:-}${GOOGLE_API_KEY:-}" ] && command -v key >/dev/null 2>&1 && key list 2>/dev/null | grep -q '^GEMINI_API_KEY '; then
-  RUN=(key run GEMINI_API_KEY -- uv run)
+elif [ -z "${GEMINI_LIVE_API_KEY:-}${GEMINI_API_KEY:-}${GOOGLE_API_KEY:-}" ] && command -v key >/dev/null 2>&1 && key list 2>/dev/null | grep -q '^GEMINI_LIVE_API_KEY'; then
+  RUN=(key run GEMINI_LIVE_API_KEY -- uv run)
 fi
 if [ "$CHECK" = "1" ]; then
   "${RUN[@]}" voice-os check

@@ -116,3 +116,12 @@ def test_label_resolution_is_host_side_and_picks_the_smallest_element():
     assert LiveToolRouter.label_at(world, 900, 700) == "Window"
     assert LiveToolRouter.label_at(world, 5000, 5000) == ""
     assert LiveToolRouter.element_label(world, "e2") == "Send" and LiveToolRouter.element_label(world, "e9") is None
+
+
+def test_live_uses_v1beta_and_prefers_the_dedicated_key(monkeypatch):
+    s = LiveSettings.from_config(load_config().models)
+    assert s.api_version == "v1beta"                                  # the SDK default (v1) is HTTP 404 for Live
+    assert s.key_envs[0] == "GEMINI_LIVE_API_KEY"
+    monkeypatch.setenv("GEMINI_API_KEY", "old")
+    monkeypatch.setenv("GEMINI_LIVE_API_KEY", "new")
+    assert GeminiLiveClient(s).api_key() == "new"

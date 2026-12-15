@@ -72,7 +72,8 @@ live:
   jpeg_quality: 70
   post_action_delay_ms: 150
   voice_replies: false              # silent by default: earcons + HUD; true speaks the model's short reply
-  key_envs: ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
+  api_version: "v1beta"             # verified 2026-12-15: v1 (SDK default) gives HTTP 404 for Live; v1beta connects
+  key_envs: ["GEMINI_LIVE_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"]
 
 memory_budget_mb:
   total_active: 1536
