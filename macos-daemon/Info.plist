@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>ai.voiceos.daemon</string>
+  <key>CFBundleName</key><string>voiceos-daemon</string>
+  <key>CFBundleVersion</key><string>1.0</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>voice-os listens for your voice commands. Audio never leaves this Mac unless you set a cloud ASR key.</string>
+  <key>NSAppleEventsUsageDescription</key><string>voice-os runs JXA automation you ask for by voice.</string>
+</dict>
+</plist>

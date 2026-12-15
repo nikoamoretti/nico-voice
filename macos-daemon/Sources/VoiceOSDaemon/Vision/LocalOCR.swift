@@ -1,0 +1,174 @@
+import Foundation
+import AppKit
+import ScreenCaptureKit
+import Vision
+
+/// xxHash64 with the four accumulators held in one SIMD4 register.
+enum XXH64 {
+    private static let p1: UInt64 = 0x9E3779B185EBCA87
+    private static let p2: UInt64 = 0xC2B2AE3D27D4EB4F
+    private static let p3: UInt64 = 0x165667B19E3779F9
+    private static let p4: UInt64 = 0x85EBCA77C2B2AE63
+    private static let p5: UInt64 = 0x27D4EB2F165667C5
+
+    @inline(__always) private static func rotl(_ x: UInt64, _ r: UInt64) -> UInt64 { (x << r) | (x >> (64 - r)) }
+    @inline(__always) private static func rotl4(_ x: SIMD4<UInt64>, _ r: UInt64) -> SIMD4<UInt64> {
+        (x &<< SIMD4(repeating: r)) | (x &>> SIMD4(repeating: 64 - r))
+    }
+    @inline(__always) private static func round(_ acc: UInt64, _ input: UInt64) -> UInt64 {
+        rotl(acc &+ input &* p2, 31) &* p1
+    }
+    @inline(__always) private static func merge(_ acc: UInt64, _ v: UInt64) -> UInt64 {
+        (acc ^ round(0, v)) &* p1 &+ p4
+    }
+
+    static func hash(_ base: UnsafeRawPointer, _ len: Int, seed: UInt64 = 0) -> UInt64 {
+        var p = base
+        let end = base + len
+        var h: UInt64
+        if len >= 32 {
+            var acc = SIMD4<UInt64>(seed &+ p1 &+ p2, seed &+ p2, seed, seed &- p1)
+            let limit = end - 32
+            while p <= limit {
+                let lanes = SIMD4<UInt64>(p.loadUnaligned(as: UInt64.self),
+                                          (p + 8).loadUnaligned(as: UInt64.self),
+                                          (p + 16).loadUnaligned(as: UInt64.self),
+                                          (p + 24).loadUnaligned(as: UInt64.self))
+                acc = rotl4(acc &+ lanes &* SIMD4(repeating: p2), 31) &* SIMD4(repeating: p1)
+                p += 32
+            }
+            h = rotl(acc[0], 1) &+ rotl(acc[1], 7) &+ rotl(acc[2], 12) &+ rotl(acc[3], 18)
+            for i in 0..<4 { h = merge(h, acc[i]) }
+        } else {
+            h = seed &+ p5
+        }
+        h = h &+ UInt64(len)
+        while p + 8 <= end {
+            h ^= round(0, p.loadUnaligned(as: UInt64.self))
+            h = rotl(h, 27) &* p1 &+ p4
+            p += 8
+        }
+        if p + 4 <= end {
+            h ^= UInt64(p.loadUnaligned(as: UInt32.self)) &* p1
+            h = rotl(h, 23) &* p2 &+ p3
+            p += 4
+        }
+        while p < end {
+            h ^= UInt64(p.load(as: UInt8.self)) &* p5
+            h = rotl(h, 11) &* p1
+            p += 1
+        }
+        h ^= h >> 33; h = h &* p2; h ^= h >> 29; h = h &* p3; h ^= h >> 32
+        return h
+    }
+}
+
+struct OCRLine: Sendable {
+    let text: String
+    let rect: [Double]  // x, y, w, h in window-image pixels, top-left origin
+    var json: [String: Any] { ["text": text, "rect": rect] }
+}
+
+/// Window capture (ScreenCaptureKit) + 64 px tile hashing + macOS 15 `RecognizeTextRequest`.
+/// Unchanged tiles are never re-recognised.
+final class LocalOCR: @unchecked Sendable {
+    static let tile = 64
+    private struct Cache { var hashes: [UInt64] = []; var cols = 0; var rows = 0; var size = CGSize.zero; var lines: [OCRLine] = []; var pid: pid_t = 0 }
+    private let cache = Locked<Cache>(Cache())
+
+    static func tileHashes(_ img: CGImage) -> (hashes: [UInt64], cols: Int, rows: Int)? {
+        guard let data = img.dataProvider?.data, let base = CFDataGetBytePtr(data) else { return nil }
+        let bpp = img.bitsPerPixel / 8, bpr = img.bytesPerRow
+        let cols = (img.width + tile - 1) / tile, rows = (img.height + tile - 1) / tile
+        var out = [UInt64](repeating: 0, count: cols * rows)
+        let raw = UnsafeRawPointer(base)
+        for ty in 0..<rows {
+            for tx in 0..<cols {
+                let x0 = tx * tile, x1 = min(img.width, x0 + tile)
+                var h: UInt64 = 0
+                for y in (ty * tile)..<min(img.height, ty * tile + tile) {
+                    h = XXH64.hash(raw + y * bpr + x0 * bpp, (x1 - x0) * bpp, seed: h)
+                }
+                out[ty * cols + tx] = h
+            }
+        }
+        return (out, cols, rows)
+    }
+
+    func scanWindow(pid wanted: pid_t?, requestPermission: Bool) async throws -> JObj {
+        let t0 = nowMs()
+        guard CGPreflightScreenCaptureAccess() else {
+            if requestPermission { _ = CGRequestScreenCaptureAccess() }
+            throw RPCError.denied("screen recording permission not granted (System Settings > Privacy > Screen Recording)")
+        }
+        let pid = wanted ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        guard let win = content.windows
+            .filter({ $0.owningApplication?.processID == pid && $0.windowLayer == 0 && $0.frame.width > 40 })
+            .max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) else {
+            throw RPCError.failed("no on-screen window for pid \(pid)")
+        }
+        let filter = SCContentFilter(desktopIndependentWindow: win)
+        let cfg = SCStreamConfiguration()
+        let scale = min(1.0, 1600.0 / max(1, win.frame.width))
+        cfg.width = max(64, Int(win.frame.width * scale))
+        cfg.height = max(64, Int(win.frame.height * scale))
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        cfg.showsCursor = false
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        let captureMs = nowMs() - t0
+
+        guard let th = Self.tileHashes(image) else { throw RPCError.failed("pixel access failed") }
+        let prev = cache.value
+        let size = CGSize(width: image.width, height: image.height)
+        var dirty: [Int] = []
+        let comparable = prev.pid == pid && prev.size == size && prev.hashes.count == th.hashes.count
+        if comparable { for i in 0..<th.hashes.count where th.hashes[i] != prev.hashes[i] { dirty.append(i) } }
+
+        var lines: [OCRLine]
+        var mode: String
+        if comparable && dirty.isEmpty {
+            lines = prev.lines; mode = "cached"
+        } else if comparable && Double(dirty.count) / Double(th.hashes.count) < 0.5 {
+            // Recognise only the bounding box of the dirty tiles, keep cached lines elsewhere.
+            let cols = th.cols
+            let xs = dirty.map { $0 % cols }, ys = dirty.map { $0 / cols }
+            let t = Self.tile
+            let rect = CGRect(x: xs.min()! * t, y: ys.min()! * t,
+                              width: min(image.width, (xs.max()! + 1) * t) - xs.min()! * t,
+                              height: min(image.height, (ys.max()! + 1) * t) - ys.min()! * t)
+            let kept = prev.lines.filter { l in
+                !CGRect(x: l.rect[0], y: l.rect[1], width: l.rect[2], height: l.rect[3]).intersects(rect)
+            }
+            let fresh = try await Self.recognize(image, crop: rect)
+            lines = kept + fresh; mode = "partial"
+        } else {
+            lines = try await Self.recognize(image, crop: nil); mode = "full"
+        }
+        cache.with { $0 = Cache(hashes: th.hashes, cols: th.cols, rows: th.rows, size: size, lines: lines, pid: pid) }
+        return JObj([
+            "mode": mode, "pid": Int(pid), "tainted": true,  // anything on screen may be attacker-controlled
+            "window": ["width": image.width, "height": image.height],
+            "dirty_tiles": dirty.count, "total_tiles": th.hashes.count,
+            "capture_ms": captureMs, "total_ms": nowMs() - t0,
+            "text": lines.map(\.text).joined(separator: "\n"),
+            "lines": lines.prefix(300).map(\.json),
+        ])
+    }
+
+    /// macOS 15+ Swift-concurrency Vision API (`RecognizeTextRequest`, not `VNRecognizeTextRequest`).
+    static func recognize(_ image: CGImage, crop: CGRect?) async throws -> [OCRLine] {
+        let target = crop.flatMap { image.cropping(to: $0) } ?? image
+        var req = RecognizeTextRequest()
+        req.recognitionLevel = .fast
+        req.usesLanguageCorrection = false
+        let obs = try await req.perform(on: target)
+        let ox = crop?.minX ?? 0, oy = crop?.minY ?? 0
+        let size = CGSize(width: target.width, height: target.height)
+        return obs.compactMap { o in
+            guard let c = o.topCandidates(1).first else { return nil }
+            let r = o.boundingBox.toImageCoordinates(size, origin: .upperLeft)
+            return OCRLine(text: c.string, rect: [Double(r.minX + ox), Double(r.minY + oy), Double(r.width), Double(r.height)])
+        }
+    }
+}

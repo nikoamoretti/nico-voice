@@ -1,0 +1,93 @@
+# voice-os permissions. Enforced in host code (Swift daemon + Python policy gate), never by an LLM.
+version: 1
+
+feature_flags:
+  enable_private_skylight: false     # SLEventPostToPid background posting. Off by default.
+  enable_cloud_tier2: true           # Tier-2 only runs if an API key is also present.
+  enable_deepgram: true              # Only used when DEEPGRAM_API_KEY is set.
+  speculative_prefetch: true         # Pre-EOU prefetch, read-only Tier-0 calls only.
+  offline_only: false                # true = never touch the network.
+
+allowed_apps:
+  - Finder
+  - Safari
+  - Google Chrome
+  - Chromium
+  - Terminal
+  - iTerm2
+  - Xcode
+  - Visual Studio Code
+  - Cursor
+  - Notes
+  - Calendar
+  - Mail
+  - Messages
+  - Music
+  - Spotify
+  - System Settings
+  - Preview
+  - Slack
+
+allowed_paths:
+  - "~/Desktop"
+  - "~/Documents"
+  - "~/Downloads"
+  - "~/projects"
+  - "~/voice-os"
+  - "~/.voice-os/workspace"
+
+denied_paths:
+  - "~/.ssh"
+  - "~/.aws"
+  - "~/.gnupg"
+  - "~/.config/gcloud"
+  - "~/.kube"
+  - "~/.local/bin/key"
+  - "~/Library/Keychains"
+  - "~/Library/Cookies"
+  - "~/Library/Application Support/Google/Chrome"
+  - "~/Library/Application Support/VoiceOS/daemon.sock"
+  - "~/.voice-os/trajectories.db"
+  - "~/.env"
+  - "/etc"
+  - "/System"
+  - "/private/etc"
+
+allowed_domains:
+  - "github.com"
+  - "docs.python.org"
+  - "developer.apple.com"
+  - "stackoverflow.com"
+  - "wikipedia.org"
+  - "google.com"
+  - "localhost"
+
+# A tainted value (read from web, email, PDF, OCR) reaching any of these is Tier 2: hard pause.
+taint_sinks:
+  - network_request
+  - shell_exec
+  - send_message
+  - send_email
+  - file_write_outside_workspace
+  - clipboard_write
+  - cdp_navigate_external
+  - applescript_do_shell
+
+taint_sources:
+  - web_page
+  - email
+  - pdf
+  - ocr
+  - clipboard
+  - chat_message
+  - file_from_download
+
+safety:
+  confidence_tau: 0.92
+  kill_switch_double_escape_ms: 300
+  snapshot_dir: "~/.voice-os/snapshots"
+  snapshot_max_bytes: 536870912       # 512 MB cap per snapshot; larger paths force Tier 2
+  confirm_phrases: ["confirm", "yes confirm", "do it"]
+
+battery:
+  bypass_local_below_percent: 10

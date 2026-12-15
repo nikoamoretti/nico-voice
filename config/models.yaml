@@ -1,0 +1,63 @@
+# Model locations and endpoints. Everything local lives in ~/.voice-os/models.
+models_dir: "~/.voice-os/models"
+
+vad:
+  path: "~/.voice-os/models/silero_vad.onnx"
+  url: "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx"
+  threshold: 0.5
+  frame_ms: 32          # 512 samples at 16 kHz
+
+eou:
+  # Semantic end-of-utterance. Heuristic fallback works with no model present.
+  path: "~/.voice-os/models/SmolLM2-135M-Instruct-Q4_K_M.gguf"
+  url: "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf"
+  silence_ms_min: 350
+  silence_ms_max: 1200
+
+asr:
+  offline:
+    engine: "sherpa-onnx"
+    dir: "~/.voice-os/models/asr"
+    archive_url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-2023-06-26.tar.bz2"
+  cloud:
+    engine: "deepgram"
+    url: "wss://api.deepgram.com/v1/listen"
+    model: "nova-3"
+    env_key: "DEEPGRAM_API_KEY"
+    max_keyterms: 500
+
+tier1:
+  server_url: "http://127.0.0.1:8089/v1/chat/completions"
+  port: 8089
+  model_path: "~/.voice-os/models/Qwen3-0.6B-Q4_K_M.gguf"
+  url: "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf"
+  alt_model_path: "~/.voice-os/models/Qwen3-1.7B-Q4_K_M.gguf"
+  ctx_size: 2048
+  max_prompt_tokens: 2048
+  max_ax_elements: 150
+  max_resident_mb: 1100
+  tau: 0.92
+
+tier2:
+  provider: "anthropic"             # anthropic | openai_compatible
+  anthropic:
+    url: "https://api.anthropic.com/v1/messages"
+    env_key: "ANTHROPIC_API_KEY"
+    fast_model: "claude-sonnet-5-5"
+    deep_model: "claude-opus-5-5"
+    version: "2023-06-01"
+  openai_compatible:
+    url: "https://api.openai.com/v1/chat/completions"
+    env_key: "OPENAI_API_KEY"
+    model: "gpt-4.1-mini"
+  batch_min_steps: 5
+  batch_max_steps: 10
+  ttft_budget_ms: 750
+
+memory_budget_mb:
+  total_active: 1536
+  total_peak: 2048
+  macos_daemon: 120
+  vad_eou: 140
+  asr: 260
+  tier1: 1100

@@ -1,0 +1,166 @@
+import Foundation
+import Darwin
+
+/// Owner-only (0600) Unix domain socket speaking newline-delimited JSON-RPC 2.0.
+/// There is deliberately no TCP/WebSocket listener anywhere in this daemon.
+final class UnixSocketServer: @unchecked Sendable {
+    typealias Handler = @Sendable (String, JObj, Connection) async throws -> JObj
+
+    final class Connection: @unchecked Sendable {
+        let fd: Int32
+        private let writeLock = NSLock()
+        private let topicSet = Locked<Set<String>>([])
+        init(fd: Int32) { self.fd = fd }
+
+        func subscribe(_ topics: [String]) { topicSet.with { $0.formUnion(topics) } }
+        func isSubscribed(_ topic: String) -> Bool { topicSet.value.contains(topic) }
+
+        func send(_ obj: [String: Any]) {
+            guard JSONSerialization.isValidJSONObject(obj),
+                  var data = try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes]) else { return }
+            data.append(0x0A)
+            writeLock.lock(); defer { writeLock.unlock() }
+            data.withUnsafeBytes { raw in
+                var off = 0
+                while off < raw.count {
+                    let n = Darwin.write(fd, raw.baseAddress! + off, raw.count - off)
+                    if n <= 0 { if errno == EINTR || errno == EAGAIN { continue }; return }
+                    off += n
+                }
+            }
+        }
+    }
+
+    let path: String
+    private let handler: Handler
+    private var listenFD: Int32 = -1
+    private let connections = Locked<[Int32: Connection]>([:])
+    private static let maxLine = 1 << 20
+
+    init(path: String, handler: @escaping Handler) {
+        self.path = path
+        self.handler = handler
+    }
+
+    static func makeAddr(_ path: String) -> sockaddr_un? {
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8CString)
+        guard bytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else { return nil }
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            for (i, b) in bytes.enumerated() { raw[i] = UInt8(bitPattern: b) }
+        }
+        return addr
+    }
+
+    private static func isLive(path: String) -> Bool {
+        guard var addr = makeAddr(path) else { return false }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        return rc == 0
+    }
+
+    func start() throws {
+        let dir = (path as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        chmod(dir, 0o700)
+        if FileManager.default.fileExists(atPath: path) {
+            if Self.isLive(path: path) { throw RPCError.failed("another daemon already listens on \(path)") }
+            unlink(path)
+        }
+        guard var addr = Self.makeAddr(path) else { throw RPCError.failed("socket path too long") }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw RPCError.failed("socket() failed errno=\(errno)") }
+        let old = umask(0o177)  // socket is created 0600 from the start, no race window
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        umask(old)
+        guard rc == 0 else { close(fd); throw RPCError.failed("bind failed errno=\(errno)") }
+        chmod(path, 0o600)
+        guard listen(fd, 16) == 0 else { close(fd); throw RPCError.failed("listen failed") }
+        listenFD = fd
+        let lfd = fd
+        Thread.detachNewThread { [self] in self.acceptLoop(lfd) }
+    }
+
+    func stop() {
+        if listenFD >= 0 { close(listenFD); listenFD = -1 }
+        connections.with { c in for (_, v) in c { close(v.fd) }; c.removeAll() }
+        unlink(path)
+    }
+
+    private func acceptLoop(_ lfd: Int32) {
+        while true {
+            let cfd = accept(lfd, nil, nil)
+            if cfd < 0 { if errno == EINTR { continue }; return }
+            var one: Int32 = 1
+            setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            var uid: uid_t = 0, gid: gid_t = 0
+            guard getpeereid(cfd, &uid, &gid) == 0, uid == getuid() else { close(cfd); continue }
+            let conn = Connection(fd: cfd)
+            connections.with { $0[cfd] = conn }
+            Thread.detachNewThread { [self] in self.readLoop(conn) }
+        }
+    }
+
+    private func readLoop(_ conn: Connection) {
+        var buf = Data()
+        var chunk = [UInt8](repeating: 0, count: 65536)
+        while true {
+            let n = read(conn.fd, &chunk, chunk.count)
+            if n < 0 && errno == EINTR { continue }
+            if n <= 0 { break }
+            buf.append(chunk, count: n)
+            if buf.count > Self.maxLine && !buf.contains(0x0A) { break }
+            while let nl = buf.firstIndex(of: 0x0A) {
+                let line = buf.subdata(in: buf.startIndex..<nl)
+                buf.removeSubrange(buf.startIndex...nl)
+                if line.isEmpty { continue }
+                let h = handler
+                Task { await Self.process(line, conn, h) }
+            }
+        }
+        connections.with { _ = $0.removeValue(forKey: conn.fd) }
+        close(conn.fd)
+    }
+
+    private static func process(_ line: Data, _ conn: Connection, _ handler: Handler) async {
+        guard let any = try? JSONSerialization.jsonObject(with: line),
+              let req = any as? [String: Any], let method = req["method"] as? String else {
+            conn.send(["jsonrpc": "2.0", "id": NSNull(), "error": ["code": -32700, "message": "parse error"]])
+            return
+        }
+        let id = req["id"]
+        let params = JObj((req["params"] as? [String: Any]) ?? [:])
+        do {
+            let result = try await handler(method, params, conn)
+            if let id { conn.send(["jsonrpc": "2.0", "id": id, "result": result.d]) }
+        } catch let e as RPCError {
+            if let id { conn.send(["jsonrpc": "2.0", "id": id, "error": ["code": e.code, "message": e.message]]) }
+        } catch {
+            if let id { conn.send(["jsonrpc": "2.0", "id": id, "error": ["code": -32603, "message": "\(error)"]]) }
+        }
+    }
+
+    /// Push a JSON-RPC notification to every connection subscribed to `topic`.
+    func broadcast(topic: String, params: [String: Any]) {
+        let all = connections.value.values.filter { $0.isSubscribed(topic) }
+        guard !all.isEmpty else { return }
+        let msg: [String: Any] = ["jsonrpc": "2.0", "method": topic, "params": params]
+        for c in all { c.send(msg) }
+    }
+
+    func hasSubscribers(_ topic: String) -> Bool {
+        connections.value.values.contains { $0.isSubscribed(topic) }
+    }
+}

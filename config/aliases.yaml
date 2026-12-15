@@ -1,0 +1,128 @@
+# Tier-0 aliases: 1-2 word voice commands resolved by a trie/fuzzy matcher, no model involved.
+# Step fields: driver (builtin|cli|jxa|ax|cdp), op/cmd/script, reversibility (0 read-only,
+# 1 reversible local mutation, 2 irreversible), mutating (bool), and optional snapshot paths.
+version: 1
+aliases:
+  - id: undo_last
+    phrases: ["undo last", "undo that", "undo"]
+    steps: [{driver: builtin, op: undo_last, reversibility: 0, mutating: false}]
+
+  - id: whats_open
+    phrases: ["what's open", "whats open", "status"]
+    steps: [{driver: builtin, op: world_snapshot, reversibility: 0, mutating: false}]
+
+  - id: battery
+    phrases: ["battery", "power"]
+    steps: [{driver: cli, cmd: ["pmset", "-g", "batt"], reversibility: 0, mutating: false}]
+
+  - id: time
+    phrases: ["time", "what time"]
+    steps: [{driver: cli, cmd: ["date", "+%H:%M"], reversibility: 0, mutating: false}]
+
+  - id: git_status
+    phrases: ["git status", "repo status"]
+    steps: [{driver: cli, cmd: ["git", "status", "--short", "--branch"], reversibility: 0, mutating: false}]
+
+  - id: git_branch
+    phrases: ["git branch", "which branch"]
+    steps: [{driver: cli, cmd: ["git", "branch", "--show-current"], reversibility: 0, mutating: false}]
+
+  - id: git_log
+    phrases: ["git log", "recent commits"]
+    steps: [{driver: cli, cmd: ["git", "log", "--oneline", "-n", "10"], reversibility: 0, mutating: false}]
+
+  - id: volume_up
+    phrases: ["volume up", "louder"]
+    steps: [{driver: jxa, script: "var a=Application.currentApplication();a.includeStandardAdditions=true;var v=a.getVolumeSettings().outputVolume;a.setVolume(null,{outputVolume:Math.min(100,v+10)});", reversibility: 1, mutating: true}]
+
+  - id: volume_down
+    phrases: ["volume down", "quieter"]
+    steps: [{driver: jxa, script: "var a=Application.currentApplication();a.includeStandardAdditions=true;var v=a.getVolumeSettings().outputVolume;a.setVolume(null,{outputVolume:Math.max(0,v-10)});", reversibility: 1, mutating: true}]
+
+  - id: mute
+    phrases: ["mute", "silence"]
+    steps: [{driver: jxa, script: "var a=Application.currentApplication();a.includeStandardAdditions=true;a.setVolume(null,{outputMuted:true});", reversibility: 1, mutating: true}]
+
+  - id: unmute
+    phrases: ["unmute"]
+    steps: [{driver: jxa, script: "var a=Application.currentApplication();a.includeStandardAdditions=true;a.setVolume(null,{outputMuted:false});", reversibility: 1, mutating: true}]
+
+  - id: dark_mode
+    phrases: ["dark mode", "toggle dark"]
+    steps: [{driver: jxa, script: "var se=Application('System Events');se.appearancePreferences.darkMode=!se.appearancePreferences.darkMode();", reversibility: 1, mutating: true}]
+
+  - id: open_safari
+    phrases: ["open safari", "safari"]
+    steps: [{driver: cli, cmd: ["open", "-g", "-a", "Safari"], reversibility: 1, mutating: true}]
+
+  - id: open_finder
+    phrases: ["open finder", "finder"]
+    steps: [{driver: cli, cmd: ["open", "-g", "-a", "Finder"], reversibility: 1, mutating: true}]
+
+  - id: open_terminal
+    phrases: ["open terminal", "terminal"]
+    steps: [{driver: cli, cmd: ["open", "-g", "-a", "Terminal"], reversibility: 1, mutating: true}]
+
+  - id: open_notes
+    phrases: ["open notes", "notes"]
+    steps: [{driver: cli, cmd: ["open", "-g", "-a", "Notes"], reversibility: 1, mutating: true}]
+
+  - id: open_calendar
+    phrases: ["open calendar", "calendar"]
+    steps: [{driver: cli, cmd: ["open", "-g", "-a", "Calendar"], reversibility: 1, mutating: true}]
+
+  - id: open_downloads
+    phrases: ["open downloads", "downloads"]
+    steps: [{driver: cli, cmd: ["open", "-g", "~/Downloads"], reversibility: 1, mutating: true}]
+
+  - id: open_chrome
+    phrases: ["open chrome", "chrome"]
+    steps: [{driver: cdp, op: ensure_browser, reversibility: 1, mutating: true}]
+
+  - id: new_tab
+    phrases: ["new tab"]
+    steps: [{driver: cdp, op: new_tab, args: {url: "about:blank"}, reversibility: 1, mutating: true}]
+
+  - id: close_tab
+    phrases: ["close tab"]
+    steps: [{driver: cdp, op: close_tab, reversibility: 1, mutating: true}]
+
+  - id: reload
+    phrases: ["reload", "refresh"]
+    steps: [{driver: cdp, op: reload, reversibility: 1, mutating: true}]
+
+  - id: page_title
+    phrases: ["page title", "which page"]
+    steps: [{driver: cdp, op: get_title, reversibility: 0, mutating: false, taints: true}]
+
+  - id: play_pause
+    phrases: ["play", "pause", "play pause"]
+    steps: [{driver: jxa, script: "Application('Music').playpause();", reversibility: 1, mutating: true}]
+
+  - id: next_track
+    phrases: ["next track", "skip"]
+    steps: [{driver: jxa, script: "Application('Music').nextTrack();", reversibility: 1, mutating: true}]
+
+  - id: screenshot
+    phrases: ["screenshot", "capture screen"]
+    steps: [{driver: cli, cmd: ["screencapture", "-x", "~/.voice-os/workspace/shot.png"], reversibility: 1, mutating: true, snapshot: ["~/.voice-os/workspace"]}]
+
+  - id: read_screen
+    phrases: ["read screen", "read window"]
+    steps: [{driver: builtin, op: ocr_scan_window, reversibility: 0, mutating: false, taints: true}]
+
+  - id: clean_workspace
+    phrases: ["clean workspace"]
+    steps: [{driver: cli, cmd: ["rm", "-rf", "~/.voice-os/workspace/tmp"], reversibility: 1, mutating: true, snapshot: ["~/.voice-os/workspace"]}]
+
+  - id: lock_screen
+    phrases: ["lock screen", "lock"]
+    steps: [{driver: cli, cmd: ["pmset", "displaysleepnow"], reversibility: 1, mutating: true}]
+
+  - id: ripgrep_todo
+    phrases: ["find todos", "todos"]
+    steps: [{driver: cli, cmd: ["rg", "--no-heading", "-n", "TODO|FIXME", "."], reversibility: 0, mutating: false}]
+
+  - id: stop_everything
+    phrases: ["stop", "abort", "cancel all"]
+    steps: [{driver: builtin, op: system_abort, reversibility: 0, mutating: false}]

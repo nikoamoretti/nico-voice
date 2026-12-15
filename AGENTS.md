@@ -1,0 +1,49 @@
+# voice-os: architecture and operating spec
+
+A local-first, voice-driven Hybrid OS Orchestrator for macOS on Apple Silicon (M2, 16 GB).
+It compiles spoken intent into a few deterministic calls. It is not a screenshot-and-click loop.
+
+## Why it is fast
+1. **Abstraction compression**: 15 to 100 GUI clicks become 1 to 4 CLI, API, JXA, LSP, Accessibility (DMI) or extension-free CDP calls.
+2. **Parallel concurrency**: several spoken tasks queue and run in isolated background workers without taking foreground focus.
+3. **Tiered latency**: warm world state (IPC lookup 5 ms or less), Tier-0 aliases and compiled DAGs (under 10 ms), Tier-1 local router (200 ms or less), Tier-2 cloud with 5 to 10 speculative steps (TTFT 750 ms or less). Mutations are verified by OS events (AXObserver, CDP DOM observers, FSEvents, tile hashes), not by screenshots.
+
+## Processes and budget (all voice-os processes: 1.5 GB active, 2.0 GB peak)
+| Process | Budget |
+|---|---|
+| `macos-daemon` (Swift 6) | 120 MB |
+| VAD (Silero ONNX) + EOU | 140 MB |
+| Streaming ASR (sherpa-onnx offline, or Deepgram Nova-3 when `DEEPGRAM_API_KEY` is set) | 260 MB |
+| Tier-1 `llama-server` (Qwen3-0.6B or 1.7B, Q4_K_M, Metal) | 1.1 GB |
+Never load a 4B+ model or a local VLM. Tier-1 prompts are capped at 2,048 tokens: a locked static prefix (KV reuse) plus an active-window AX delta of at most 150 elements. If unplugged and battery is under 10%, Tier-1 skips Metal and goes to Tier-0 rules or the regional cloud API.
+
+## Tiers
+- **Tier 0**: `config/aliases.yaml`, trie plus fuzzy match, compiled DAGs.
+- **Tier 1**: local router, `json_schema` constrained decoding, calibrated confidence. Escalate to Tier 2 if confidence < 0.92 or the JSON fails validation.
+- **Tier 2**: cloud (Anthropic `claude-sonnet-5-5`, or OpenAI-compatible endpoint). Emits 5 to 10 steps with preconditions.
+- **Tier 3**: escalation to `claude-opus-5-5` when Tier 2 fails or a precondition breaks.
+
+## Action ladder
+Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extension-free CDP in an isolated profile. Rung 4: foreground fallback. No Space switching. Never rely on `CGEvent.postToPid` for Chrome. `SLEventPostToPid` stays behind `enable_private_skylight: false`.
+
+## macOS rules (non-negotiable)
+1. Sign `macos-daemon` with the persistent `VoiceOSDevCert`, never ad-hoc (`--sign -`), so TCC grants survive rebuilds.
+2. Chromium and Electron: set `AXManualAccessibility = true` per PID, re-applied when the PID changes. Never touch `AXEnhancedUserInterface`.
+3. OCR uses the macOS 15+ `RecognizeTextRequest`, not `VNRecognizeTextRequest`.
+4. Silent by default. Earcons (`ack`, `exec`, `done`, `error`, `confirm`) plus the HUD. TTS only for disambiguation or Tier-2 confirmation, ducked on VAD speech onset.
+5. Pre-EOU speculation is read-only Tier-0 prefetch. A mutating call never runs before confirmed end of utterance.
+
+## Security (enforced in host code, outside any LLM)
+- IPC: Unix socket `~/Library/Application Support/VoiceOS/daemon.sock`, mode 0600, newline-delimited JSON-RPC 2.0. No TCP or WebSocket server is ever bound. The only loopback port is the Tier-1 llama-server on 127.0.0.1:8089 (a client of it, not ours to expose) and CDP in the isolated profile.
+- `config/permissions.yaml`: `allowed_apps`, `allowed_paths`, `denied_paths` (`~/.ssh`, `~/.aws`, Keychain), `allowed_domains`, taint sinks.
+- Browser automation: isolated profile `~/.voice-os/chrome-profile`, debugging pipe or loopback port for that profile only.
+- Reversibility gate: Tier 0 read-only auto-runs. Tier 1 reversible mutation auto-runs after an APFS `cp -cR` snapshot into `~/.voice-os/snapshots/<task_id>`; "undo last" is a Tier-0 alias. Tier 2 (irreversible, or tainted data reaching a sink) hard-pauses, shows the diff in the HUD, plays the confirm earcon, and needs a spoken "confirm" or physical Return.
+- Kill switch (`KillSwitch.swift`): double-tap Escape within 300 ms or ⌃⌥⌘K. Clears actuation queues, SIGTERM then SIGKILL on children, pauses the orchestrator, red HUD banner. No LLM involved.
+
+## Layout
+`macos-daemon/` Swift 6 package. `orchestrator/` Python 3.12 (uv). `config/` YAML. `scripts/` bootstrap, cert, build, run. `evals/` tasks, injections, runner.
+
+## Operating notes
+- Keys come from the environment only. Nothing secret is logged. `trajectories.db` is 0600.
+- Tests: `cd orchestrator && uv run pytest`; evals: `uv run python ../evals/run_evals.py`.
+- Run `scripts/setup-dev-cert.sh` once, then `scripts/build-daemon.sh` after every Swift change.
