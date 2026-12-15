@@ -15,6 +15,8 @@ denied_apps:
   - Dashlane
   - LastPass
   - KeePassXC
+  - Proton Pass
+  - Proton Pass for Safari
   - System Information
   - SecurityAgent                  # the macOS password and keychain-permission dialog
 denied_bundle_ids:                 # matched as prefixes, so helpers and launchers are covered
@@ -28,6 +30,7 @@ denied_bundle_ids:                 # matched as prefixes, so helpers and launche
   - com.dashlane
   - com.lastpass
   - org.keepassxc
+  - me.proton.pass
 
 feature_flags:
   enable_private_skylight: false     # SLEventPostToPid background posting. Off by default.

@@ -178,6 +178,7 @@ JS_EXFIL = re.compile(r"fetch\s*\(|XMLHttpRequest|WebSocket|sendBeacon|navigator
 
 
 ON_SCREEN_SOURCES = {"screen_frame", "ax_tree", "ocr"}
+BROWSERS = ("Google Chrome", "Safari", "Brave Browser", "Arc")          # whose tabs can be listed and closed
 BUTTON_ROLES = {"AXButton", "AXMenuItem", "AXMenuButton", "AXLink", "AXToolbarButton"}
 TERMINAL_APPS = {"terminal", "iterm2", "iterm", "warp", "ghostty", "kitty", "alacritty", "wezterm", "hyper"}
 ENTER_KEYS = {"return", "enter"}
@@ -366,6 +367,10 @@ class PolicyGate:
         if not interactive and app_name_key(name) not in self.apps:
             return f"app '{name}' is not in allowed_apps"
         return None
+
+    def browsers(self, interactive: bool) -> list[str]:
+        """The browsers whose tabs may be listed and closed."""
+        return [b for b in BROWSERS if not self._app_refusal(b, interactive)]
 
     def _denied_app_in(self, text: str) -> str | None:
         """A quoted string in a script or command that is a password store: its name or bundle id, not a note about it."""
@@ -758,8 +763,8 @@ class PolicyGate:
         if a.op == "media":
             return c
         if a.op == "close_tab":                # cmd+shift+T brings it back
-            if reason := self._app_refusal("Google Chrome", interactive):
-                c.deny = reason
+            if not self.browsers(interactive):
+                c.deny = "no browser may be controlled here"
             return c
         if a.op == "open_url":
             url = str(a.args.get("url", ""))

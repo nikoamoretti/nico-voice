@@ -56,7 +56,9 @@ Choosing tools:
   open or change something, call the tool every time, even if you remember doing it before: never answer from memory that it is
   already done. Pressing a tab only selects
   it. "Close this" with a browser in front is close_tab with no name; in other apps it is cmd+w.
-- "Scroll down" is about -600; "a bit" about -250."""
+- "Scroll down" is about -600; "a bit" about -250.
+- wait_ms when a page or app is still loading, then look again.
+- end_session when the user says goodbye, go to sleep or stop listening."""
 
 
 @dataclass

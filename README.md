@@ -19,10 +19,11 @@ cd ~/voice-os
 scripts/bootstrap.sh          # brew deps (llama.cpp, ripgrep, uv) + models into ~/.voice-os/models   (once)
 scripts/setup-dev-cert.sh     # creates the persistent VoiceOSDevCert signing identity                 (once)
 scripts/build-daemon.sh       # swift build -c release + codesign (never ad-hoc)
-scripts/run.sh                # daemon + llama-server + orchestrator, all stopped on Ctrl-C
+scripts/run.sh                # Skydive: daemon + orchestrator, all stopped on Ctrl-C
 ```
 
-Other modes: `scripts/run.sh --text` (type instead of speak), `scripts/run.sh --check` (start, verify, stop).
+Then double-tap **Right Option** (or ⌃⌥Space) to start talking, and again to stop. Other modes: `--autostart` (already talking),
+`--local-only` (offline, on-device commands), `--text` (type instead of speak), `--check` (start, verify, stop).
 One-off command through the full pipeline: `cd orchestrator && uv run voice-os say "git status"`.
 
 ## One-time macOS permissions
@@ -79,14 +80,15 @@ cd ../macos-daemon && .build/out/Products/Release/voiceos-daemon --selftest
 `run_evals.py` starts its own daemon on a temporary socket, never calls a cloud API (Tier-2 answers are canned), and writes
 `evals/last_report.json`. See `AGENTS.md` for the architecture and the rules a contributor must keep.
 
-## Two-tier voice (local spine + on-demand visual tier)
+## The two voice modes
 
-**Local spine (always on, offline-capable).** `macos-daemon` runs FluidAudio: Parakeet TDT 0.6B v3 (`speech.model_version: v3|ultra`) and Silero VAD on Core ML / the Neural Engine, with the installed-app names and alias words boosted at decode time. Transcripts go to Tier 0 (exact + phonetic aliases: "open crumb" / "open comb" resolve to Google Chrome), then the optional Qwen3 router (`tier1.enable_local_llm`, tau 0.92, skipped on battery under 10 % unplugged).
+**`--local-only` (offline, always listening).** `macos-daemon` runs FluidAudio: Parakeet TDT 0.6B v3 (`speech.model_version: v3|ultra`) and Silero VAD on Core ML / the Neural Engine, with the installed-app names and alias words boosted at decode time. Transcripts go to Tier 0 (exact + phonetic aliases: "open crumb" / "open comb" resolve to Google Chrome), then the optional Qwen3 router (`tier1.enable_local_llm`, tau 0.92, skipped on battery under 10 % unplugged).
 
-**Skydive conversation.** Double-tap Right Option (or ⌃⌥Space) and talk. One continuous `gemini-4-live` session (`VOICE_OS_LIVE_MODEL` overrides the id) hears you through an echo-cancelled mic, answers aloud (`live.voice_name`), and gets a frame whenever the screen changes (at most one a second, none while it is still). Talk over it to interrupt; grab the mouse to cancel what it is doing; double-tap again to end. It reconnects by itself and ends after 5 minutes of quiet. While it is on, **everything said in the room goes to Gemini**. Every tool call (`open_app`, `list_controls`, `ax_action`, `click_xy`, `drag_xy`, `scroll_xy`, `type_text`, `press_hotkey`, `open_url`, `close_tab`, `jxa_run`, `cli_run`, `cdp_browser`, `undo_last`) goes through the same host `PolicyGate` as Tier 1; a confirmation is answered on this Mac, never by the model; the kill switch ends the session. A typed request that needs the screen uses a short session without the microphone. Settings are in `config/models.yaml` under `live:` (`voice_replies: false` for HUD and earcons only).
+**Skydive (default).** No microphone is open until you double-tap Right Option (or ⌃⌥Space). One continuous `gemini-4-live` session (`VOICE_OS_LIVE_MODEL` overrides the id) hears you through an echo-cancelled mic, answers aloud (`live.voice_name`), and gets a frame whenever the screen changes (at most one a second, none while it is still). Talk over it to interrupt; grab the mouse to cancel what it is doing; double-tap again, or say "goodbye", "go to sleep" or "stop listening", to end. It reconnects by itself and ends after 5 minutes of quiet. While it is on, **everything said in the room goes to Gemini**. Every tool call (`open_app`, `list_controls`, `ax_action`, `click_xy`, `drag_xy`, `scroll_xy`, `type_text`, `press_hotkey`, `open_url`, `close_tab` in Chrome, Safari, Brave or Arc, `wait_ms`, `jxa_run`, `cli_run`, `undo_last`, `end_session`) goes through the same host `PolicyGate` as Tier 1; a confirmation is answered by saying "confirm" or "cancel", heard by the on-device recogniser and not the model, or by pressing Return; the kill switch ends the session. A typed request that needs the screen uses a short session without the microphone. Settings are in `config/models.yaml` under `live:` (`voice_replies: false` for HUD and earcons only).
 
 ```bash
-scripts/run.sh                # voice loop (live tier on when GEMINI_API_KEY is available)
+scripts/run.sh                # Skydive; needs GEMINI_LIVE_API_KEY (read with `key` when not already set)
+scripts/run.sh --autostart    # Skydive, already in a conversation
 scripts/run.sh --local-only   # fully offline, no API key read
-scripts/run.sh --check        # health check, never opens the microphone
+scripts/run.sh --check        # health check; opens the conversation mic for a moment, sends nothing
 ```

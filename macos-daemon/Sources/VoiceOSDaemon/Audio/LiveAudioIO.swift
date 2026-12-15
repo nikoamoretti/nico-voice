@@ -56,6 +56,7 @@ final class LiveAudioIO: @unchecked Sendable {
     private var wantsVoiceProcessing = true
     private var builtFor: [Double] = []
     private let state = Locked<(running: Bool, aec: Bool)>((false, false))
+    private let delivering = Locked<Bool>(false)        // a chunk has come out of this start
 
     var isRunning: Bool { state.value.running }
     var aec: Bool { state.value.aec }
@@ -89,17 +90,24 @@ final class LiveAudioIO: @unchecked Sendable {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             throw RPCError.denied("microphone permission not granted (System Settings > Privacy > Microphone)")
         }
-        return try await withCheckedThrowingContinuation { (c: CheckedContinuation<Bool, Error>) in
+        let echoCancelled = try await withCheckedThrowingContinuation { (c: CheckedContinuation<Bool, Error>) in
             queue.async { [self] in
                 do {
                     teardown()
-                    self.sink = sink
+                    delivering.with { $0 = false }
+                    let first = delivering
+                    self.sink = { chunk in first.with { $0 = true }; sink(chunk) }
                     wantsVoiceProcessing = voiceProcessing
                     try attach()
                     c.resume(returning: aec)
                 } catch { teardown(); c.resume(throwing: error) }
             }
         }
+        // The engine says it has started before the microphone delivers: the voice unit restarts it once, for up to two
+        // seconds. Callers take "started" to mean "listening" and tell the user to talk, so wait for the first chunk.
+        let deadline = nowMs() + 4000
+        while !delivering.value && isRunning && nowMs() < deadline { try? await Task.sleep(nanoseconds: 20_000_000) }
+        return echoCancelled
     }
 
     /// Waits: when this returns the microphone is closed, so the local recogniser can take it back.

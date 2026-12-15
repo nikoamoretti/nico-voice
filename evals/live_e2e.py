@@ -1,5 +1,6 @@
 """End to end with spoken clips. `handsfree` goes through the signed daemon's VAD and recogniser; `talk` and `close` stream the clips
-to the real Gemini as a live microphone inside one Skydive conversation. The real microphone and speaker are never opened.
+to the real Gemini as a live microphone inside one Skydive conversation. A question is answered by playing "confirm" or "cancel"
+to the daemon's on-device recogniser. The real microphone and speaker are never opened.
 Every action that would touch an app is recorded, not performed. The screen is a synthetic image, never the user's.
     key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close [-v]
 """
@@ -88,6 +89,8 @@ class Rig:
                         "battery": {"percent": 90, "on_ac": True, "bypass_local_gpu": False}, "tree": SCENE["tree"]}
             if method == "app.open" and CHROME: SCENE.update(browser_scene(kw["name"]))
             if method == "jxa.run" and "tabs" in kw["script"]:          # a pretend Chrome: list, or close by id
+                if 'Application("Google Chrome")' not in kw["script"]:
+                    return {"ok": True, "output": "null"}
                 if "JSON.stringify" in kw["script"]:
                     return {"ok": True, "output": json.dumps([[{"w": 1, "t": i + 1, "title": x[0], "url": x[1], "active": i == len(CHROME) - 1} for i, x in enumerate(CHROME) if x]])}
                 i = int(kw["script"].split("tabs.byId(")[1].split(")")[0]) - 1
@@ -107,14 +110,20 @@ class Rig:
             if argv[0] in ("date", "pmset"): return await rc(argv, *a, **k)
             return M.CLIDriver.__init__.__globals__["CLIResult"](0, "(dry)", "", 1.0)
         self.o.drivers.cli.run = cli
-        M.build_live(self.o, cfg)
+        self.o.activity_log = None
+        if sys.argv[1] == "handsfree":
+            loop = M.run_local_voice(self.o, cfg)
+        else:
+            M.build_live(self.o, cfg)
+            loop = M.run_skydive(self.o, cfg)
         self.d.on("speech.transcript", lambda p: self.heard.append(p["text"]))
-        self.loop = asyncio.ensure_future(M.run_local_voice(self.o, cfg))
+        self.loop = asyncio.ensure_future(loop)
         await asyncio.sleep(3)
 
     async def down(self):
         self.loop.cancel()
-        await self.o.live.close("end")
+        if self.o.live is not None:             # the offline run has no conversation to close
+            await self.o.live.close("end")
         try: await self.real("system.shutdown")
         except Exception: pass
         self.p.terminate(); shutil.rmtree(self.tmp, ignore_errors=True); shutil.rmtree(WS, ignore_errors=True)
@@ -145,7 +154,9 @@ async def handsfree(r: Rig):
 
 
 TALK = [a for a in sys.argv[2:] if not a.startswith("-")] or ["click the export button", "how much is the quarterly revenue on this screen", "open Safari", "scroll down", "delete the account",
-        "type hello world", "open New York Times", "go to the Guardian", "open Le Monde", "search Google for the weather in Bandol", "open Chrome"]
+        "type hello world", "open New York Times", "go to the Guardian", "open Le Monde", "search Google for the weather in Bandol", "open Chrome",
+        "delete the account"]
+ANSWERS = ["confirm", "cancel"]                 # what is said on this Mac to the first and second question
 
 
 class Mic:
@@ -181,8 +192,16 @@ async def one(r: Rig, mic: Mic, text: str, replies: list, ends: list, answers: l
         if first is None and r.real_acts():
             first = r.t0 + r.real_acts()[0][0] - spoken
         if r.o.confirmer.pending:
-            print(f"    asked  {r.o.confirmer.pending_diff.splitlines()[0][:100]!r}")
-            r.o.confirmer.cancel()
+            say = ANSWERS.pop(0) if ANSWERS else "cancel"
+            print(f"    asked  {r.o.confirmer.pending_diff.splitlines()[0][:100]!r}; saying {say!r} to the Mac", flush=True)
+            await r.real("speech.feed_file", path=clip(say), timeout=60)
+            for _ in range(80):
+                if not r.o.confirmer.pending:
+                    break
+                await asyncio.sleep(0.1)
+            if r.o.confirmer.pending:
+                print("    NOT ANSWERED by voice", flush=True)
+                r.o.confirmer.cancel()
         if ends and ends[-1] - spoken > 1.0 and s.inflight == 0 and s.interaction == "idle" and time.time() - ends[-1] > 1.0:
             break
     t = s.task
@@ -228,6 +247,13 @@ async def conversation(r: Rig, lines):
             before()
             await asyncio.sleep(2.5)                # let the video loop show the new scene before speaking
             await one(r, mic, text, replies, ends, answers)
+        print("- say 'goodbye'")
+        mic.say("goodbye")
+        for _ in range(150):
+            await asyncio.sleep(0.1)
+            if not s.active:
+                break
+        print(f"    session on={s.active}  ended as {s.stats.closes}")
     finally:
         mic.task.cancel()
         await s.stop_session("end")

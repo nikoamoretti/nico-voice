@@ -129,7 +129,7 @@ final class ActionExecutor: @unchecked Sendable {
                 return try self.jxa.run(source)
             }
         }
-        return JObj(["ok": true, "rung": 1, "output": String(out.prefix(20000)), "ms": nowMs() - t0, "isolated": isolated])
+        return JObj(["ok": true, "rung": 1, "output": String(out.prefix(isolated ? 400_000 : 20_000)), "ms": nowMs() - t0, "isolated": isolated])
     }
 
     private func runOsascript(_ source: String, timeoutMs: Int) async throws -> String {

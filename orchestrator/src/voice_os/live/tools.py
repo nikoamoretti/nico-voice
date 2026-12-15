@@ -6,6 +6,7 @@ Every call goes through `Orchestrator.run_step`, i.e. the same PolicyGate + tain
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 import shlex
@@ -23,13 +24,16 @@ APP_NAME = re.compile(r"^[\w .&+'\-]{1,60}$")
 ELEMENT_ID = re.compile(r"^e\d{1,4}$")
 
 # Tools that change what is on screen: a fresh frame follows them (if the pixels really changed).
-UI_MUTATING = {"open_app", "open_url", "close_tab", "ax_action", "click_xy", "drag_xy", "scroll_xy", "type_text", "press_hotkey", "jxa_run", "cdp_browser"}
-READ_ONLY_CDP = {"get_title", "get_url", "get_text", "get_html", "read_dom", "query"}
+UI_MUTATING = {"open_app", "open_url", "close_tab", "ax_action", "click_xy", "drag_xy", "scroll_xy", "type_text", "press_hotkey", "jxa_run"}
+MAX_CONTROLS = 60
+WAIT_DEFAULT_MS, WAIT_MAX_MS = 500, 2000
 
 TOOL_SPECS: list[dict[str, Any]] = [
     {"name": "open_app", "description": "Bring an installed macOS app to the front (launches it if needed). Prefer this to clicking the Dock.",
      "properties": {"app_name": {"type": "string"}}, "required": ["app_name"]},
-    {"name": "list_controls", "description": "The named controls of the window in front, each with an element id (e12) for ax_action.",
+    {"name": "list_controls", "description": "The buttons, fields and links of the window in front: element id (e12) for ax_action, role, "
+     "name, where it is as [left, top, width, height] in the same 0..1000 units as click_xy, and which has the keyboard focus. "
+     "Use it when a control is small, unnamed or ambiguous on screen.",
      "properties": {}, "required": []},
     {"name": "ax_action", "description": "Press or set a control by its element id from list_controls. More precise than click_xy.",
      "properties": {"element_id": {"type": "string"}, "action": {"type": "string", "enum": ["press", "set_value"]},
@@ -41,8 +45,10 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {"name": "drag_xy", "description": "Drag from one screenshot point to another (both 0..1000).",
      "properties": {"x1": {"type": "number"}, "y1": {"type": "number"}, "x2": {"type": "number"}, "y2": {"type": "number"}},
      "required": ["x1", "y1", "x2", "y2"]},
-    {"name": "scroll_xy", "description": "Scroll at a screenshot point (0..1000). dy>0 scrolls up, dy<0 down, in pixels.",
-     "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "dy": {"type": "integer"}}, "required": ["x", "y", "dy"]},
+    {"name": "scroll_xy", "description": "Scroll at a screenshot point (0..1000), in pixels: negative dy scrolls down (e.g. -500), positive "
+     "dy scrolls up. dx scrolls sideways: negative right, positive left.",
+     "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "dy": {"type": "integer"}, "dx": {"type": "integer"}},
+     "required": ["x", "y", "dy"]},
     {"name": "type_text", "description": "Type text into the focused field.",
      "properties": {"text": {"type": "string"}, "press_enter": {"type": "boolean"}}, "required": ["text"]},
     {"name": "press_hotkey", "description": "Press a key combination such as cmd+shift+t, cmd+l, return, esc.",
@@ -54,12 +60,14 @@ TOOL_SPECS: list[dict[str, Any]] = [
      "properties": {"command": {"type": "string"}, "cwd": {"type": "string"}}, "required": ["command"]},
     {"name": "open_url", "description": "Open a web address in the user's default browser.",
      "properties": {"url": {"type": "string"}}, "required": ["url"]},
-    {"name": "close_tab", "description": "Close a browser tab, in any window, even when the browser is not in front. Leave name empty for the tab in front.",
+    {"name": "close_tab", "description": "Close a tab of Chrome, Safari, Brave or Arc, in any window, even when the browser is not in front. "
+     "Leave name empty for the tab in front.",
      "properties": {"name": {"type": "string", "description": "the site or page as the user said it, e.g. New York Times"}}, "required": []},
-    {"name": "cdp_browser", "description": "Drive a separate hidden Chromium, only when the user asks for background web work. Never for what is on screen.",
-     "properties": {"op": {"type": "string"}, "url": {"type": "string"}, "selector": {"type": "string"}, "text": {"type": "string"}},
-     "required": ["op"]},
     {"name": "undo_last", "description": "Restore the files changed by the last task from its APFS snapshot.", "properties": {}, "required": []},
+    {"name": "wait_ms", "description": "Wait for a page to load or an animation to end (at most 2000 ms), then look at the screen again.",
+     "properties": {"ms": {"type": "integer"}}, "required": []},
+    {"name": "end_session", "description": "End this voice conversation. Call it when the user says goodbye, go to sleep or stop listening.",
+     "properties": {}, "required": []},
 ]
 
 
@@ -81,14 +89,17 @@ class ToolResult:
     error: str = ""
     mutated: bool = False
     cap: int = 600
+    refresh: bool = False                        # send a fresh screen frame before the answer, changed or not
+    window: dict[str, str] = field(default_factory=dict)      # front_app / window_title after the action, from the host
 
     def payload(self) -> dict[str, Any]:
         d: dict[str, Any] = {"ok": self.ok}
-        if self.output:
-            d["output"] = self.output[: self.cap]
-        if self.error:
-            d["error"] = self.error[:300]
-        return d
+        if self.ok:
+            sent = "ok" if self.mutated else "done"
+            d["output"] = (self.output or sent)[: self.cap]
+        else:
+            d["error"] = (self.error or "failed")[:300]
+        return {**d, **self.window}
 
 
 @dataclass
@@ -98,6 +109,7 @@ class LiveToolRouter:
     apps: list[str] = field(default_factory=list)
     geometry: DisplayGeometry | None = None
     phonetic: PhoneticAppIndex | None = None
+    sleep: Any = asyncio.sleep
 
     def set_geometry(self, g: DisplayGeometry | None) -> None:
         if g:
@@ -110,16 +122,29 @@ class LiveToolRouter:
         if self.orch.gate.is_denied_app((world.get("frontmost") or {}).get("name") or ""):
             return ToolResult(False, error="this app's controls are not available")
         rows = []
-        for el in world.get("tree", []) or []:
+        for el in world.get("tree", []) or []:                  # the daemon lists interactive elements only
+            if not el.get("enabled", True):
+                continue
             label = str(el.get("label") or "").strip()
-            if label and el.get("enabled", True):
-                rows.append(f"{el.get('id')} {str(el.get('role', '')).removeprefix('AX')} {label[:50]!r}"
-                            + (" (focused)" if el.get("focused") else ""))
-            if len(rows) >= 60:
+            rows.append(f"{el.get('id')} {str(el.get('role', '')).removeprefix('AX')} {label[:50]!r}"
+                        + self._where(el.get("frame")) + (" (focused)" if el.get("focused") else ""))
+            if len(rows) >= MAX_CONTROLS:
                 break
         listing = "; ".join(rows) or "none listed"
         task.ctx.mark_tainted(listing, "ax_tree")
         return ToolResult(True, listing, cap=4000)
+
+    def _where(self, frame: Any) -> str:
+        """An AX frame in the units of the picture the model was shown; nothing when it is on another display."""
+        g = self.geometry
+        if g is None or not frame or len(frame) != 4:
+            return ""
+        x, y, w, h = (float(v) for v in frame)
+        if not g.contains(x + w / 2, y + h / 2):
+            return ""
+        nx, ny = g.to_normalised(x, y)
+        nw, nh = g.to_normalised(g.x + w, g.y + h)
+        return f" at [{round(nx)},{round(ny)},{round(nw)},{round(nh)}]"
 
     async def _world(self) -> dict[str, Any]:
         try:
@@ -204,7 +229,11 @@ class LiveToolRouter:
                 return ToolResult(False, error="x and y must be numbers in 0..1000")
             label = self.label_at(world, px, py)
             if name == "scroll_xy":
-                return Step(id=sid, driver="hid", op="scroll", args={"x": px, "y": py, "dy": int(a.get("dy", 0)), "window_title": title},
+                try:
+                    dy, dx = int(a.get("dy", 0)), int(a.get("dx", 0))
+                except (TypeError, ValueError):
+                    return ToolResult(False, error="dy and dx must be numbers")
+                return Step(id=sid, driver="hid", op="scroll", args={"x": px, "y": py, "dy": dy, "dx": dx, "window_title": title},
                             app=front, mutating=True, tier_hint=0)
             return Step(id=sid, driver="hid", op="click", args={"x": px, "y": py, "button": str(a.get("button", "left")),
                         "clicks": int(a.get("clicks", 1)), "target_label": label, "window_title": title},
@@ -226,10 +255,6 @@ class LiveToolRouter:
             if not argv:
                 return ToolResult(False, error="empty command")
             return Step(id=sid, driver="cli", cmd=argv, cwd=a.get("cwd") or None, mutating=True, tier_hint=0)
-        if name == "cdp_browser":
-            op = str(a.get("op", ""))
-            args = {k: v for k, v in a.items() if k != "op" and v not in (None, "")}
-            return Step(id=sid, driver="cdp", op=op, args=args, mutating=op not in READ_ONLY_CDP, tier_hint=0 if op in READ_ONLY_CDP else 1)
         if name == "undo_last":
             return Step(id=sid, driver="builtin", op="undo_last", mutating=True, tier_hint=1)
         return ToolResult(False, error=f"unknown tool {name}")
@@ -241,6 +266,14 @@ async def execute_tool(router: LiveToolRouter, task: Any, name: str, args: dict[
     from ..main import Declined, PolicyDenied, StepError
     if name == "list_controls":
         return await router.list_controls(task)
+    if name == "wait_ms":
+        try:
+            ms = int(float(args.get("ms", WAIT_DEFAULT_MS)))
+        except (TypeError, ValueError, OverflowError):
+            ms = WAIT_DEFAULT_MS
+        ms = min(max(ms, 0), WAIT_MAX_MS)
+        await router.sleep(ms / 1000.0)
+        return ToolResult(True, f"waited {ms} ms; the newest screen was just sent", refresh=True)
     step = await router.to_step(name, args, call_id)
     if isinstance(step, ToolResult):
         return step
@@ -255,4 +288,4 @@ async def execute_tool(router: LiveToolRouter, task: Any, name: str, args: dict[
     except Exception as e:  # noqa: BLE001  a driver crash is reported to the model, not raised into the receive loop
         return ToolResult(False, error=f"{type(e).__name__}: {e}")
     out = res.get("output", "") if isinstance(res, dict) else ""
-    return ToolResult(True, str(out), mutated=name in UI_MUTATING and not (name == "cdp_browser" and step.op in READ_ONLY_CDP))
+    return ToolResult(True, str(out), mutated=name in UI_MUTATING)

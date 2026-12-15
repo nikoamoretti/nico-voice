@@ -29,6 +29,8 @@ class Chrome(FakeDaemon):
     async def call(self, method, timeout=10.0, **kw):
         if method == "jxa.run":
             self.calls.append((method, kw))
+            if 'Application("Google Chrome")' not in kw["script"]:
+                return {"ok": True, "output": "null"}
             if "JSON.stringify" in kw["script"]:
                 return {"ok": True, "output": json.dumps(self.wins)}
             tid = int(kw["script"].split("tabs.byId(")[1].split(")")[0])

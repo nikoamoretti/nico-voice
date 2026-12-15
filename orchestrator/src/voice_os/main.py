@@ -10,6 +10,7 @@ import contextvars
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import uuid
@@ -74,6 +75,13 @@ class Confirmer:
         self.phrases = {" ".join(normalize(p)) for p in phrases}
         self._fut: asyncio.Future[bool] | None = None
         self.pending_diff = ""
+        self.clock: Callable[[], float] = time.monotonic
+        self._asked_at = 0.0
+        self.question = 0                   # which question is up, so words meant for one never answer the next
+
+    def age(self) -> float:
+        """How long the question on screen has been up: words that arrive at once belong to the request, not to the answer."""
+        return self.clock() - self._asked_at
 
     @property
     def pending(self) -> bool:
@@ -86,7 +94,11 @@ class Confirmer:
             return False  # nobody can confirm: refuse
         self._fut = asyncio.get_running_loop().create_future()
         self.pending_diff = diff
+        self._asked_at = self.clock()
+        self.question += 1
         try:
+            if not headline.startswith("Confirm"):
+                headline = f"Confirm: {headline}"
             await self.daemon.hud(headline, "Say \"confirm\" or press Return. Say \"cancel\" to drop it.\n" + diff, "confirm")
             return await asyncio.wait_for(self._fut, self.timeout)
         except asyncio.TimeoutError:
@@ -325,7 +337,8 @@ class Orchestrator:
             if a.op == "close_tab":
                 front = a.app or ((await self.world(tree=False)).get("frontmost") or {}).get("name")
                 try:
-                    return await close_tab(self.daemon, str(a.args.get("name", "")), front, self.gate.sites)
+                    return await close_tab(self.daemon, str(a.args.get("name", "")), front, self.gate.sites,
+                                           self.gate.browsers(self.supervised and self.gate.interactive_mode))
                 except TabError as e:
                     raise StepError(str(e)) from None
             return await self.daemon.call(f"app.{a.op}", **a.args)
@@ -528,7 +541,7 @@ class Orchestrator:
                 return
         if hands_free:
             opened = re.match(r"(?:open|launch)\s+(.+?)[.?!]*$", u.strip(), re.I)
-            res.message = f"{opened[1]} isn't an installed app or a site I know." if opened else "I don't know that one. Double-tap Right Option to talk with Gemini."
+            res.message = f"{opened[1]} isn't an installed app or a site I know." if opened else "I don't know that one."
             return
         # Cloud planner (legacy text Tier 2)
         if self.tier2 and self.tier2.available():
@@ -790,10 +803,64 @@ async def run_voice(orch: Orchestrator, cfg: Config) -> None:
                 orch.submit(text)
 
 
+def voice_mode(cfg: Config, local_only: bool, live_available: bool) -> str:
+    """"skydive", "local" or "unavailable". A missing key never turns into an always-open microphone nobody asked for."""
+    if local_only or cfg.offline_only or not cfg.flags.get("enable_live_tier", True):
+        return "local"
+    return "skydive" if live_available else "unavailable"
+
+
+def hotkey_text(cfg: Config) -> str:
+    sp = cfg.models.get("speech", {})
+    toggle = str(sp.get("toggle", "both"))
+    tap = f"double-tap {str(sp.get('toggle_key', 'right_option')).replace('_', ' ').title()}"
+    return {"double_tap": tap, "chord": "⌃⌥Space", "off": "--autostart only"}.get(toggle, f"{tap} (or ⌃⌥Space)")
+
+
+async def _configure_toggle(d: DaemonClient, sp: dict[str, Any]) -> None:
+    await d.call("speech.configure", toggle=str(sp.get("toggle", "both")), toggle_key=str(sp.get("toggle_key", "right_option")),
+                 hold_to_talk=bool(sp.get("hold_to_talk", False)))
+
+
+async def run_skydive(orch: Orchestrator, cfg: Config, autostart: bool = False) -> None:
+    """The one voice experience. Idle, no microphone is open: only the toggle is watched. In a conversation, gemini-4-live owns
+    the echo-cancelled microphone and the speaker. The on-device recogniser is loaded with its microphone shut, for one job:
+    hearing the answer to a question on screen, which the daemon plays to it and not to the model."""
+    assert orch.daemon and orch.live is not None
+    d = orch.daemon
+    sp = cfg.models.get("speech", {})
+
+    def on_transcript(p: dict[str, Any]) -> None:
+        orch.confirmer.offer_transcript(str(p.get("text", "")).strip())     # an answer to a question, or nothing at all
+
+    def on_resumed(_p: dict[str, Any]) -> None:
+        orch.paused = False
+
+    handlers = {"session.toggle": orch.live.on_toggle, "live_audio.mic_chunk": orch.live.on_mic_chunk,
+                "user.takeover": orch.on_user_takeover, "confirm.return": orch.confirmer.on_return,
+                "system.aborted": orch.on_aborted, "system.resumed": on_resumed, "world.changed": orch.on_world_changed,
+                "speech.transcript": on_transcript}
+    for topic, handler in handlers.items():
+        d.on(topic, handler)
+    await _configure_toggle(d, sp)
+    try:                                        # before the toggle is claimed, so a first question already has its ears
+        await d.call("speech.start", model=str(sp.get("model_version", "v3")), offline=cfg.offline_only, mic=False, timeout=180)
+    except Exception as e:  # noqa: BLE001
+        orch.live.model_hears_answers = True
+        print(f"on-device recogniser unavailable ({e}): answer a question by saying 'confirm' in the conversation, or press Return.",
+              flush=True)
+    await d.subscribe([*handlers, "speech.error"])      # the daemon only claims the toggle chord once someone subscribes to it
+    how = hotkey_text(cfg)
+    await d.hud("Skydive ready", how, "info", 3.0, "LOCAL")
+    print(f"Skydive ready: {how} to start and stop; double-tap Escape or ⌃⌥⌘K stops everything. Ctrl-C to quit.", flush=True)
+    if autostart:
+        await orch.live.start_session()
+    await asyncio.Event().wait()
+
+
 async def run_local_voice(orch: Orchestrator, cfg: Config) -> None:
-    """Two-tier voice loop. Local: macos-daemon runs FluidAudio (Parakeet TDT + Silero VAD on the Neural Engine) and emits
-    `speech.transcript`. Conversation: the session toggle starts a Skydive session, which takes the microphone
-    (`live_audio.mic_chunk`, echo-cancelled) until it is toggled off."""
+    """`--local-only`: macos-daemon runs FluidAudio (Parakeet TDT + Silero VAD on the Neural Engine) and emits
+    `speech.transcript`; only sentences shaped like commands are acted on, by Tier 0/1. No model hears anything."""
     assert orch.daemon
     d = orch.daemon
 
@@ -812,8 +879,6 @@ async def run_local_voice(orch: Orchestrator, cfg: Config) -> None:
             if orch.cancel_running():
                 orch.note("handsfree", text, why="stopped the running task")
             return
-        if orch.live is not None and orch.live.active:
-            return                                  # the conversation has this sentence; only a confirmation is answered here
         if not is_command(text, orch.tier0, cfg.allowed_apps):
             orch.note("handsfree", text, why="not a command")
             return                                  # conversation, TV, dictation: no sound, no HUD, no model, no network
@@ -828,84 +893,95 @@ async def run_local_voice(orch: Orchestrator, cfg: Config) -> None:
     d.on("system.resumed", on_resumed)
     d.on("world.changed", orch.on_world_changed)
     d.on("user.takeover", orch.on_user_takeover)
-    topics = ["system.resumed", "speech.transcript", "speech.error", "confirm.return", "system.aborted", "world.changed",
-              "user.takeover"]
-    if orch.live is not None:                       # the daemon only claims the toggle chord once someone subscribes to it
-        d.on("session.toggle", orch.live.on_toggle)
-        d.on("live_audio.mic_chunk", orch.live.on_mic_chunk)
-        topics += ["session.toggle", "live_audio.mic_chunk"]
-    await d.subscribe(topics)
+    await d.subscribe(["system.resumed", "speech.transcript", "speech.error", "confirm.return", "system.aborted", "world.changed",
+                       "user.takeover"])
     sp = cfg.models.get("speech", {})
-    toggle_key = str(sp.get("toggle_key", "right_option"))
-    await d.call("speech.configure", toggle=str(sp.get("toggle", "both")), toggle_key=toggle_key,
-                 hold_to_talk=bool(sp.get("hold_to_talk", False)))
+    await _configure_toggle(d, sp)
     orch.drivers.lsp.warm(orch.project_dir)
     await d.call("speech.start", model=str(sp.get("model_version", "v3")), offline=cfg.offline_only, mic=True, timeout=180)
     await d.call("speech.set_vocabulary", terms=[w for ph, _ in orch.tier0.phrases for w in ph.split()])
-    talk = f"double-tap {toggle_key.replace('_', ' ')} to talk with Gemini" if orch.live is not None else ""
-    await d.hud("voice-os listening", talk, "info", 2.0, "LOCAL")
-    print(f"listening (local, {sp.get('model_version', 'v3')} on Neural Engine). {talk[:1].upper() + talk[1:]}{'. ' if talk else ''}"
-          "Ctrl-C to quit.", flush=True)
+    await d.hud("voice-os listening", "on this Mac only", "info", 2.0, "LOCAL")
+    print(f"listening (local only, {sp.get('model_version', 'v3')} on Neural Engine). Ctrl-C to quit.", flush=True)
     await asyncio.Event().wait()
 
 
+CHECK_DIR = os.path.expanduser("~/.voice-os/workspace")
+
+
 async def run_check(cfg: Config) -> int:
-    """Health check used by `scripts/run.sh --check`. Never opens the microphone and never connects to the live tier."""
-    import subprocess
-    import tempfile
+    """Health check used by `scripts/run.sh --check`. The conversation's microphone is opened for a moment and closed again;
+    nothing is recorded, sent anywhere or connected to Gemini."""
+    from .live.gemini_live_client import GeminiLiveClient, LiveSettings
     rows: list[tuple[str, bool, str]] = []
 
     def row(name: str, ok: bool, detail: str = "") -> None:
         rows.append((name, ok, detail))
         print(f"  {'ok  ' if ok else 'FAIL'} {name}" + (f"  {detail}" if detail else ""), flush=True)
 
+    local = os.environ.get("VOICEOS_LOCAL_ONLY") == "1"
+    client = GeminiLiveClient(LiveSettings.from_config(cfg.models), offline=cfg.offline_only or local)
+    mode = voice_mode(cfg, local, client.available())
     d = await connect_daemon(cfg)
     st = await d.call("system.status")
     row("daemon", True, f"rss={st['rss_mb']:.0f} MB ax={st['ax_trusted']} kill_switch={st['kill_switch_installed']} "
-        f"ptt_hotkey_installed={st['ptt_installed']}")
+        f"toggle_hotkey_installed={st['ptt_installed']}")
     sp = cfg.models.get("speech", {})
     t0 = time.perf_counter()
     started = await d.call("speech.start", model=str(sp.get("model_version", "v3")), offline=cfg.offline_only, mic=False, timeout=180)
     row("speech models", started["status"]["loaded"], f"{sp.get('model_version', 'v3')} on {started['status']['encoder_compute']}, "
         f"{started['status']['vocab_terms']} vocab terms, loaded in {time.perf_counter() - t0:.1f}s")
-    ws = os.path.expanduser("~/.voice-os/workspace")
-    os.makedirs(ws, exist_ok=True)
-    wav = os.path.join(ws, f"check-{os.getpid()}.wav")
+    say, name = ("open Chrome", "local ASR") if mode == "local" else ("confirm", "spoken confirm")
+    os.makedirs(CHECK_DIR, exist_ok=True)
+    wav = os.path.join(CHECK_DIR, f"check-{os.getpid()}.wav")
     try:
-        subprocess.run(["say", "-v", "Samantha", "--file-format=WAVE", "--data-format=LEI16@22050", "-o", wav, "open Chrome"],
+        subprocess.run(["say", "-v", "Samantha", "--file-format=WAVE", "--data-format=LEI16@22050", "-o", wav, say],
                        check=True, capture_output=True, timeout=20)
         r = await d.call("speech.transcribe_file", path=wav, timeout=60)
-        row("local ASR", "chrome" in r["text"].lower(), f"{r['text']!r} in {r['asr_ms']:.0f} ms ({r['rtfx']:.0f}x real time)")
+        row(name, say.split()[-1].lower() in r["text"].lower(), f"{r['text']!r} in {r['asr_ms']:.0f} ms ({r['rtfx']:.0f}x real time)")
     except (subprocess.SubprocessError, FileNotFoundError) as e:
-        row("local ASR", False, str(e)[:80])
+        row(name, False, str(e)[:80])
     finally:
         try:
             os.unlink(wav)
         except OSError:
             pass
-    t0 = Tier0(cfg.aliases)
-    m = t0.match("open crumb")
+    if mode != "local":
+        try:
+            opened = await d.call("live_audio.start", timeout=20)
+            await d.call("live_audio.stop")
+            closed = not (await d.call("system.status")).get("live_audio")
+            row("live audio", closed, f"echo cancellation {'on' if opened.get('aec') else 'OFF'}; microphone opened and closed again")
+        except Exception as e:  # noqa: BLE001
+            row("live audio", False, str(e)[:120])
+            try:
+                await d.call("live_audio.stop")
+            except Exception:  # noqa: BLE001
+                pass
+    t0r = Tier0(cfg.aliases)
+    m = t0r.match("open crumb")
     row("phonetic tier-0", bool(m and m.slots.get("app") == "Google Chrome"), f"'open crumb' -> {m.slots if m else None}")
     if st["screen_recording"] and not st.get("display_awake", True):
         row("screen frame", True, "skipped: the display is asleep")
     elif st["screen_recording"]:
-        fr = await d.call("screen.capture_frame", max_width=1280, quality=70, timeout=15)
+        fr = await d.call("screen.capture_frame", max_width=1280, quality=70, shows_cursor=True, timeout=15)
         row("screen frame", fr["width"] <= 1280 and "jpeg_b64" in fr, f"{fr['width']}x{fr['height']} {fr.get('bytes', 0) // 1024} KB "
-            f"in {fr['total_ms']:.0f} ms, display {fr['display']['width']:.0f}x{fr['display']['height']:.0f} pt")
+            f"in {fr['total_ms']:.0f} ms with the pointer, display {fr['display']['width']:.0f}x{fr['display']['height']:.0f} pt")
     else:
-        row("screen frame", True, "skipped: Screen Recording not granted (only the visual tier needs it)")
-    try:
-        import httpx
-        ok = httpx.get("http://127.0.0.1:8089/health", timeout=1.0).status_code == 200
-        row("tier-1 llama-server", ok, "127.0.0.1:8089" if ok else "not running (enable_local_llm: false skips it)")
-    except Exception:  # noqa: BLE001
-        row("tier-1 llama-server", not cfg.models.get("tier1", {}).get("enable_local_llm", True), "not running")
-    from .live.gemini_live_client import GeminiLiveClient, LiveSettings
-    cl = GeminiLiveClient(LiveSettings.from_config(cfg.models), offline=cfg.offline_only or os.environ.get("VOICEOS_LOCAL_ONLY") == "1")
-    row("live tier", True, f"{cl.s.model}: " + ("ready (connects when you start a conversation)" if cl.available()
-                                                    else "off (local-only or no GEMINI_API_KEY)"))
+        row("screen frame", mode == "local", "Screen Recording not granted to voiceos-daemon")
+    if mode == "local":
+        try:
+            import httpx
+            ok = httpx.get("http://127.0.0.1:8089/health", timeout=1.0).status_code == 200
+            row("tier-1 llama-server", ok, "127.0.0.1:8089" if ok else "not running (enable_local_llm: false skips it)")
+        except Exception:  # noqa: BLE001
+            row("tier-1 llama-server", not cfg.models.get("tier1", {}).get("enable_local_llm", True), "not running")
+    row("live tier", mode != "unavailable",
+        {"skydive": f"{client.s.model}: GEMINI_LIVE_API_KEY found (connects when you start a conversation)",
+         "local": "off (local only)", "unavailable": "no GEMINI_LIVE_API_KEY"}[mode])
     await d.call("speech.stop")
     await d.close()
+    if mode != "local":
+        print(f"  Start and stop Skydive: {hotkey_text(cfg)}. Stop everything: double-tap Escape or ⌃⌥⌘K.", flush=True)
     return 0 if all(ok for _, ok, _ in rows) else 1
 
 
@@ -930,9 +1006,11 @@ async def amain(args: argparse.Namespace) -> int:
         return line.strip().lower() == "confirm"
 
     # `run` and `say` are a person at this Mac: the one place a session counts as watched (see PolicyGate).
-    orch = build(cfg, daemon, confirm_decider=None if (daemon and args.cmd == "run" and not args.text) else stdin_confirm,
-                 supervised=True)
-    if os.environ.get("VOICEOS_LOCAL_ONLY") != "1" and cfg.flags.get("enable_live_tier", True):
+    local = os.environ.get("VOICEOS_LOCAL_ONLY") == "1"
+    spoken = bool(daemon) and args.cmd == "run" and not args.text
+    orch = build(cfg, daemon, confirm_decider=None if spoken else stdin_confirm, supervised=True,
+                 use_llama=not (spoken and voice_mode(cfg, local, True) == "skydive"))     # Gemini does that work
+    if not local and cfg.flags.get("enable_live_tier", True):
         build_live(orch, cfg)
     orch.activity_log = expand("~/.voice-os/activity.log")
     try:
@@ -943,6 +1021,14 @@ async def amain(args: argparse.Namespace) -> int:
         if args.cmd == "run":
             if args.text or not daemon:
                 await _text_loop(orch)
+                return 0
+            mode = voice_mode(cfg, local, orch.live is not None and orch.live.available())
+            if mode == "unavailable" or (args.autostart and mode != "skydive"):
+                print("Skydive needs GEMINI_LIVE_API_KEY (try: key run GEMINI_LIVE_API_KEY -- uv run voice-os run). "
+                      "For on-device commands only: scripts/run.sh --local-only", file=sys.stderr)
+                return 1
+            if mode == "skydive":
+                await run_skydive(orch, cfg, autostart=args.autostart)
             elif cfg.models.get("speech", {}).get("engine", "fluidaudio") == "sherpa":
                 await run_voice(orch, cfg)
             else:
@@ -968,10 +1054,11 @@ def cli() -> None:
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="start the voice loop")
     r.add_argument("--text", action="store_true", help="type commands instead of speaking")
+    r.add_argument("--autostart", action="store_true", help="start a Skydive conversation at once")
     s = sub.add_parser("say", help="run one text utterance through the full pipeline")
     s.add_argument("text_words", nargs="+")
     sub.add_parser("status", help="daemon status")
-    sub.add_parser("check", help="health check: daemon, local ASR, phonetic routing, screen capture, tiers")
+    sub.add_parser("check", help="health check: daemon, on-device ASR, live audio, screen capture, tiers")
     args = p.parse_args()
     try:
         sys.exit(asyncio.run(amain(args)))

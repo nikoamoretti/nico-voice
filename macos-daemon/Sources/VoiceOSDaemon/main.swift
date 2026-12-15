@@ -67,6 +67,7 @@ final class Daemon {
     private var confirmOwner: UnixSocketServer.Connection?
     private var resumeSpeechMic = false
     private var resumePipelineMic = false
+    private var listening = false       // the on-device recogniser was asked to hear the room (local-only mode)
     var server: UnixSocketServer!
     private var audioSeq = 0
 
@@ -172,11 +173,15 @@ final class Daemon {
         liveOwner = conn
         if let s = speech, await s.pauseMic() { resumeSpeechMic = true }
         if audio.isRunning { audio.stop(); resumePipelineMic = true }
-        let srv = server!, ks = kill, local = speech
+        let srv = server!, ks = kill
+        var ears: LocalSpeechEngine?                    // only a recogniser that is actually running can hear an answer
+        if let s = speech, await s.isRunning { ears = s }
+        let local = ears
         do {
             let aec = try await liveAudio.start(voiceProcessing: p.bool("aec") ?? true) { chunk in
-                // A question is on screen: the answer is heard on this Mac, not by the model.
-                if ks.confirmArmed { local?.yieldAudio(LiveAudioIO.floats(fromInt16LE: chunk)); return }
+                // A question is on screen: the answer is heard on this Mac, not by the model. With no recogniser running,
+                // the audio must not simply vanish: the conversation hears it and its transcript is checked for the answer.
+                if ks.confirmArmed, let local { local.yieldAudio(LiveAudioIO.floats(fromInt16LE: chunk)); return }
                 if srv.hasSubscribers("live_audio.mic_chunk") {
                     srv.broadcast(topic: "live_audio.mic_chunk", params: ["pcm_b64": chunk.base64EncodedString(), "rate": 16000])
                 }
@@ -262,7 +267,9 @@ final class Daemon {
         Task { await speech?.abort(); await resumeLocalMics() }    // drop any in-flight utterance or PTT stream; the orchestrator closes the live session
         let killed = children.killAll()   // 3. SIGTERM -> SIGKILL children
         kill.armConfirm(false)
-        hud.update(title: "STOPPED: kill switch (\(reason))", detail: "Everything stopped. Say \"resume\" or hold the talk key to carry on.", style: .kill, autoHideAfter: nil)
+        let key = ptt.toggleKeyName.replacingOccurrences(of: "_", with: " ").capitalized
+        let again = listening ? "Say \"resume\" to carry on." : "Double-tap \(key) to start again."
+        hud.update(title: "STOPPED: kill switch (\(reason))", detail: "Everything stopped. \(again)", style: .kill, autoHideAfter: nil)
         earcons.play(.error)
         server?.broadcast(topic: "system.aborted", params: ["reason": reason, "killed": killed.map { Int($0) }])
         log("ABORT reason=\(reason) killed=\(killed)")
@@ -377,6 +384,7 @@ final class Daemon {
             if speech == nil { speech = makeSpeech(p) }
             let wantsMic = p.bool("mic") ?? true
             try await speech!.start(withMic: wantsMic && liveOwner == nil)
+            listening = wantsMic
             if wantsMic {                                     // live may have started or stopped while the models loaded
                 if liveOwner == nil { try await speech!.resumeMic() } else { _ = await speech!.pauseMic(); resumeSpeechMic = true }
             }
@@ -384,7 +392,7 @@ final class Daemon {
                          "ptt_installed": ptt.isInstalled, "mic": AudioPipeline.micStatus()])
 
         case "speech.stop":
-            resumeSpeechMic = false
+            resumeSpeechMic = false; listening = false
             await speech?.stop()
             return JObj(["ok": true])
 

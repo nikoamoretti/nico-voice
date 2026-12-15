@@ -23,6 +23,7 @@ from typing import Any, Awaitable, Callable
 
 from google.genai import types
 
+from ..brain.tier0_aliases import normalize
 from .coord_mapper import DisplayGeometry
 from .frames import FrameGate
 from .gemini_live_client import GeminiLiveClient, LiveSettings
@@ -36,6 +37,12 @@ QUICK_DROP_S, QUICK_DROPS = 5.0, 5      # a connection that keeps dying at once 
 BACKOFF = (0.25, 0.5, 0.9)
 STALE_WORDS_S = 1.5                     # after a takeover, words this soon are the end of the sentence already acted on
 SENTENCE_GAP_S = 4.0                    # words this far apart are two requests, even if the model ignored the first
+ANSWER_AFTER_S = 1.0                    # words this soon after a question appears are still the request that caused it
+ANSWER_GAP_S = 1.5                      # an answer is said on its own: a pause starts it afresh
+ANSWER_SILENCE_S = 1.2                  # and it is judged only once nothing more has followed it
+WAITING = "not run: waiting for the user's answer to the confirmation on screen; do not call anything until they answer"
+GOODBYES = {" ".join(normalize(p)) for p in ("goodbye", "good bye", "bye bye", "goodbye skydive", "goodbye gemini",
+                                             "go to sleep", "stop listening")}
 ENDED = {"quiet": "nothing said for a while", "inactive": "no microphone audio", "max_age": "it had been open for a long time",
          "connection_lost": "lost the connection to Gemini"}
 
@@ -73,6 +80,7 @@ class LiveSessionManager:
         self.s, self.client, self.orch, self.daemon, self.router = settings, client, orch, daemon, router
         self.clock, self._sleep, self._tick, self.cwd = clock, sleep, ticker, cwd
         self.apps = apps or []
+        router.sleep = sleep
         self.gate = FrameGate()
         self.stats = LiveStats()
         self.recent: deque[str] = deque(maxlen=3)
@@ -112,6 +120,11 @@ class LiveSessionManager:
         self._unsent: list[tuple[Any, dict[str, Any]]] = []     # results that found no socket
         self._unsent_note = False
         self._teardown: asyncio.Future[None] | None = None
+        # True only when no recogniser on this Mac can hear the answer to a question: then the conversation's transcript may
+        self.model_hears_answers = False
+        self._answer, self._answer_at, self._answer_to, self._answering = "", 0.0, 0, False
+        if getattr(orch, "confirmer", None) is not None:
+            orch.confirmer.clock = clock
         self._reset_turn()
 
     def _reset_turn(self) -> None:
@@ -356,7 +369,7 @@ class LiveSessionManager:
         finally:
             done.set_result(None)
         if not quiet and not (self.active or self._starting):
-            self._ui("Skydive off", ENDED.get(reason, ""), "error" if reason == "connection_lost" else "done", "LOCAL",
+            self._ui("Skydive paused", ENDED.get(reason, ""), "error" if reason == "connection_lost" else "done", "LOCAL",
                      "error" if reason == "connection_lost" else "done")
 
     async def toggle_session(self) -> None:
@@ -539,7 +552,9 @@ class LiveSessionManager:
                 if item[0].id not in self._cancelled:
                     self._calls.put_nowait(item)
             # still waiting for a "confirm" means it has not happened: take the question down with it
-            if self._exec is not None and self._current is not None and self._current.id in self._cancelled and self._asking():
+            # (when the server is also the only ear, the speech that answers is what made it cancel: the question stays)
+            if (not self.model_hears_answers and self._exec is not None and self._current is not None
+                    and self._current.id in self._cancelled and self._asking()):
                 self._exec.cancel()
         sc = getattr(msg, "server_content", None)
         if sc is not None:
@@ -549,10 +564,14 @@ class LiveSessionManager:
             if self.task is None or self._words_closed:     # its own words, if any, are still on the way
                 self._new_task()
             self.interaction, self._answered, self._last_words = "busy", True, self.clock()
+            waiting = self._asking()                        # the model must not pile up retries behind the question
             for fc in tc.function_calls:
                 self.stats.tool_calls += 1
                 self._turn_calls += 1
-                self._calls.put_nowait((fc, self.task))
+                if waiting:
+                    self._spawn(self._respond(fc, {"ok": False, "error": WAITING}))
+                else:
+                    self._calls.put_nowait((fc, self.task))
 
     async def _on_content(self, sc: Any) -> None:
         if getattr(sc, "interrupted", None):    # the user talked over it: quiet now, and what had not started never does
@@ -586,7 +605,33 @@ class LiveSessionManager:
         elif name == "IDLE" or (not name.strip("_") or name.endswith("UNSPECIFIED")) and sc.turn_complete:
             await self._idle()
 
+    def _heard_answer(self, text: str) -> None:
+        """Words said while a question is up are an answer or room talk, never a new request."""
+        confirmer = self.orch.confirmer
+        now = self.clock()
+        self._last_words = now
+        if not self.model_hears_answers:
+            return                                  # the recogniser on this Mac has it
+        if now - self._answer_at > ANSWER_GAP_S or confirmer.question != self._answer_to:
+            # a new run of speech; one that began as the question appeared is the end of the request, all of it
+            self._answer, self._answer_to = "", confirmer.question
+            self._answering = confirmer.age() >= ANSWER_AFTER_S
+        self._answer_at = now
+        if self._answering:
+            self._answer += text
+            self._spawn(self._judge_answer(self._answer, confirmer.question))
+
+    async def _judge_answer(self, said: str, question: int) -> None:
+        """Only a finished sentence is an answer: "confirm" followed by more words was never one."""
+        await self._sleep(ANSWER_SILENCE_S)
+        confirmer = self.orch.confirmer
+        if confirmer.pending and confirmer.question == question and self._answer == said:
+            confirmer.offer_transcript(said)        # only the exact words approve or decline
+
     def _heard(self, text: str) -> None:
+        if self._asking():
+            self._heard_answer(text)
+            return
         now = self.clock()
         stale = self._halted and now - self._halted_at < STALE_WORDS_S
         ignored = self.task is not None and bool(self.task.utterance) and not self._answered and now - self._heard_at > SENTENCE_GAP_S
@@ -635,6 +680,9 @@ class LiveSessionManager:
 
     async def _idle(self) -> None:
         self.interaction, self._answered, self._words_closed = "idle", True, True
+        if self.active and self.task is not None and " ".join(normalize(self.task.utterance)) in GOODBYES:
+            self._spawn(self.stop_session("goodbye"))       # spawned: stopping cancels the loop that is running this
+            return
         if self.inflight or not self._calls.empty():
             self._finish_due = True
             return
@@ -717,6 +765,11 @@ class LiveSessionManager:
         if self._halted or self.orch.paused:
             await self._respond(fc, {"ok": False, "error": TOOK_OVER + "; do nothing more until they speak"})
             return
+        if fc.name == "end_session":
+            await self._respond(fc, {"ok": True, "output": "ending"})
+            if self.active:
+                self._spawn(self.stop_session("goodbye"))
+            return
         self.inflight += 1
         self._current = fc
         try:
@@ -748,7 +801,12 @@ class LiveSessionManager:
                 self._last_error = ""
             if res.mutated:
                 await self._settle_frame()
-            await self._respond(fc, {**res.payload(), **await self._window()})
+            elif res.refresh:
+                await self._send_frame(force=True)
+            res.window = await self._window()
+            await self._respond(fc, res.payload())
+            if res.ok and fc.id in self._cancelled and task.confirmations:
+                await self._send_note(f"[Host note, not the user speaking] The user confirmed, and {fc.name} was done.")
         except Exception as e:  # noqa: BLE001
             self._last_error = f"{type(e).__name__}: {e}"[:200]
             await self._respond(fc, {"ok": False, "error": self._last_error})
