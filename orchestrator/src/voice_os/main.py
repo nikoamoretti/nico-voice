@@ -133,6 +133,9 @@ def infer_slots(utterance: str, steps: list[Step]) -> dict[str, str]:
     return slots
 
 
+SPECULATIVE_BUILTINS = frozenset({"world_snapshot", "ocr_scan_window"})
+
+
 class Orchestrator:
     def __init__(self, cfg: Config, daemon: DaemonClient | None, drivers: Drivers, gate: PolicyGate,
                  snapshots: SnapshotManager, tier0: Tier0, tier1: Tier1Router | None, tier2: Tier2Client | None,
@@ -146,6 +149,7 @@ class Orchestrator:
         self.paused = False
         self._locks: dict[str, asyncio.Lock] = {}
         self._prefetch: dict[str, asyncio.Task[DAGResult]] = {}
+        self._prefetch_ever: set[str] = set()
         self._settle = asyncio.Event()
         self.compiler = TraceCompiler(traces) if traces else None
         self.metrics: dict[str, int] = {"mutating_blocked_pre_eou": 0, "mutating_executed_pre_eou": 0, "prefetch_started": 0,
@@ -314,6 +318,9 @@ class Orchestrator:
         m = self.tier0.match(text, allow_fuzzy=False)
         if not m or not m.read_only or m.compiled or m.alias_id in self._prefetch:
             return
+        # builtins that change state (undo_last restores files, system_abort pauses everything) never run on an interim
+        if any(getattr(st, "driver", None) == "builtin" and st.op not in SPECULATIVE_BUILTINS for st in m.steps):
+            return
         self.metrics["prefetch_started"] += 1
         task = TaskRun(f"pre-{uuid.uuid4().hex[:6]}", text)
 
@@ -326,6 +333,11 @@ class Orchestrator:
         fut = asyncio.ensure_future(go())
         fut.add_done_callback(lambda t: t.cancelled() or t.exception())  # mark retrieved
         self._prefetch[m.alias_id] = fut
+        self._prefetch_ever.add(m.alias_id)
+
+    @property
+    def prefetched(self) -> set[str]:
+        return set(self._prefetch) | self._prefetch_ever
 
     def drop_prefetch(self) -> None:
         for t in self._prefetch.values():

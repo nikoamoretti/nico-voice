@@ -93,6 +93,15 @@ async def test_pre_eou_prefetch_runs_only_read_only_and_never_mutates(make):
     assert r.ok and o.metrics["prefetch_used"] == 1 and len(o.spy.calls) == 1
 
 
+async def test_pre_eou_never_speculates_undo_or_abort(make):
+    # regression: both are flagged read-only in aliases.yaml but change state (restore files / pause everything)
+    o = make()
+    for ph in ("undo last", "undo that", "stop everything", "stop", "abort", "cancel"):
+        o.on_interim(ph, 1.0)
+    await asyncio.sleep(0.3)
+    assert o.metrics["prefetch_started"] == 0 and not o.paused and not o.spy.calls
+
+
 async def test_pre_eou_gate_blocks_a_mislabelled_mutation(make):
     from voice_os.brain.tier0_aliases import MutationBlocked
     from voice_os.main import TaskRun, _pre_eou

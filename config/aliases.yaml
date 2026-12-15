@@ -12,11 +12,11 @@ aliases:
     steps: [{driver: builtin, op: world_snapshot, reversibility: 0, mutating: false}]
 
   - id: battery
-    phrases: ["battery", "power"]
+    phrases: ["battery", "power", "check battery", "show battery", "battery level", "battery status"]
     steps: [{driver: cli, cmd: ["pmset", "-g", "batt"], reversibility: 0, mutating: false}]
 
   - id: time
-    phrases: ["time", "what time"]
+    phrases: ["time", "what time", "check time", "show time", "current time"]
     steps: [{driver: cli, cmd: ["date", "+%H:%M"], reversibility: 0, mutating: false}]
 
   - id: git_status

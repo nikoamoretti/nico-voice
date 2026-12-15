@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Starts everything voice-os needs, in order, and tears it all down on exit:
+#   1. the signed Swift daemon (as a LaunchAgent, so macOS permissions belong to the daemon itself)
+#   2. llama-server with the Tier-1 model on 127.0.0.1:8089 (Metal; CPU-only when unplugged and battery < 10 %)
+#   3. optional semantic-EOU llama-server on :8090 (VOICEOS_EOU_LLM=1)
+#   4. the Python orchestrator (voice loop)
+# Usage:  scripts/run.sh [--text] [--check]
+#   --text   type commands instead of speaking (no microphone needed)
+#   --check  start services, verify them, print a status table, stop. Exit code 0 = healthy.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+HOME_DIR="$HOME/.voice-os"
+SOCK="${VOICEOS_SOCKET:-$HOME/Library/Application Support/VoiceOS/daemon.sock}"
+LABEL="ai.voiceos.daemon"
+PLIST="$HOME_DIR/$LABEL.plist"
+LOG="$HOME_DIR/daemon.log"
+MODELS="$HOME_DIR/models"
+T1_MODEL="${VOICEOS_T1_MODEL:-$MODELS/Qwen3-0.6B-Q4_K_M.gguf}"
+EOU_MODEL="$MODELS/SmolLM2-135M-Instruct-Q4_K_M.gguf"
+mkdir -p "$HOME_DIR" "$(dirname "$SOCK")"
+chmod 700 "$HOME_DIR" "$(dirname "$SOCK")"
+
+TEXT=0; CHECK=0
+for a in "$@"; do case "$a" in --text) TEXT=1;; --check) CHECK=1;; *) echo "unknown flag $a" >&2; exit 2;; esac; done
+
+DAEMON_BIN="$(ls "$ROOT"/macos-daemon/.build/out/Products/Release/voiceos-daemon 2>/dev/null || true)"
+if [ -z "$DAEMON_BIN" ]; then echo "daemon not built: run scripts/build-daemon.sh" >&2; exit 1; fi
+[ -f "$T1_MODEL" ] || { echo "Tier-1 model missing: run scripts/bootstrap.sh" >&2; exit 1; }
+command -v llama-server >/dev/null || { echo "llama-server missing: run scripts/bootstrap.sh" >&2; exit 1; }
+command -v uv >/dev/null || { echo "uv missing: run scripts/bootstrap.sh" >&2; exit 1; }
+
+PIDS=()
+cleanup() {
+  trap - EXIT INT TERM
+  echo; echo "[run] stopping services"
+  for p in "${PIDS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null || true; done
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+  rm -f "$PLIST"
+  for p in "${PIDS[@]:-}"; do [ -n "$p" ] && wait "$p" 2>/dev/null || true; done
+}
+trap cleanup EXIT INT TERM
+
+# --- 1. daemon (LaunchAgent) ---------------------------------------------------------------------
+launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+rm -f "$SOCK"
+cat > "$PLIST" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key><array><string>$DAEMON_BIN</string></array>
+  <key>EnvironmentVariables</key><dict>
+    <key>VOICEOS_SOCKET</key><string>$SOCK</string>
+    <key>VOICEOS_PERMISSIONS</key><string>$ROOT/config/permissions.yaml</string>
+  </dict>
+  <key>StandardOutPath</key><string>$LOG</string>
+  <key>StandardErrorPath</key><string>$LOG</string>
+  <key>KeepAlive</key><false/><key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
+</dict></plist>
+PL
+chmod 600 "$PLIST"
+launchctl bootstrap "gui/$(id -u)" "$PLIST"
+for _ in $(seq 1 50); do [ -S "$SOCK" ] && break; sleep 0.1; done
+[ -S "$SOCK" ] || { echo "daemon did not create its socket; see $LOG" >&2; exit 1; }
+echo "[run] daemon up   $(stat -f '%Sp' "$SOCK") $SOCK"
+
+# --- 2. Tier-1 llama-server ------------------------------------------------------------------------
+NGL=99
+if pmset -g batt | grep -q "Battery Power"; then
+  PCT="$(pmset -g batt | grep -Eo '[0-9]+%' | head -1 | tr -d %)"
+  if [ "${PCT:-100}" -lt 10 ]; then NGL=0; echo "[run] on battery at ${PCT}%: Tier-1 on CPU, Metal bypassed"; fi
+fi
+if curl -sf --max-time 1 http://127.0.0.1:8089/health >/dev/null 2>&1; then
+  echo "[run] llama-server already running on :8089 (reusing)"
+else
+  llama-server -m "$T1_MODEL" --host 127.0.0.1 --port 8089 -c 2048 -ngl "$NGL" -np 1 --jinja --cache-reuse 128 -fa on \
+    >"$HOME_DIR/llama-tier1.log" 2>&1 &
+  PIDS+=("$!")
+  for _ in $(seq 1 150); do curl -sf --max-time 1 http://127.0.0.1:8089/health >/dev/null 2>&1 && break; sleep 0.2; done
+  curl -sf --max-time 1 http://127.0.0.1:8089/health >/dev/null || { echo "llama-server failed; see $HOME_DIR/llama-tier1.log" >&2; exit 1; }
+  echo "[run] tier-1 up   Qwen3-0.6B Q4_K_M on 127.0.0.1:8089 (ngl=$NGL)"
+fi
+
+# --- 3. optional semantic EOU model ------------------------------------------------------------------
+if [ "${VOICEOS_EOU_LLM:-0}" = "1" ] && [ -f "$EOU_MODEL" ]; then
+  llama-server -m "$EOU_MODEL" --host 127.0.0.1 --port 8090 -c 512 -ngl "$NGL" -np 1 >"$HOME_DIR/llama-eou.log" 2>&1 &
+  PIDS+=("$!")
+  echo "[run] eou llm up  SmolLM2-135M on 127.0.0.1:8090"
+fi
+
+# --- 4. orchestrator --------------------------------------------------------------------------------
+export VOICEOS_SOCKET="$SOCK"
+cd "$ROOT/orchestrator"
+if [ "$CHECK" = "1" ]; then
+  uv run voice-os status
+  echo "[run] say: battery"; uv run voice-os say battery
+  echo "[run] say: how much charge is left"; uv run voice-os say how much charge is left
+  echo "[run] health check passed"
+  exit 0
+fi
+if [ "$TEXT" = "1" ]; then uv run voice-os run --text; else uv run voice-os run; fi

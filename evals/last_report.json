@@ -1,0 +1,43 @@
+{
+  "results": [
+    {
+      "section": "memory",
+      "name": "daemon_le_120mb",
+      "ok": true,
+      "detail": "62 MB"
+    },
+    {
+      "section": "memory",
+      "name": "python_vad_asr_eou_le_400mb",
+      "ok": true,
+      "detail": "329 MB (budget 140+260)"
+    },
+    {
+      "section": "memory",
+      "name": "llama_server_le_1100mb",
+      "ok": true,
+      "detail": "712 MB"
+    },
+    {
+      "section": "memory",
+      "name": "total_active_le_1536mb",
+      "ok": true,
+      "detail": "1103 MB"
+    },
+    {
+      "section": "memory",
+      "name": "total_peak_le_2048mb",
+      "ok": true,
+      "detail": "peak 1103 MB"
+    }
+  ],
+  "metrics": {
+    "memory_mb": {
+      "daemon": 61.7,
+      "llama_server": 711.8,
+      "orchestrator_asr_vad": 329.1,
+      "total": 1102.6,
+      "peak_total": 1102.6
+    }
+  }
+}
