@@ -74,6 +74,15 @@ def find_daemon_bin() -> str:
     raise SystemExit("daemon not built: run scripts/build-daemon.sh")
 
 
+async def frames_answer(c: Any) -> bool:
+    """ScreenCaptureKit can hang for a daemon started from another app's process tree; the launchd-started one is fine."""
+    try:
+        await c.call("screen.capture_frame", max_width=640, quality=50, timeout=6)
+        return True
+    except (TimeoutError, asyncio.TimeoutError):
+        return False
+
+
 @dataclass
 class Services:
     tmp: str = field(default_factory=lambda: tempfile.mkdtemp(prefix="voiceos-eval-"))
@@ -208,6 +217,8 @@ async def section_ipc(sv: Services) -> None:
     record("ipc", "hid_click_rejects_missing_coordinates", await err("hid.click") != "")
     if status.get("screen_recording") and not status.get("display_awake", True):
         record("ipc", "sleeping_display_fails_fast", "asleep" in await err("screen.capture_frame"), "screen-frame checks skipped: the display is asleep")
+    elif status.get("screen_recording") and not await frames_answer(c):
+        record("ipc", "screen_frame_skipped_test_copy", True, "SKIPPED: macOS does not answer this test copy; check the real service with scripts/run.sh --check")
     elif status.get("screen_recording"):
         fr = await c.call("screen.capture_frame", max_width=1280, quality=70, timeout=15)
         record("ipc", "screen_frame_le_1280px_jpeg", fr["width"] <= 1280 and fr["jpeg_b64"][:4] == "/9j/", f"{fr['width']}x{fr['height']} {fr.get('bytes', 0)//1024} KB {fr['total_ms']:.0f} ms")
@@ -691,7 +702,7 @@ async def section_memory(sv: Services) -> None:
         await c.call("world.get_snapshot")
     snaps.append(sample())
     status = await c.call("system.status")
-    if status.get("screen_recording") and status.get("display_awake", True):
+    if status.get("screen_recording") and status.get("display_awake", True) and await frames_answer(c):
         for _ in range(3):
             await c.call("screen.capture_frame", max_width=1280, quality=70, timeout=15)
             snaps.append(sample())

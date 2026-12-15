@@ -55,3 +55,6 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - An abort keeps the microphone on, so "resume" (or holding the talk key) works.
 - `~/.voice-os/activity.log` (0600) has one line per thing heard: commands in full, other speech as a word count.
 - `key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|ptt` (from `orchestrator/`) tests the real audio path with actions recorded, not performed. Run it after any voice change. Add misheard sentences to `tests/hands_free_samples.py`.
+- A web site the user names out loud opens without a question (`safety/spoken_site.py` compares the address with the transcript, in host code). A plain home page nobody named is asked. An address that could carry screen data is refused. `allowed_domains` is for the background browser and searches, not for this.
+- While a question is on screen, only "confirm"/Return accepts and only "cancel"/"no"/"stop" drops it. Talk in the room does neither.
+- Push-to-talk runs no tool until the user's words have arrived.

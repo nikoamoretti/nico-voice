@@ -33,7 +33,8 @@ Do this:
 
 Choosing tools:
 - open_app takes the app name exactly as the user said it; the Mac matches it against what is installed. Never claim an app is missing.
-- open_url for web sites. ax_action when the control is in the SCREEN DATA list. click_xy, drag_xy and scroll_xy otherwise, with
+- open_url for web sites, always, with the site's home page ("open New York Times" is https://www.nytimes.com). Never type an address
+  into a browser yourself. For a web search use https://www.google.com/search?q= with the user's own words. ax_action when the control is in the SCREEN DATA list. click_xy, drag_xy and scroll_xy otherwise, with
   coordinates 0..1000 over the screenshot: (0,0) is top-left, (1000,1000) is bottom-right. Click the centre of the target.
 - "Scroll down" means about -600; "a bit" about -250.
 

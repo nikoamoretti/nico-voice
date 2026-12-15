@@ -64,7 +64,8 @@ class RunResult:
 
 
 class Confirmer:
-    """Tier-2 hard pause. Resolves on a spoken "confirm" or the physical Return key (via the daemon)."""
+    """Tier-2 hard pause. Resolves on a spoken "confirm" or the physical Return key (via the daemon). No answer means no."""
+    NO = {" ".join(normalize(x)) for x in ("no", "nope", "cancel", "cancel it", "cancel that", "stop", "stop it", "don't", "never mind", "non", "annule")}
 
     def __init__(self, daemon: DaemonClient | None, phrases: list[str], timeout: float = 30.0,
                  decider: Callable[[str], Awaitable[bool]] | None = None):
@@ -85,7 +86,7 @@ class Confirmer:
         self._fut = asyncio.get_running_loop().create_future()
         self.pending_diff = diff
         try:
-            await self.daemon.hud(headline, "Say \"confirm\" or press Return. Anything else cancels.\n" + diff, "confirm")
+            await self.daemon.hud(headline, "Say \"confirm\" or press Return. Say \"cancel\" to drop it.\n" + diff, "confirm")
             return await asyncio.wait_for(self._fut, self.timeout)
         except asyncio.TimeoutError:
             return False
@@ -107,9 +108,9 @@ class Confirmer:
         t = " ".join(normalize(text))
         if t in self.phrases:
             self._fut.set_result(True)
-        else:
-            self._fut.set_result(False)  # any other speech cancels: confirmation must be explicit
-        return True
+        elif t in self.NO:
+            self._fut.set_result(False)
+        return True                      # anything else is talk in the room: it neither confirms nor cancels, the question stays
 
     def cancel(self) -> None:
         if self.pending and self._fut:

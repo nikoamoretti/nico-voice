@@ -121,6 +121,7 @@ async def test_reconnect_is_seeded_with_the_last_three_actions_only(rig):
     r = rig(frames=[frame_meta("a")] + [frame_meta(str(i)) for i in range(10)])
     await ptt(r.mgr)
     s1 = r.conn.sessions[0]
+    s1.push(server(input_text="open them"))
     for i, app in enumerate(["Notes", "Safari", "Slack", "Finder"]):
         s1.push(tool_call("open_app", {"app_name": app}, id=f"c{i}"))
         for _ in range(30):
@@ -168,6 +169,7 @@ async def test_frame_after_ui_mutation_only_when_pixels_changed(rig):
     r = rig(frames=[frame_meta("a"), frame_meta("a", changed=False), frame_meta("a", changed=True), frame_meta("b")])
     await ptt(r.mgr)                                              # frame 1 ("a") at press
     s = r.conn.sessions[0]
+    s.push(server(input_text="please"))
     s.push(tool_call("scroll_xy", {"x": 500, "y": 500, "dy": -3}, id="s1"))
     for _ in range(40):
         await asyncio.sleep(0)
@@ -203,6 +205,7 @@ async def test_tool_response_follows_the_frame_and_reports_policy_errors_to_the_
     r = rig(frames=[frame_meta("a"), frame_meta("b")])
     await ptt(r.mgr)
     s = r.conn.sessions[0]
+    s.push(server(input_text="please"))
     s.push(tool_call("open_app", {"app_name": "Notes"}, id="o1"))
     for _ in range(60):
         await asyncio.sleep(0)
@@ -392,4 +395,49 @@ async def test_failed_tool_is_never_reported_as_done(rig):
     s.push(server(input_text="open Frobnicator")); s.push(tool_call("open_app", {"app_name": "Frobnicator"})); await spin()
     s.push(server(output_text="Done.", turn_complete=True)); await spin()
     assert "not installed" in str(r.daemon.huds[-1]) and "error" in str(r.daemon.huds[-1])
+    await r.mgr.close("test")
+
+
+async def test_open_new_york_times_opens_it_without_a_question(rig):
+    """The real failure of 15 Dec 2026: refused, then typed into Chrome behind a confirmation."""
+    r = rig(frames=[frame_meta("a")])
+    await ptt(r.mgr)
+    s = r.conn.sessions[0]
+    s.push(tool_call("open_url", {"url": "https://www.nytimes.com"})); await spin(5)
+    assert "app.open_url" not in r.daemon.names()                  # the words are not here yet: nothing runs
+    s.push(server(input_text="Open New York Times.")); await spin()
+    assert "app.open_url" in r.daemon.names() and r.asked == []
+    s.push(server(output_text="Done.", turn_complete=True)); await spin()
+    assert "done" in str(r.daemon.huds[-1]) and "Didn't work" not in str(r.daemon.huds[-1])
+    await r.mgr.close("test")
+
+
+async def test_a_refused_first_try_then_success_is_a_success(rig):
+    r = rig(frames=[frame_meta("a")], front="Claude")               # "Claude" is not in allowed_apps
+    await ptt(r.mgr)
+    s = r.conn.sessions[0]
+    s.push(server(input_text="Open Chrome."))
+    s.push(tool_call("press_hotkey", {"keys": "cmd+space"}, id="a")); await spin()
+    s.push(tool_call("open_app", {"app_name": "Google Chrome"}, id="b")); await spin()
+    assert r.mgr.task.denied and "app.open" in r.daemon.names()
+    s.push(server(output_text="Done.", turn_complete=True)); await spin()
+    assert "Didn't work" not in str(r.daemon.huds[-1]) and "done" in str(r.daemon.huds[-1])
+    await r.mgr.close("test")
+
+
+async def test_a_press_with_no_speech_does_nothing(rig):
+    r = rig(frames=[frame_meta("a")])
+    await ptt(r.mgr)
+    s = r.conn.sessions[0]
+    s.push(tool_call("open_app", {"app_name": "Notes"})); await spin(120)
+    assert "app.open" not in r.daemon.names()
+    s.push(server(output_text="Done.", turn_complete=True)); await spin()
+    assert "didn't hear" in str(r.daemon.huds[-1])
+    await r.mgr.close("test")
+
+
+async def test_silence_does_not_leave_working_on_screen(rig):
+    r = rig(frames=[frame_meta("a")])
+    await ptt(r.mgr); await spin()                                 # the model sends nothing back
+    assert "didn't hear" in str(r.daemon.huds[-1])
     await r.mgr.close("test")

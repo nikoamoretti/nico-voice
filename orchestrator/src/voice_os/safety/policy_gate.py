@@ -20,6 +20,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from ..config import Config, expand
+from .spoken_site import Said, judge
 
 
 class Tier(IntEnum):
@@ -213,6 +214,7 @@ class PolicyGate:
         self.sink_names = cfg.taint_sinks
         self.apps = {a.lower() for a in cfg.allowed_apps}
         self.domains = [d.lower() for d in cfg.allowed_domains]
+        self.sites = dict(cfg.aliases.get("sites") or {})
 
     # -- path helpers -----------------------------------------------------------------------------
     def _resolve(self, p: str, cwd: str) -> str:
@@ -660,6 +662,12 @@ class PolicyGate:
 
     def evaluate(self, a: Action, ctx: TaskContext) -> Decision:
         c = self.classify(a)
+        if a.kind == "app" and a.op == "open_url" and not c.deny:
+            said = judge(str(a.args.get("url", "")), ctx.utterance, self.sites, self.domains)
+            if said == Said.SPOKEN:                 # the user's own words: nothing from the screen can be in it
+                return Decision(Verdict.ALLOW, max(1, int(a.declared_tier or 0)), ["the user named this site"])
+            if said == Said.ASK and not a.trusted:
+                return Decision(Verdict.CONFIRM, 2, ["not a site you named, or more than its name"], diff=self.describe(a, c))
         snap_paths = list(c.snapshot_paths or c.paths) if c.tier == Tier.REVERSIBLE else []
         if c.deny:
             return Decision(Verdict.DENY, int(Tier.IRREVERSIBLE), [c.deny], diff=self.describe(a, c))

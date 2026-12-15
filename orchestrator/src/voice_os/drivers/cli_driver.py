@@ -10,7 +10,9 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 
-SAFE_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+# The real developer tools come before /usr/bin: /usr/bin/git is only a launcher, and whenever its cache is stale it reads
+# /System, which the sandbox denies ("unable to determine the version of the host OS").
+SAFE_PATH = "/opt/homebrew/bin:/usr/local/bin:/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 OUT_CAP = 64 * 1024
 FLOOD_CAP = 16 * 1024 * 1024
 

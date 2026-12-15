@@ -27,6 +27,10 @@ from .frames import FrameGate
 from .gemini_live_client import GeminiLiveClient, LiveSettings
 from .tools import LiveToolRouter, execute_tool
 
+NOT_HEARD = "I didn't hear anything. Hold the key while you speak."
+HEARD_WAIT_STEPS = 40                   # x 50 ms
+SILENT_AFTER_S = 5.0                    # transcripts arrive well within 2 s of letting go
+
 
 @dataclass
 class LiveTurnResult:
@@ -255,6 +259,7 @@ class LiveSessionManager:
                     self.ptt_active = False
                     self.touch()
                     await self._ui("Working", "", "running")
+                    asyncio.ensure_future(self._say_if_silent(self.task))
             except Exception as e:  # noqa: BLE001
                 await self._ui("Live error", f"{type(e).__name__}: {e}"[:120], "error", earcon="error")
                 await self.close("error")
@@ -367,10 +372,15 @@ class LiveSessionManager:
                         await self._begin_task()
                     self.stats.tool_calls += 1
                     self._turn_calls += 1
+                    if not await self._heard_something():             # an empty press: the model is guessing from the screen
+                        self._last_error = NOT_HEARD
+                        await self.session.send_tool_response(function_responses=[
+                            types.FunctionResponse(id=fc.id, name=fc.name, response={"ok": False, "error": "the user said nothing; do nothing"})])
+                        continue
                     await self._ui(fc.name, "", "running", earcon=None)
                     res = await execute_tool(self.router, self.task, fc.name, dict(fc.args or {}), fc.id or fc.name)
                     self.recent.append(f"{fc.name}({_brief(fc.args)})" + ("" if res.ok else " failed"))
-                    self._last_error = res.error
+                    self._last_error = res.error                      # a later call that works clears an earlier failure
                     if res.ok and self.task is not None:              # the action has happened: say so now
                         await self._ui(self.task.utterance[:60].rstrip(".") or "Done", res.output[:200] if fc.name == "cli_run" else "", "done")
                     if res.mutated:
@@ -384,11 +394,29 @@ class LiveSessionManager:
                     self.inflight -= 1
                     self.touch()
 
+    async def _say_if_silent(self, task: Any) -> None:
+        """The model answers nothing at all to an empty press, which used to leave "Working" on screen."""
+        await self._sleep(SILENT_AFTER_S)
+        if self.is_open and self.task is task and task is not None and not task.utterance and not self._turn_calls and not self._reply and not self.ptt_active:
+            await self._ui(NOT_HEARD, "", "error")
+
+    async def _heard_something(self) -> bool:
+        """The transcript travels separately from the tool call. Nothing runs until it is here: it is also what the gate compares with."""
+        for _ in range(HEARD_WAIT_STEPS):
+            if self.task is None or self.task.utterance.strip() or not self.is_open:
+                break
+            await self._sleep(0.05)
+        return bool(self.task and self.task.utterance.strip()) and self.is_open
+
     async def _turn_complete(self) -> None:
         self._turn_open = False
         reply = "".join(self._reply).strip()
         t = self.task
-        ok = not (t and (t.denied or t.declined)) and not self._last_error
+        said_done = reply.lower().rstrip(".!") == "done"
+        # A refused first try followed by one that worked is a success; a refusal the model then talks about is not.
+        ok = not self._last_error and (not (t and (t.denied or t.declined)) or said_done)
+        if t is not None and not t.utterance and not self._turn_calls and not reply:
+            ok, reply = False, NOT_HEARD
         if not ok and self._last_error:
             reply = reply if reply and not reply.lower().startswith("done") else self._last_error
         res = LiveTurnResult(ok, reply, self._turn_calls, bool(t and t.denied), bool(t and t.declined), t.confirmations if t else 0,

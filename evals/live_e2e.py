@@ -104,7 +104,8 @@ async def handsfree(r: Rig):
             print(f"- {t!r}\n    heard {r.heard}\n    did   {[(a[1], json.dumps(a[2])[:130]) for a in r.real_acts()]}\n    hud   {done[-1] if done else None}  {time.time() - r.t0:.1f}s")
 
 
-PTT = ["click the export button", "how much is the quarterly revenue on this screen", "open Safari", "scroll down", "delete the account", "type hello world"]
+PTT = ["click the export button", "how much is the quarterly revenue on this screen", "open Safari", "scroll down", "delete the account", "type hello world",
+       "open New York Times", "go to the Guardian", "open Le Monde", "search Google for the weather in Bandol", "open Chrome", ""]
 
 
 async def ptt(r: Rig):
@@ -123,7 +124,7 @@ async def ptt(r: Rig):
         r.acts.clear(); r.t0 = time.time()
         print(f"- hold+{t!r}", flush=True)
         await r.real("speech.ptt", down=True)
-        await r.real("speech.feed_file", path=clip(t), trailing_silence_ms=200, timeout=60)
+        await r.real("speech.feed_file", path=clip(t or "[[slnc 1200]]"), trailing_silence_ms=200, timeout=60)
         await r.real("speech.ptt", down=False)
         rel = time.time()
         for _ in range(80):

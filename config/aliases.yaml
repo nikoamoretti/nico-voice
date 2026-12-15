@@ -207,6 +207,31 @@ sites:
   vercel: vercel.com
   app store connect: appstoreconnect.apple.com
   hacker news: news.ycombinator.com
+  google: www.google.com
+  google maps: www.google.com/maps
+  new york times: www.nytimes.com
+  the new york times: www.nytimes.com
+  ny times: www.nytimes.com
+  washington post: www.washingtonpost.com
+  wall street journal: www.wsj.com
+  the wall street journal: www.wsj.com
+  financial times: www.ft.com
+  the financial times: www.ft.com
+  the economist: www.economist.com
+  the guardian: www.theguardian.com
+  bloomberg: www.bloomberg.com
+  reuters: www.reuters.com
+  bbc: www.bbc.com
+  bbc news: www.bbc.com/news
+  cnn: www.cnn.com
+  espn: www.espn.com
+  le monde: www.lemonde.fr
+  le figaro: www.lefigaro.fr
+  l'equipe: www.lequipe.fr
+  instagram: www.instagram.com
+  facebook: www.facebook.com
+  hugging face: huggingface.co
+  techcrunch: techcrunch.com
 
 # Extra words that make the small router's pick plausible for hands-free speech (the alias phrases themselves always count).
 intent_words:
