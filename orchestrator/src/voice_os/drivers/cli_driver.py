@@ -123,6 +123,9 @@ class CLIDriver:
             await proc.wait()
         finally:
             self._live.discard(proc)
+            tr = getattr(proc, "_transport", None)       # release the pipe transport now, not at garbage collection
+            if tr is not None:
+                tr.close()
         rc = proc.returncode if proc.returncode is not None else -9
         return CLIResult(rc, out.decode(errors="replace"), err.decode(errors="replace"),
                          (time.perf_counter() - t0) * 1000, timed_out, sandboxed, killed=flooded or rc in (-9, -15))

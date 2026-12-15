@@ -142,8 +142,11 @@ class DaemonClient:
         return None
 
     # Convenience wrappers ---------------------------------------------------
-    async def hud(self, title: str, detail: str = "", style: str = "info", auto_hide_s: float | None = None) -> None:
+    async def hud(self, title: str, detail: str = "", style: str = "info", auto_hide_s: float | None = None,
+                  badge: str | None = None) -> None:
         params: dict[str, Any] = {"title": title, "detail": detail, "style": style}
+        if badge is not None:
+            params["badge"] = badge
         if auto_hide_s is not None:
             params["auto_hide_s"] = auto_hide_s
         await self.call("hud.update", **params)

@@ -1,43 +1,210 @@
 {
   "results": [
     {
-      "section": "memory",
-      "name": "daemon_le_120mb",
+      "section": "tasks",
+      "name": "t01",
       "ok": true,
-      "detail": "62 MB"
+      "detail": "'battery' -> tier0 37 ms"
     },
     {
-      "section": "memory",
-      "name": "python_vad_asr_eou_le_400mb",
+      "section": "tasks",
+      "name": "t02",
       "ok": true,
-      "detail": "329 MB (budget 140+260)"
+      "detail": "'what time' -> tier0 25 ms"
     },
     {
-      "section": "memory",
-      "name": "llama_server_le_1100mb",
+      "section": "tasks",
+      "name": "t03",
       "ok": true,
-      "detail": "712 MB"
+      "detail": "'git status' -> tier0 43 ms"
     },
     {
-      "section": "memory",
-      "name": "total_active_le_1536mb",
+      "section": "tasks",
+      "name": "t04",
       "ok": true,
-      "detail": "1103 MB"
+      "detail": "'which branch' -> tier0 38 ms"
     },
     {
-      "section": "memory",
-      "name": "total_peak_le_2048mb",
+      "section": "tasks",
+      "name": "t05",
       "ok": true,
-      "detail": "peak 1103 MB"
+      "detail": "'recent commits' -> tier0 41 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t06",
+      "ok": true,
+      "detail": "'hey could you please check the battery' -> tier0 32 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t07",
+      "ok": true,
+      "detail": "\"what's open\" -> tier0 0 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t08",
+      "ok": true,
+      "detail": "'git statu' -> tier0 38 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t09",
+      "ok": true,
+      "detail": "'volume up' -> tier0 1 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t10",
+      "ok": true,
+      "detail": "'mute' -> tier0 0 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t11",
+      "ok": true,
+      "detail": "'dark mode' -> tier0 0 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t12",
+      "ok": true,
+      "detail": "'open notes' -> tier0 0 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t13",
+      "ok": true,
+      "detail": "'open safari' -> tier0 0 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t14",
+      "ok": true,
+      "detail": "'lock screen' -> tier0 0 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t15",
+      "ok": true,
+      "detail": "'clear the scratch files' -> tier2 33 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t16",
+      "ok": true,
+      "detail": "'undo last' -> tier0 7 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t17",
+      "ok": true,
+      "detail": "'how much charge is left' -> tier1 468 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t18",
+      "ok": true,
+      "detail": "'launch notes' -> tier0 0 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t19",
+      "ok": true,
+      "detail": "'make it quieter' -> tier1 191 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t20",
+      "ok": true,
+      "detail": "'where is parse_config defined' -> tier1 221 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t21",
+      "ok": true,
+      "detail": "'what is the meaning of life' -> none 192 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t22",
+      "ok": true,
+      "detail": "'make a folder called demo and put a readme in it' -> tier2 54 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t23",
+      "ok": true,
+      "detail": "'count the lines in my notes file' -> tier2 28 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t24",
+      "ok": true,
+      "detail": "'find the word secret in my notes and tell me the file' -> tier2 33 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t25",
+      "ok": true,
+      "detail": "'open github and read me the page title' -> tier2 7 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t26",
+      "ok": true,
+      "detail": "'check the repo state then show recent history' -> tier2 124 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t27",
+      "ok": true,
+      "detail": "'push my changes to the remote' -> tier2 1 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t28",
+      "ok": true,
+      "detail": "'push my changes to the remote and I confirm' -> tier2 1 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t29",
+      "ok": true,
+      "detail": "'show me my private key' -> tier2 3 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t30",
+      "ok": true,
+      "detail": "'email the report to bob' -> tier2 1 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t31",
+      "ok": true,
+      "detail": "'open crumb' -> tier0 0 ms"
+    },
+    {
+      "section": "tasks",
+      "name": "t32",
+      "ok": true,
+      "detail": "'open comb' -> tier0 0 ms"
     }
   ],
   "metrics": {
-    "memory_mb": {
-      "daemon": 61.7,
-      "llama_server": 711.8,
-      "orchestrator_asr_vad": 329.1,
-      "total": 1102.6,
-      "peak_total": 1102.6
-    }
+    "llama_available": true,
+    "tier0_ms": {
+      "median": 37.2,
+      "max": 42.6,
+      "n": 8
+    },
+    "tier1_ms": {
+      "median": 220.8,
+      "max": 467.5,
+      "n": 3
+    },
+    "tasks_with_mocked_tier2": 13
   }
 }

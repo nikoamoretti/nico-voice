@@ -12,6 +12,10 @@ dependencies = [
   "numpy>=1.26",
   "sounddevice>=0.5",
   "sherpa-onnx>=1.10",
+  "google-genai>=3.9.0",
+  "pillow>=13.0.0",
+  "rapidfuzz>=3.14.7",
+  "metaphone>=0.6",
 ]
 
 [project.scripts]

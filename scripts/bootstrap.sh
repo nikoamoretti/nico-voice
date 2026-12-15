@@ -28,4 +28,12 @@ if [ ! -f "$M/asr/.done" ]; then
     || echo "warn: ASR weights download failed; offline ASR disabled until rerun"
   rm -rf "$tmp"
 fi
+# On-device speech (Parakeet TDT 0.6B v3 + Silero VAD, Core ML / Neural Engine) is fetched by the daemon itself into
+# ~/Library/Application Support/FluidAudio, so first use never waits on the network. Skipped when already present.
+DAEMON="$(dirname "$0")/../macos-daemon/.build/out/Products/Release/voiceos-daemon"
+if [ -x "$DAEMON" ]; then
+  VER="$(grep -E '^\s*model_version:' "$(dirname "$0")/../config/models.yaml" | head -1 | sed -E 's/.*"([^"]+)".*/\1/')"
+  echo "get  FluidAudio models (${VER:-v3})"
+  "$DAEMON" --download-models "${VER:-v3}" || echo "warn: FluidAudio download failed; run scripts/build-daemon.sh then rerun"
+fi
 echo "bootstrap done"; du -sh "$M"

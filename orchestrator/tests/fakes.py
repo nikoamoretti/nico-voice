@@ -40,3 +40,46 @@ def sse_plan(plan: dict) -> bytes:
                   'data: ' + json.dumps({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": c}}), '']
     lines += ['event: message_stop', 'data: {"type":"message_stop"}', '']
     return "\n".join(lines).encode()
+
+
+class FakeDaemon:
+    """Records what would have reached the real daemon. `frames` scripts successive screen.capture_frame answers."""
+    def __init__(self, frames=None, front="Google Chrome", title="Example", tree=None):
+        self.connected = True
+        self.calls: list[tuple[str, dict]] = []
+        self.huds: list[tuple] = []
+        self.earcons: list[str] = []
+        self.frames = list(frames or [])
+        self.front, self.title = front, title
+        self.tree = tree if tree is not None else [
+            {"id": "e1", "role": "AXButton", "label": "Reload", "enabled": True, "focused": False, "frame": [10, 10, 40, 20]},
+            {"id": "e2", "role": "AXButton", "label": "Send", "enabled": True, "focused": False, "frame": [500, 400, 80, 30]},
+            {"id": "e3", "role": "AXTextField", "label": "Search", "enabled": True, "focused": True, "frame": [100, 10, 300, 24]},
+        ]
+
+    def snap(self):
+        return {"seq": 1, "frontmost": {"name": self.front, "pid": 1}, "window": {"title": self.title}, "tree": self.tree,
+                "battery": {"percent": 80, "on_ac": True, "bypass_local_gpu": False}, "paused": False}
+
+    def cached_snapshot(self, _age=0.5): return self.snap()
+    async def snapshot(self, include_tree=True): return self.snap()
+
+    async def call(self, method, timeout=10.0, **params):
+        self.calls.append((method, params))
+        if method == "screen.capture_frame":
+            return self.frames.pop(0) if self.frames else frame_meta("same", changed=False)
+        return {"ok": True, "output": "(dry)", "rung": 1}
+
+    async def hud(self, title, detail="", style="info", auto_hide_s=None, badge=None): self.huds.append((title, style, badge))
+    async def earcon(self, name): self.earcons.append(name)
+
+    def names(self): return [m for m, _ in self.calls]
+
+
+def frame_meta(h="a", changed=True, display=None, with_pixels=True):
+    import base64
+    m = {"changed": changed, "frame_hash": h, "width": 1280, "height": 800, "dirty_tiles": 9 if changed else 0, "total_tiles": 100,
+         "display": display or {"x": 0, "y": 0, "width": 1440, "height": 900, "scale": 2.0}}
+    if with_pixels and changed:
+        m["jpeg_b64"] = base64.b64encode(b"\xff\xd8fakejpeg" + h.encode()).decode()
+    return m

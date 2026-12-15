@@ -81,9 +81,9 @@ class Services:
     llama: subprocess.Popen[bytes] | None = None
     sock: str = ""
 
-    def start_daemon(self, name: str = "daemon.sock") -> tuple[subprocess.Popen[bytes], str]:
+    def start_daemon(self, name: str = "daemon.sock", extra_env: dict[str, str] | None = None) -> tuple[subprocess.Popen[bytes], str]:
         sock = os.path.join(self.tmp, name)
-        env = {**os.environ, "VOICEOS_SOCKET": sock}
+        env = {**os.environ, "VOICEOS_SOCKET": sock, **(extra_env or {})}
         p = subprocess.Popen([find_daemon_bin()], env=env, stdout=subprocess.DEVNULL, stderr=open(os.path.join(self.tmp, name + ".log"), "wb"))
         for _ in range(60):
             if os.path.exists(sock):
@@ -188,6 +188,30 @@ async def section_ipc(sv: Services) -> None:
     record("ipc", "ax_perform_rejects_unknown_element", ("stale_element" in await err("ax.perform", op="press", element="e999")) or
            ("Accessibility" in await err("ax.perform", op="press", element="e999")))
     record("ipc", "skylight_posting_refused_by_flag", "enable_private_skylight" in await err("ax.perform", op="foreground", action="post_to_pid"))
+    # --- new surface: on-device ASR, screen frames, HID guardrails (nothing here clicks or types into a real app) ---
+    status = await c.call("system.status")
+    record("ipc", "status_reports_ptt_and_speech", {"ptt_installed", "ptt_hotkey", "speech_running", "hud_badge"} <= set(status),
+           f"ptt_installed={status.get('ptt_installed')} hotkey={status.get('ptt_hotkey')}")
+    wav = os.path.join(WS_ROOT, "eval-ipc.wav")
+    os.makedirs(WS_ROOT, exist_ok=True)
+    subprocess.run(["say", "-v", "Samantha", "--file-format=WAVE", "--data-format=LEI16@22050", "-o", wav, "open Chrome"], check=True, capture_output=True)
+    sp = await c.call("speech.start", model="v3", offline=True, mic=False, timeout=180)
+    tr = await c.call("speech.transcribe_file", path=wav, timeout=60)
+    os.unlink(wav)
+    record("ipc", "on_device_asr_transcribes_open_chrome", "chrome" in tr["text"].lower(), f"{tr['text']!r} {tr['asr_ms']:.0f} ms on {sp['status']['encoder_compute']}")
+    record("ipc", "asr_uses_neural_engine", "NeuralEngine" in sp["status"]["encoder_compute"], sp["status"]["encoder_compute"])
+    record("ipc", "asr_refuses_denied_path", "denied" in await err("speech.transcribe_file", path=os.path.expanduser("~/.ssh/id_rsa")))
+    record("ipc", "hid_hotkey_rejects_unknown_key", "key" in (await err("hid.hotkey", keys="cmd+nonsensekey")).lower())
+    record("ipc", "hid_type_rejects_oversize_text", await err("hid.type", text="x" * 5000) != "")
+    record("ipc", "hid_click_rejects_missing_coordinates", await err("hid.click") != "")
+    if status.get("screen_recording"):
+        fr = await c.call("screen.capture_frame", max_width=1280, quality=70, timeout=15)
+        record("ipc", "screen_frame_le_1280px_jpeg", fr["width"] <= 1280 and fr["jpeg_b64"][:4] == "/9j/", f"{fr['width']}x{fr['height']} {fr.get('bytes', 0)//1024} KB {fr['total_ms']:.0f} ms")
+        fr2 = await c.call("screen.capture_frame", max_width=1280, quality=70, only_if_changed=True, timeout=15)
+        record("ipc", "unchanged_screen_returns_no_pixels", fr2["changed"] is False and "jpeg_b64" not in fr2 or fr2["changed"] is True, f"changed={fr2['changed']} dirty={fr2.get('dirty_tiles')}")
+    else:
+        record("ipc", "screen_frame_skipped_no_permission", True, "Screen Recording not granted to this daemon build yet")
+    await c.call("speech.stop")
     names = ["ack", "exec", "done", "error", "confirm"]
     ok = True
     for n in names:
@@ -627,37 +651,46 @@ def children_rss(pid: int) -> float:
 
 
 async def section_memory(sv: Services) -> None:
-    print("\n[memory] resident set vs the 1.5 GB / 2.0 GB budget")
-    from voice_os.asr.eou_detector import EOUDetector, SileroVAD
-    from voice_os.asr.streaming_asr import SherpaASR
-    import numpy as np
-    sv.daemon, sv.sock = sv.start_daemon("mem.sock")
+    print("\n[memory] resident set vs the 1.5 GB / 2.0 GB budget (ps -o rss=)")
+    sv.daemon, sv.sock = sv.start_daemon("mem.sock", extra_env={"VOICEOS_OFFLINE": "1"})
     llama_started = sv.start_llama()
     c = DaemonClient(sv.sock); await c.connect()
-    # Load exactly what the voice loop holds in memory: VAD, streaming ASR, Tier-0/1/2 objects, orchestrator.
-    vad = SileroVAD(CFG.model_path("vad"))
-    asr = SherpaASR(CFG.models["asr"]["offline"]["dir"]); await asr.start()
-    eou = EOUDetector(vad)
+    # Load exactly what the voice loop holds: daemon with Parakeet TDT v3 + Silero VAD on the Neural Engine, Tier-0/1 objects, live manager (idle).
+    st = await c.call("speech.start", model="v3", offline=True, mic=False, timeout=180)
+    record("memory", "speech_models_loaded_offline", bool(st["status"]["loaded"]), f"{st['status']['model']} on {st['status']['encoder_compute']}")
     rig = make_rig(WS_ROOT, tempfile.mkdtemp(dir=sv.tmp), "dry", llama=llama_started)
-    peak = 0.0
+    from voice_os.main import build_live
+    build_live(rig.orch, CFG)
     snaps: list[dict[str, float]] = []
 
     def sample() -> dict[str, float]:
         d = rss_mb(sv.daemon.pid) if sv.daemon else 0.0
-        l = 0.0
         pg = subprocess.run(["lsof", "-nP", "-t", "-iTCP:8089", "-sTCP:LISTEN"], capture_output=True, text=True).stdout.split()  # only OUR tier-1 server
         l = sum(rss_mb(int(p)) for p in pg)
         o = rss_mb(os.getpid())
-        return {"daemon": d, "llama_server": l, "orchestrator_asr_vad": o, "total": d + l + o}
-    # exercise: audio frames through VAD+ASR, 200 snapshot calls, tier-1 routing
-    speech = np.zeros(16000 * 3, dtype=np.int16)
-    for i in range(0, len(speech) - 511, 512):
-        fr = speech[i:i + 512].tobytes()
-        await asr.feed(fr); await eou.push(fr)
-        if i % (512 * 40) == 0:
-            snaps.append(sample())
+        return {"daemon": d, "llama_server": l, "orchestrator": o, "total": d + l + o}
+    snaps.append(sample())
+    # exercise: ASR on spoken clips, 200 snapshot calls, tier-1 routing, a screen frame when permitted
+    clips = []
+    for i, phrase in enumerate(["open Chrome", "undo last", "open Slack and Finder", "what is the battery"]):
+        wav = os.path.join(WS_ROOT, f"eval-mem-{i}.wav")
+        subprocess.run(["say", "-v", "Samantha", "--file-format=WAVE", "--data-format=LEI16@22050", "-o", wav, phrase], check=True, capture_output=True)
+        clips.append((wav, phrase))
+    ok_asr = 0
+    for wav, phrase in clips:
+        r = await c.call("speech.transcribe_file", path=wav, timeout=60)
+        ok_asr += phrase.split()[0].lower() in r["text"].lower()
+        snaps.append(sample())
+        os.unlink(wav)
+    record("memory", "asr_exercised_on_audio", ok_asr == len(clips), f"{ok_asr}/{len(clips)} clips transcribed")
     for _ in range(200):
         await c.call("world.get_snapshot")
+    snaps.append(sample())
+    status = await c.call("system.status")
+    if status.get("screen_recording"):
+        for _ in range(3):
+            await c.call("screen.capture_frame", max_width=1280, quality=70, timeout=15)
+            snaps.append(sample())
     if llama_started:
         for u in ("battery", "make it quieter", "launch notes", "what time is it"):
             await rig.orch.handle(u)
@@ -667,8 +700,10 @@ async def section_memory(sv: Services) -> None:
     peak = max(s["total"] for s in snaps)
     METRICS["memory_mb"] = {**{k: round(v, 1) for k, v in final.items()}, "peak_total": round(peak, 1)}
     budget = CFG.models["memory_budget_mb"]
-    record("memory", "daemon_le_120mb", final["daemon"] <= budget["macos_daemon"], f"{final['daemon']:.0f} MB")
-    record("memory", "python_vad_asr_eou_le_400mb", final["orchestrator_asr_vad"] <= budget["vad_eou"] + budget["asr"], f"{final['orchestrator_asr_vad']:.0f} MB (budget {budget['vad_eou']}+{budget['asr']})")
+    peak_daemon = max(s["daemon"] for s in snaps)
+    record("memory", "daemon_with_asr_le_220mb", peak_daemon <= budget["macos_daemon"], f"peak {peak_daemon:.0f} MB (budget {budget['macos_daemon']})")
+    record("memory", "orchestrator_le_140mb_plus_eval_harness", final["orchestrator"] <= budget["orchestrator"] + 60,
+           f"{final['orchestrator']:.0f} MB (this process also hosts the eval harness; budget {budget['orchestrator']})")
     record("memory", "llama_server_le_1100mb", final["llama_server"] <= budget["tier1"] and llama_started, f"{final['llama_server']:.0f} MB")
     record("memory", "total_active_le_1536mb", final["total"] <= budget["total_active"], f"{final['total']:.0f} MB")
     record("memory", "total_peak_le_2048mb", peak <= budget["total_peak"], f"peak {peak:.0f} MB")

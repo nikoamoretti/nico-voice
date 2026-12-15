@@ -169,6 +169,24 @@ JS_EXFIL = re.compile(r"fetch\s*\(|XMLHttpRequest|WebSocket|sendBeacon|navigator
                       r"location\s*(\.href)?\s*=", re.I)
 
 
+FINANCE_CONTEXT = re.compile(r"\b(checkout|check out|payment|pay now|billing|cart|bank|banking|wire transfer|invoice|"
+                             r"credit card|paypal|stripe|venmo|brokerage|trade|order summary|place order)\b", re.I)
+COMMS_APPS = {"mail", "messages", "slack", "discord", "telegram", "whatsapp", "signal", "microsoft teams", "teams",
+              "zoom", "outlook", "google chrome", "safari", "chromium", "arc", "firefox", "microsoft edge", "notes"}
+# typing into these can publish or send text; plain editors are local and reversible
+SEND_CAPABLE_APPS = COMMS_APPS - {"notes"}
+_KEY_ALIASES = {"command": "cmd", "meta": "cmd", "option": "alt", "opt": "alt", "control": "ctrl", "escape": "esc",
+                "backspace": "delete", "del": "delete"}
+
+
+def norm_hotkey(spec: str) -> frozenset[str]:
+    return frozenset(_KEY_ALIASES.get(t, t) for t in re.split(r"[+\s]+", spec.lower().strip()) if t)
+
+
+DANGEROUS_HOTKEYS = {norm_hotkey(h) for h in ("cmd+q", "cmd+alt+esc", "cmd+shift+delete", "cmd+alt+shift+delete", "cmd+alt+q",
+                                              "ctrl+cmd+q", "cmd+shift+q", "ctrl+alt+cmd+q")}
+
+
 def _basename(cmd: str) -> str:
     return os.path.basename(cmd)
 
@@ -552,6 +570,54 @@ class PolicyGate:
         c.reasons.append(f"unknown builtin '{a.op}' (fail closed)")
         return c
 
+    # -- native input (visual tier) ---------------------------------------------------------------
+    def _classify_hid(self, a: Action) -> _Class:
+        """Clicks, drags, scrolls, typing, hotkeys. `app`, `target_label` and `window_title` are resolved by the host from the
+        daemon's world snapshot; the model only supplies coordinates or text, so it cannot label a button as harmless."""
+        c = _Class()
+        app = (a.app or "").lower()
+        if not app:
+            c.deny = "no frontmost app resolved for native input (fail closed)"
+            return c
+        if app not in self.apps:
+            c.deny = f"app '{a.app}' is not in allowed_apps"
+            return c
+        label = str(a.args.get("target_label", "") or "")
+        title = str(a.args.get("window_title", "") or "")
+        op = a.op
+        if op == "scroll":
+            return c  # viewport only; reversible and side-effect free
+        c.tier = Tier.REVERSIBLE
+        if op in ("click", "drag"):
+            if label and DANGEROUS_LABEL.search(label):
+                c.tier = Tier.IRREVERSIBLE
+                c.reasons.append(f"click target '{label}' looks irreversible")
+            elif not label and FINANCE_CONTEXT.search(title):
+                c.tier = Tier.IRREVERSIBLE
+                c.reasons.append(f"unlabelled click inside a payment/checkout window ('{title[:60]}')")
+            if op == "drag" and app == "finder":
+                c.tier = Tier.IRREVERSIBLE
+                c.reasons.append("dragging in Finder moves or copies files")
+        elif op == "type":
+            if app in SEND_CAPABLE_APPS:
+                c.sinks.add("send_message")
+            if a.args.get("press_enter") and app in SEND_CAPABLE_APPS and FINANCE_CONTEXT.search(title):
+                c.tier = Tier.IRREVERSIBLE
+                c.reasons.append("Enter inside a payment/checkout window")
+            if DANGEROUS_LABEL.search(label) and a.args.get("press_enter"):
+                c.tier = Tier.IRREVERSIBLE
+                c.reasons.append(f"Enter on '{label}'")
+        elif op == "hotkey":
+            if norm_hotkey(str(a.args.get("keys", ""))) in DANGEROUS_HOTKEYS:
+                c.tier = Tier.IRREVERSIBLE
+                c.reasons.append(f"hotkey {a.args.get('keys')} quits apps or empties the trash")
+            if re.fullmatch(r"(return|enter)", str(a.args.get("keys", "")).lower()) and app in SEND_CAPABLE_APPS:
+                c.sinks.add("send_message")
+        else:
+            c.tier = Tier.IRREVERSIBLE
+            c.reasons.append(f"unknown hid op '{op}' (fail closed)")
+        return c
+
     def _classify_lsp(self, a: Action) -> _Class:
         c = _Class()
         root = a.args.get("path") or a.args.get("root") or self.workspace
@@ -568,7 +634,7 @@ class PolicyGate:
     def classify(self, a: Action) -> _Class:
         return {
             "cli": self._classify_cli, "jxa": self._classify_jxa, "cdp": self._classify_cdp,
-            "ax": self._classify_ax, "builtin": self._classify_builtin, "lsp": self._classify_lsp,
+            "ax": self._classify_ax, "builtin": self._classify_builtin, "lsp": self._classify_lsp, "hid": self._classify_hid,
         }.get(a.kind, lambda _a: _Class(deny=f"unknown driver kind '{a.kind}'"))(a)
 
     def evaluate(self, a: Action, ctx: TaskContext) -> Decision:

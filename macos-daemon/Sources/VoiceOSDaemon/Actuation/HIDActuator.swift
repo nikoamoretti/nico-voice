@@ -1,0 +1,155 @@
+import Foundation
+import AppKit
+import Carbon.HIToolbox
+
+/// Native CGEvent input for the visual tier. Coordinates are logical screen points (top-left origin), already mapped
+/// by the orchestrator from the model's 0..1000 space. Every call: serial abortable queue, allowed-app check on the
+/// window under the point (or the frontmost app for keys), and a refusal while a secure text field has focus.
+extension ActionExecutor {
+    static let keycodes: [String: Int] = {
+        var m: [String: Int] = ["a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12,
+            "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25,
+            "7": 26, "-": 27, "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "l": 37, "j": 38, "'": 39,
+            "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "`": 50]
+        for (k, v) in ["return": 36, "enter": 36, "tab": 48, "space": 49, "delete": 51, "backspace": 51, "escape": 53, "esc": 53,
+                       "left": 123, "right": 124, "down": 125, "up": 126, "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
+                       "forwarddelete": 117, "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100,
+                       "f9": 101, "f10": 109, "f11": 103, "f12": 111] { m[k] = v }
+        return m
+    }()
+
+    /// "cmd+shift+t" -> (keycode, flags). Pure, exercised by the self-test.
+    static func parseHotkey(_ spec: String) -> (code: Int, flags: CGEventFlags)? {
+        var flags = CGEventFlags(), key: String?
+        for part in spec.lowercased().split(whereSeparator: { $0 == "+" || $0 == " " }) {
+            switch part {
+            case "cmd", "command", "meta": flags.insert(.maskCommand)
+            case "shift": flags.insert(.maskShift)
+            case "alt", "option", "opt": flags.insert(.maskAlternate)
+            case "ctrl", "control": flags.insert(.maskControl)
+            case "fn": flags.insert(.maskSecondaryFn)
+            default: key = String(part)
+            }
+        }
+        guard let key, let code = keycodes[key] else { return nil }
+        return (code, flags)
+    }
+
+    private func frontmostName() -> String? { NSWorkspace.shared.frontmostApplication?.localizedName }
+
+    /// Owner of the topmost normal window under a point, skipping this process's own HUD/cursor panels.
+    private func ownerOfWindow(at pt: CGPoint) -> String? {
+        let opts = CGWindowListOption(arrayLiteral: .optionOnScreenOnly, .excludeDesktopElements)
+        guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else { return nil }
+        for w in list {
+            guard (w[kCGWindowLayer as String] as? Int) == 0,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat],
+                  CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0).contains(pt),
+                  (w[kCGWindowOwnerPID as String] as? Int32) != getpid() else { continue }
+            return w[kCGWindowOwnerName as String] as? String
+        }
+        return nil
+    }
+
+    private func checkTarget(_ pt: CGPoint) throws {
+        guard let owner = ownerOfWindow(at: pt) ?? frontmostName() else { throw RPCError.failed("no window at point") }
+        guard perms.isAppAllowed(owner) else { throw RPCError.denied("app '\(owner)' under the pointer is not in allowed_apps") }
+    }
+
+    private func checkTyping() throws {
+        if IsSecureEventInputEnabled() { throw RPCError.denied("secure text input is active (password field); refusing to type") }
+        guard let n = frontmostName(), perms.isAppAllowed(n) else {
+            throw RPCError.denied("frontmost app '\(frontmostName() ?? "?")' is not in allowed_apps")
+        }
+    }
+
+    private static func post(_ type: CGEventType, _ pt: CGPoint, button: CGMouseButton = .left, clicks: Int64 = 1) {
+        guard let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: button) else { return }
+        e.setIntegerValueField(.mouseEventClickState, value: clicks)
+        e.post(tap: .cghidEventTap)
+    }
+
+    func hid(_ method: String, _ p: JObj) async throws -> JObj {
+        let cursor = onCursor
+        switch method {
+        case "hid.click":
+            guard let x = p.double("x"), let y = p.double("y") else { throw RPCError.invalid("x,y required") }
+            let pt = CGPoint(x: x, y: y)
+            try checkTarget(pt)
+            let right = (p.string("button") ?? "left") == "right"
+            let n = Int64(max(1, min(3, p.int("clicks") ?? 1)))
+            return try await submit {
+                cursor?(x, y)
+                let (d, u): (CGEventType, CGEventType) = right ? (.rightMouseDown, .rightMouseUp) : (.leftMouseDown, .leftMouseUp)
+                Self.post(.mouseMoved, pt)
+                for i in 1...n { Self.post(d, pt, button: right ? .right : .left, clicks: i); Self.post(u, pt, button: right ? .right : .left, clicks: i) }
+                return JObj(["ok": true, "rung": 4, "action": "click", "x": x, "y": y, "clicks": Int(n)])
+            }
+        case "hid.drag":
+            guard let x1 = p.double("x1"), let y1 = p.double("y1"), let x2 = p.double("x2"), let y2 = p.double("y2") else {
+                throw RPCError.invalid("x1,y1,x2,y2 required")
+            }
+            let a = CGPoint(x: x1, y: y1), b = CGPoint(x: x2, y: y2)
+            try checkTarget(a); try checkTarget(b)
+            return try await submit {
+                cursor?(x1, y1)
+                Self.post(.mouseMoved, a); Self.post(.leftMouseDown, a)
+                let steps = 14
+                for i in 1...steps {
+                    let t = Double(i) / Double(steps)
+                    Self.post(.leftMouseDragged, CGPoint(x: x1 + (x2 - x1) * t, y: y1 + (y2 - y1) * t))
+                    usleep(8_000)
+                }
+                cursor?(x2, y2)
+                Self.post(.leftMouseUp, b)
+                return JObj(["ok": true, "rung": 4, "action": "drag"])
+            }
+        case "hid.scroll":
+            guard let x = p.double("x"), let y = p.double("y") else { throw RPCError.invalid("x,y required") }
+            let pt = CGPoint(x: x, y: y)
+            try checkTarget(pt)
+            let dy = Int32(max(-2000, min(2000, p.int("dy") ?? 0))), dx = Int32(max(-2000, min(2000, p.int("dx") ?? 0)))
+            return try await submit {
+                cursor?(x, y)
+                Self.post(.mouseMoved, pt)
+                CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)?.post(tap: .cghidEventTap)
+                return JObj(["ok": true, "rung": 4, "action": "scroll"])
+            }
+        case "hid.type":
+            guard let text = p.string("text") else { throw RPCError.invalid("text required") }
+            if text.count > 4000 { throw RPCError.invalid("text too long") }
+            try checkTyping()
+            let enter = p.bool("press_enter") ?? false
+            return try await submit {
+                let units = Array(text.utf16)
+                var i = 0
+                while i < units.count {
+                    let slice = Array(units[i..<min(i + 16, units.count)]); i += 16
+                    for down in [true, false] {
+                        let e = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)
+                        e?.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: slice)
+                        e?.post(tap: .cghidEventTap)
+                    }
+                    usleep(4_000)
+                }
+                if enter {
+                    for down in [true, false] { CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: down)?.post(tap: .cghidEventTap) }
+                }
+                return JObj(["ok": true, "rung": 4, "action": "type", "chars": text.count])
+            }
+        case "hid.hotkey":
+            guard let spec = p.string("keys"), let hk = Self.parseHotkey(spec) else { throw RPCError.invalid("unrecognised keys '\(p.string("keys") ?? "")'") }
+            try checkTyping()
+            return try await submit {
+                for down in [true, false] {
+                    let e = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(hk.code), keyDown: down)
+                    e?.flags = hk.flags
+                    e?.post(tap: .cghidEventTap)
+                }
+                return JObj(["ok": true, "rung": 4, "action": "hotkey", "keys": spec])
+            }
+        default:
+            throw RPCError(code: -32601, message: "method not found: \(method)")
+        }
+    }
+}

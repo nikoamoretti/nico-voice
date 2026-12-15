@@ -4,9 +4,10 @@
 #   2. llama-server with the Tier-1 model on 127.0.0.1:8089 (Metal; CPU-only when unplugged and battery < 10 %)
 #   3. optional semantic-EOU llama-server on :8090 (VOICEOS_EOU_LLM=1)
 #   4. the Python orchestrator (voice loop)
-# Usage:  scripts/run.sh [--text] [--check]
-#   --text   type commands instead of speaking (no microphone needed)
-#   --check  start services, verify them, print a status table, stop. Exit code 0 = healthy.
+# Usage:  scripts/run.sh [--text] [--check] [--local-only]
+#   --text        type commands instead of speaking (no microphone needed)
+#   --check       start services, verify them, print a status table, stop. Exit code 0 = healthy. Never opens the mic.
+#   --local-only  100 % offline: on-device ASR + Tier 0/1 only. No live tier, no cloud planner, no API key read or needed.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HOME_DIR="$HOME/.voice-os"
@@ -20,8 +21,8 @@ EOU_MODEL="$MODELS/SmolLM2-135M-Instruct-Q4_K_M.gguf"
 mkdir -p "$HOME_DIR" "$(dirname "$SOCK")"
 chmod 700 "$HOME_DIR" "$(dirname "$SOCK")"
 
-TEXT=0; CHECK=0
-for a in "$@"; do case "$a" in --text) TEXT=1;; --check) CHECK=1;; *) echo "unknown flag $a" >&2; exit 2;; esac; done
+TEXT=0; CHECK=0; LOCAL=0
+for a in "$@"; do case "$a" in --text) TEXT=1;; --check) CHECK=1;; --local-only) LOCAL=1;; *) echo "unknown flag $a" >&2; exit 2;; esac; done
 
 DAEMON_BIN="$(ls "$ROOT"/macos-daemon/.build/out/Products/Release/voiceos-daemon 2>/dev/null || true)"
 if [ -z "$DAEMON_BIN" ]; then echo "daemon not built: run scripts/build-daemon.sh" >&2; exit 1; fi
@@ -71,7 +72,9 @@ if pmset -g batt | grep -q "Battery Power"; then
   PCT="$(pmset -g batt | grep -Eo '[0-9]+%' | head -1 | tr -d %)"
   if [ "${PCT:-100}" -lt 10 ]; then NGL=0; echo "[run] on battery at ${PCT}%: Tier-1 on CPU, Metal bypassed"; fi
 fi
-if curl -sf --max-time 1 http://127.0.0.1:8089/health >/dev/null 2>&1; then
+if grep -Eq '^\s*enable_local_llm:\s*false' "$ROOT/config/models.yaml"; then
+  echo "[run] tier-1 off (enable_local_llm: false): Tier 0 + phonetic aliases only"
+elif curl -sf --max-time 1 http://127.0.0.1:8089/health >/dev/null 2>&1; then
   echo "[run] llama-server already running on :8089 (reusing)"
 else
   llama-server -m "$T1_MODEL" --host 127.0.0.1 --port 8089 -c 2048 -ngl "$NGL" -np 1 --jinja --cache-reuse 128 -fa on \
@@ -92,11 +95,22 @@ fi
 # --- 4. orchestrator --------------------------------------------------------------------------------
 export VOICEOS_SOCKET="$SOCK"
 cd "$ROOT/orchestrator"
+# The live tier needs GEMINI_API_KEY (or GOOGLE_API_KEY) in the environment; fetch it with `key` only when it is not already set.
+RUN=(uv run)
+if [ "$LOCAL" = "1" ]; then
+  export VOICEOS_OFFLINE=1 VOICEOS_LOCAL_ONLY=1
+  RUN=(env -u GEMINI_API_KEY -u GOOGLE_API_KEY -u ANTHROPIC_API_KEY -u DEEPGRAM_API_KEY -u OPENAI_API_KEY uv run)
+  echo "[run] local-only: no network tiers, no API keys"
+elif [ -z "${GEMINI_API_KEY:-}${GOOGLE_API_KEY:-}" ] && command -v key >/dev/null 2>&1 && key list 2>/dev/null | grep -q '^GEMINI_API_KEY '; then
+  RUN=(key run GEMINI_API_KEY -- uv run)
+fi
 if [ "$CHECK" = "1" ]; then
-  uv run voice-os status
-  echo "[run] say: battery"; uv run voice-os say battery
-  echo "[run] say: how much charge is left"; uv run voice-os say how much charge is left
+  "${RUN[@]}" voice-os check
+  echo "[run] say: battery"; "${RUN[@]}" voice-os say battery
+  echo "[run] say: open crumb (dry: phonetic route only prints the plan)"; "${RUN[@]}" python -c "
+from voice_os.config import load_config; from voice_os.brain.tier0_aliases import Tier0
+m=Tier0(load_config().aliases).match('open crumb'); print('  ->', m.alias_id, m.slots)"
   echo "[run] health check passed"
   exit 0
 fi
-if [ "$TEXT" = "1" ]; then uv run voice-os run --text; else uv run voice-os run; fi
+if [ "$TEXT" = "1" ]; then "${RUN[@]}" voice-os run --text; else "${RUN[@]}" voice-os run; fi

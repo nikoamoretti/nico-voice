@@ -77,7 +77,7 @@ aliases:
 
   - id: open_chrome
     phrases: ["open chrome", "chrome"]
-    steps: [{driver: cdp, op: ensure_browser, reversibility: 1, mutating: true}]
+    steps: [{driver: jxa, script: 'Application("Google Chrome").activate()', reversibility: 1, mutating: true}]
 
   - id: new_tab
     phrases: ["new tab"]
@@ -126,3 +126,32 @@ aliases:
   - id: stop_everything
     phrases: ["stop", "abort", "cancel all"]
     steps: [{driver: builtin, op: system_abort, reversibility: 0, mutating: false}]
+
+# What the on-device recogniser has actually heard for app names (observed on accented TTS/real speech). Spoken form -> app.
+# The phonetic matcher (brain/phonetic.py) covers the general case; this table pins the known stragglers.
+asr_confusions:
+  crumb: "Google Chrome"
+  crum: "Google Chrome"
+  comb: "Google Chrome"
+  crome: "Google Chrome"
+  chrom: "Google Chrome"
+  krome: "Google Chrome"
+  crypto: "Google Chrome"
+  cosa: "Cursor"
+  curse her: "Cursor"
+  curser: "Cursor"
+  finder's: "Finder"
+  slap: "Slack"
+
+# Short spoken names -> installed app name.
+app_synonyms:
+  chrome: "Google Chrome"
+  google: "Google Chrome"
+  code: "Visual Studio Code"
+  vs code: "Visual Studio Code"
+  vscode: "Visual Studio Code"
+  iterm: "iTerm2"
+  settings: "System Settings"
+  system preferences: "System Settings"
+  preferences: "System Settings"
+  text messages: "Messages"

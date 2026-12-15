@@ -14,6 +14,16 @@ if args.contains("--selftest") {
     RunLoop.main.run()
 }
 
+if args.contains("--download-models") {
+    // Setup step: fetch the Parakeet + Silero Core ML models into FluidAudio's cache (the one time the network is needed).
+    let ver = args.drop { $0 != "--download-models" }.dropFirst().first.flatMap { $0.hasPrefix("-") ? nil : $0 } ?? "v3"
+    Task {
+        do { try await LocalSpeechEngine.prefetch(version: ver); print("models ready (\(ver))"); exit(0) }
+        catch { print("download failed: \(error)"); exit(1) }
+    }
+    RunLoop.main.run()
+}
+
 func defaultSocketPath() -> String {
     if let o = ProcessInfo.processInfo.environment["VOICEOS_SOCKET"], !o.isEmpty { return o }
     return NSHomeDirectory() + "/Library/Application Support/VoiceOS/daemon.sock"
@@ -40,6 +50,10 @@ final class Daemon {
     let audio = AudioPipeline()
     let speaker: Speaker
     let ocr = LocalOCR()
+    let capture = ScreenCapture()
+    let ptt = PTTHotkey()
+    let appsWatcher = AppsWatcher()
+    var speech: LocalSpeechEngine?
     let executor: ActionExecutor
     let kill: KillSwitch
     var server: UnixSocketServer!
@@ -81,7 +95,47 @@ final class Daemon {
                 log("kill switch tap installed")
             }
         }
-        hud.update(title: "voice-os ready", detail: "", style: .done, autoHideAfter: 1.2)
+        ptt.onChange = { [self] down in
+            Task { @MainActor in
+                if self.gate.paused { return }
+                await self.speech?.setPTT(down)
+                if down {
+                    self.earcons.play(.ack)
+                    self.hud.update(title: "Listening", detail: "release to send", style: .running, autoHideAfter: nil, badge: "LIVE")
+                } else {
+                    self.earcons.play(.exec)
+                }
+            }
+        }
+        if !ptt.install() {
+            Task { @MainActor [self] in
+                while !self.ptt.install() { try? await Task.sleep(nanoseconds: 3_000_000_000) }
+                log("push-to-talk hotkey installed (\(self.ptt.keyName))")
+            }
+        }
+        appsWatcher.start { [self] in Task { await self.speech?.setVocabulary(extra: []) } }
+        hud.update(title: "voice-os ready", detail: "", style: .done, autoHideAfter: 1.2, badge: "LOCAL")
+    }
+
+    func makeSpeech(_ p: JObj) -> LocalSpeechEngine {
+        var o = SpeechOptions()
+        let env = ProcessInfo.processInfo.environment
+        o.modelVersion = p.string("model") ?? env["VOICEOS_ASR_MODEL"] ?? "v3"
+        o.offline = p.bool("offline") ?? (env["VOICEOS_OFFLINE"] == "1")
+        let srv = server!
+        let eng = LocalSpeechEngine(options: o) { topic, params in
+            if srv.hasSubscribers(topic) { srv.broadcast(topic: topic, params: params.d) }
+        }
+        let spk = speaker, ear = earcons
+        Task { await eng.setOnsetHook { spk.stop(); ear.stopAll() } }   // duck TTS/earcons the moment speech starts
+        return eng
+    }
+
+    func pathAllowedForRead(_ path: String) -> Bool {
+        let r = URL(fileURLWithPath: expandTilde(path)).resolvingSymlinksInPath().path
+        if perms.isPathDenied(r) { return false }
+        let roots = perms.allowedPaths.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path } + ["/private/tmp", "/tmp"]
+        return roots.contains { r == $0 || r.hasPrefix($0 + "/") }
     }
 
     /// The emergency stop. Runs entirely in host code: no model, no network, no waiting on the orchestrator.
@@ -91,6 +145,7 @@ final class Daemon {
         speaker.stop()                    // 2. silence
         earcons.stopAll()
         audio.stop()
+        Task { await speech?.abort() }    // drop any in-flight utterance or PTT stream; the orchestrator closes the live session
         let killed = children.killAll()   // 3. SIGTERM -> SIGKILL children
         kill.armConfirm(false)
         hud.update(title: "STOPPED: kill switch (\(reason))", detail: "All actions cancelled. Say or call resume to continue.", style: .kill, autoHideAfter: nil)
@@ -129,14 +184,15 @@ final class Daemon {
         case "hud.update":
             let style = HUDStyle(rawValue: p.string("style") ?? "info") ?? .info
             hud.update(title: p.string("title") ?? "", detail: p.string("detail") ?? "", style: style,
-                       autoHideAfter: p.double("auto_hide_s"))
+                       autoHideAfter: p.double("auto_hide_s"), badge: p.string("badge") ?? (style == .confirm ? "CONFIRM" : ""))
             kill.armConfirm(style == .confirm)   // physical Return is accepted only while a confirm is on screen
             if style == .confirm { earcons.play(.confirm) }
             return JObj(["ok": true, "visible": hud.visible, "style": style.rawValue])
 
         case "earcon.play":
-            guard let name = p.string("name"), let e = Earcon(rawValue: name) else {
-                throw RPCError.invalid("name must be one of \(Earcon.allCases.map(\.rawValue))")
+            let aliases = ["listening": "ack", "acting": "exec"]   // the two-tier UX names for the same tones
+            guard let name = p.string("name"), let e = Earcon(rawValue: aliases[name] ?? name) else {
+                throw RPCError.invalid("name must be one of \(Earcon.allCases.map(\.rawValue)) or listening/acting")
             }
             earcons.play(e)
             return JObj(["ok": true, "name": name])
@@ -168,6 +224,59 @@ final class Daemon {
             audio.stop()
             return JObj(["ok": true])
 
+        case "speech.start":
+            if speech == nil { speech = makeSpeech(p) }
+            try await speech!.start(withMic: p.bool("mic") ?? true)
+            return JObj(["ok": true, "status": (await speech!.status()).d, "ptt_hotkey": ptt.keyName,
+                         "ptt_installed": ptt.isInstalled, "mic": AudioPipeline.micStatus()])
+
+        case "speech.stop":
+            await speech?.stop()
+            return JObj(["ok": true])
+
+        case "speech.status":
+            var d = (await speech?.status())?.d ?? ["loaded": false, "running": false]
+            d["ptt_hotkey"] = ptt.keyName; d["ptt_installed"] = ptt.isInstalled
+            return JObj(d)
+
+        case "speech.configure":
+            if let k = p.string("ptt_key"), !ptt.setKey(name: k) { throw RPCError.invalid("ptt_key must be one of \(PTTHotkey.named.keys.sorted())") }
+            return JObj(["ok": true, "ptt_hotkey": ptt.keyName])
+
+        case "speech.set_vocabulary":
+            if speech == nil { speech = makeSpeech(p) }
+            await speech!.setVocabulary(extra: (p["terms"] as? [String]) ?? [])
+            return JObj(["ok": true, "apps": VocabularyBuilder.installedApps().count])
+
+        case "speech.ptt":     // programmatic push-to-talk (same path as the hotkey)
+            if gate.paused { throw RPCError.paused() }
+            await speech?.setPTT(p.bool("down") ?? false)
+            return JObj(["ok": true])
+
+        case "speech.transcribe_file":
+            guard let path = p.string("path") else { throw RPCError.invalid("path required") }
+            guard pathAllowedForRead(path) else { throw RPCError.denied("path is outside allowed_paths or denied") }
+            if speech == nil { speech = makeSpeech(p) }
+            return try await speech!.transcribe(file: path)
+
+        case "speech.feed_file":     // test hook: play a clip through the live audio path (no microphone)
+            guard let path = p.string("path") else { throw RPCError.invalid("path required") }
+            guard pathAllowedForRead(path) else { throw RPCError.denied("path is outside allowed_paths or denied") }
+            guard let eng = speech else { throw RPCError.failed("call speech.start first") }
+            let samples = try PCM16kConverter.samples(fromFile: path)
+            try await eng.inject(samples: Array(samples), trailingSilenceMs: p.int("trailing_silence_ms") ?? 1600)
+            return JObj(["ok": true, "samples": samples.count])
+
+        case "screen.capture_frame":
+            if gate.paused { throw RPCError.paused() }
+            return try await capture.capture(maxWidth: min(2560, max(320, p.int("max_width") ?? 1280)),
+                                             quality: min(1, max(0.2, (p.double("quality") ?? 70) / 100)),
+                                             onlyIfChanged: p.bool("only_if_changed") ?? false,
+                                             minDirtyTiles: p.int("min_dirty_tiles") ?? 1)
+
+        case "hid.click", "hid.drag", "hid.scroll", "hid.type", "hid.hotkey":
+            return try await executor.hid(method, p)
+
         case "system.abort":
             return abortAll(reason: p.string("reason") ?? "rpc")
 
@@ -186,7 +295,8 @@ final class Daemon {
                 "paused": gate.paused, "pending_actions": executor.pending,
                 "kill_switch_installed": kill.isInstalled, "ax_trusted": AXTreeBridge.isTrusted(),
                 "screen_recording": CGPreflightScreenCaptureAccess(), "mic": AudioPipeline.micStatus(),
-                "audio_running": audio.isRunning, "hud_visible": hud.visible,
+                "audio_running": audio.isRunning, "hud_visible": hud.visible, "hud_badge": hud.badge,
+                "ptt_installed": ptt.isInstalled, "ptt_hotkey": ptt.keyName, "speech_running": await speech?.isRunning ?? false,
                 "private_skylight": perms.privateSkylight, "last_earcon": earcons.lastPlayed?.rawValue ?? NSNull(),
                 "rss_mb": Double(residentBytes()) / 1_048_576,
             ])

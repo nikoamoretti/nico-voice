@@ -72,6 +72,19 @@ enum SelfTest {
         check("double escape within 300 ms", !ks.registerEscape(at: 10.0) && ks.registerEscape(at: 10.2))
         check("slow escapes do not trigger", !ks.registerEscape(at: 20.0) && !ks.registerEscape(at: 20.5))
 
+        // 3b. Push-to-talk edge detection, hotkey parsing and dirty-tile counting (pure logic; no event tap, no input).
+        let ptt = PTTHotkey()
+        check("PTT press edge on right option", ptt.edge(keycode: 61, flags: .maskAlternate) == true)
+        check("PTT repeat is not an edge", ptt.edge(keycode: 61, flags: .maskAlternate) == nil)
+        check("PTT release edge", ptt.edge(keycode: 61, flags: CGEventFlags()) == false)
+        check("PTT ignores other modifier keys", ptt.edge(keycode: 56, flags: .maskShift) == nil)
+        check("PTT key names", ptt.setKey(name: "right_command") && ptt.keyName == "right_command" && !ptt.setKey(name: "banana"))
+        let hk = ActionExecutor.parseHotkey("cmd+shift+4")
+        check("hotkey parse cmd+shift+4", hk != nil && hk!.flags.contains(.maskCommand) && hk!.flags.contains(.maskShift))
+        check("hotkey parse rejects unknown key", ActionExecutor.parseHotkey("cmd+nonsensekey") == nil)
+        check("dirty tiles count", ScreenCapture.dirtyTiles([1, 2, 3, 4], [1, 9, 3, 8]) == 2 && ScreenCapture.dirtyTiles([1], [1]) == 0
+              && ScreenCapture.dirtyTiles([1, 2], [1, 2, 3]) == 3)
+
         // 4. Earcons are synthesized, bounded, and non-empty.
         let player = EarconPlayer()
         var earOK = true

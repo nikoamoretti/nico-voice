@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import json
 import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 from ..plan import Step, resolve_refs, step_from_alias
+from .phonetic import OPEN_VERBS, PhoneticAppIndex, installed_apps
 
 FILLER = {"please", "can", "you", "could", "would", "hey", "kindly", "now", "me", "just", "um", "uh", "okay", "ok",
           "voice", "computer", "the", "a", "to"}
@@ -53,8 +55,11 @@ class Tier0:
     FUZZY_READ = 0.86
     FUZZY_MUTATING = 0.93
 
-    def __init__(self, aliases_cfg: dict[str, Any]):
+    def __init__(self, aliases_cfg: dict[str, Any], apps: list[str] | None = None):
         self.root = _Node()
+        # dynamic: every installed app is reachable by "open <name>", with phonetic recovery of ASR slips
+        self.phonetic = PhoneticAppIndex(installed_apps() if apps is None else apps,
+                                         aliases_cfg.get("asr_confusions"), aliases_cfg.get("app_synonyms"))
         self.aliases: dict[str, AliasMatch] = {}
         self.phrases: list[tuple[str, str]] = []  # (normalized phrase, alias id) for fuzzy
         self.templates: list[tuple[re.Pattern[str], list[str], str]] = []
@@ -98,6 +103,9 @@ class Tier0:
             if m:
                 base = self.aliases[aid]
                 return AliasMatch(aid, base.steps, 1.0, True, base.read_only, dict(m.groupdict()), True, base.phrase)
+        app_hit = self._match_open_app(toks)
+        if app_hit:
+            return app_hit
         if not allow_fuzzy:
             return None
         best: tuple[float, str] = (0.0, "")
@@ -113,6 +121,22 @@ class Tier0:
             if best[0] >= need and base.max_tier < 2:
                 return AliasMatch(base.alias_id, base.steps, best[0], False, base.read_only, {}, base.compiled)
         return None
+
+
+    def _match_open_app(self, toks: list[str]) -> AliasMatch | None:
+        """'open <app>' with the app name resolved exactly or phonetically against what is installed (<5 ms)."""
+        if len(toks) < 2 or toks[0] not in OPEN_VERBS:
+            return None
+        rest = toks[1:]
+        if rest and rest[0] in ("to", "up"):
+            rest = rest[1:]
+        hit = self.phonetic.resolve(" ".join(rest))
+        if not hit:
+            return None
+        script = f"Application({json.dumps(hit.app)}).activate()"   # app comes from the installed-apps inventory, never raw speech
+        step = step_from_alias("open_app", 0, {"driver": "jxa", "script": script, "reversibility": 1, "mutating": True})
+        return AliasMatch("open_app", [step], hit.score, hit.how in ("exact", "synonym"), False, {"app": hit.app}, False,
+                          f"open {hit.app}")
 
 
 class MutationBlocked(Exception):

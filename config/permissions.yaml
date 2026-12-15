@@ -7,6 +7,9 @@ feature_flags:
   enable_deepgram: true              # Only used when DEEPGRAM_API_KEY is set.
   speculative_prefetch: true         # Pre-EOU prefetch, read-only Tier-0 calls only.
   offline_only: false                # true = never touch the network.
+  enable_live_tier: true             # on-demand gemini-4-live visual fallback (push-to-talk). Needs GEMINI_API_KEY; connects lazily.
+  enable_hid_actuation: true         # CGEvent click/drag/scroll/type from the visual tier; every call is gated and allowed_apps-checked.
+  enable_screen_capture: true        # single-frame ScreenCaptureKit grabs (1280 px, JPEG) for the visual tier only.
 
 allowed_apps:
   - Finder
@@ -81,6 +84,8 @@ taint_sources:
   - clipboard
   - chat_message
   - file_from_download
+  - screen_frame            # every screenshot shown to the live model
+  - live_model_output       # anything the live model asks the host to do is data until the gate allows it
 
 safety:
   confidence_tau: 0.92

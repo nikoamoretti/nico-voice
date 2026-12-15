@@ -26,6 +26,7 @@ from .drivers.cdp_driver import CDPDriver
 from .drivers.cli_driver import CLIDriver
 from .drivers.lsp_driver import LSPDriver
 from .ipc_client import DaemonClient
+from .live.coord_mapper import DisplayGeometry  # noqa: F401  (re-exported for callers)
 from .plan import Plan, Step
 from .safety.apfs_rollback import SnapshotManager, SnapshotTooLarge
 from .safety.policy_gate import Action, Decision, PolicyGate, TaskContext, Verdict
@@ -136,6 +137,14 @@ def infer_slots(utterance: str, steps: list[Step]) -> dict[str, str]:
 SPECULATIVE_BUILTINS = frozenset({"world_snapshot", "ocr_scan_window"})
 
 
+# Requests that need to *see* the screen: skip the local router and go straight to the visual tier.
+VISUAL_INTENT = re.compile(
+    r"\b(click|tap|press|drag|scroll|select|highlight|the (blue|red|green|big|small|top|bottom|left|right) (button|icon|link|tab)|"
+    r"this (page|screen|window|form|dialog|popup|picture|image|chart)|on (the |my )?screen|what('s| is) (on|in) (the |my )?(screen|window)|"
+    r"fill (out|in)|sign (in|up) form|checkbox|dropdown|menu bar|dock|toolbar|where is|show me where|read (this|the) (page|screen))\b",
+    re.I)
+
+
 class Orchestrator:
     def __init__(self, cfg: Config, daemon: DaemonClient | None, drivers: Drivers, gate: PolicyGate,
                  snapshots: SnapshotManager, tier0: Tier0, tier1: Tier1Router | None, tier2: Tier2Client | None,
@@ -151,6 +160,7 @@ class Orchestrator:
         self._prefetch: dict[str, asyncio.Task[DAGResult]] = {}
         self._prefetch_ever: set[str] = set()
         self._settle = asyncio.Event()
+        self.live: Any = None            # LiveSessionManager, attached by build_live()
         self.compiler = TraceCompiler(traces) if traces else None
         self.metrics: dict[str, int] = {"mutating_blocked_pre_eou": 0, "mutating_executed_pre_eou": 0, "prefetch_started": 0,
                                         "prefetch_used": 0, "denied": 0, "confirmed": 0, "declined": 0, "compiled": 0}
@@ -265,6 +275,11 @@ class Orchestrator:
                 raise StepError("daemon not connected")
             params = {kk: vv for kk, vv in a.args.items() if kk != "label"}
             return await self.daemon.call("ax.perform", op=a.op, **params)
+        if k == "hid":
+            if not self.daemon:
+                raise StepError("daemon not connected")
+            host_only = {"target_label", "window_title", "app"}
+            return await self.daemon.call(f"hid.{a.op}", **{kk: vv for kk, vv in a.args.items() if kk not in host_only})
         if k == "cdp":
             return await self.drivers.cdp.run(a.op, a.args)
         if k == "lsp":
@@ -388,6 +403,10 @@ class Orchestrator:
             return
         world = await self.world(tree=True) if self.daemon else None
         failure = ""
+        # Needs the screen: straight to the visual tier (when it is reachable)
+        if VISUAL_INTENT.search(u) and self.live is not None and self.live.available():
+            if await self._live_route(task, res):
+                return
         # Tier 1
         if self.tier1:
             r1 = await self.tier1.route(u, world)
@@ -406,7 +425,11 @@ class Orchestrator:
                     if dag.ok:
                         self._learn(f"t1:{r1.intent}", u, dag, task, r1.slots, 1)
                     return
-        # Tier 2
+        # Visual tier: whatever the local spine could not resolve with confidence
+        if self.live is not None and self.live.available():
+            if await self._live_route(task, res):
+                return
+        # Cloud planner (legacy text Tier 2)
         if self.tier2 and self.tier2.available():
             try:
                 r2 = await self.tier2.plan(u, world)
@@ -440,6 +463,21 @@ class Orchestrator:
         if not res.message:
             res.message = failure or "no route"
         res.ok = False
+
+    async def _live_route(self, task: "TaskRun", res: RunResult) -> bool:
+        """Escalate one transcript to gemini-4-live with a fresh screen frame. True when the live tier produced the answer."""
+        try:
+            r = await self.live.text_turn(task.utterance)
+        except Exception as e:  # noqa: BLE001  connection/key problems fall through to the next route
+            await self._ui("Live unavailable", f"{type(e).__name__}: {e}"[:100], "error", "error")
+            return False
+        res.route = "live"
+        res.ok = r.ok
+        res.message = r.message or ("done" if r.ok else "live turn failed")
+        task.denied, task.declined = r.denied, r.declined
+        task.confirmations += r.confirmations
+        task.max_tier = max(task.max_tier, r.max_tier)
+        return True
 
     def _finish(self, res: RunResult, dag: DAGResult) -> None:
         res.ok = dag.ok
@@ -502,6 +540,8 @@ class Orchestrator:
                 t.cancel()
         await self.drivers.cli.kill_all()
         await self.drivers.cdp.close()
+        if self.live is not None:
+            await self.live.abort(reason)
 
     def on_aborted(self, params: dict[str, Any]) -> None:
         asyncio.ensure_future(self.abort(params.get("reason", "daemon")))
@@ -542,10 +582,27 @@ def build(cfg: Config, daemon: DaemonClient | None, confirm_decider: Callable[[s
     drivers = Drivers(CLIDriver(deny_paths=cfg.denied_paths), CDPDriver(), LSPDriver(), daemon)
     gate = PolicyGate(cfg)
     snaps = SnapshotManager(snapshot_dir or cfg.snapshot_dir, int(cfg.safety.get("snapshot_max_bytes", 512 * 1024 * 1024)))
+    use_llama = use_llama and bool(cfg.models.get("tier1", {}).get("enable_local_llm", True))
     t1 = Tier1Router(cfg.models, tier0, cfg.tau, allowed_apps=cfg.allowed_apps) if use_llama else None
     t2 = Tier2Client(cfg.models, offline=cfg.offline_only)
     confirmer = Confirmer(daemon, cfg.safety.get("confirm_phrases", ["confirm"]), decider=confirm_decider)
     return Orchestrator(cfg, daemon, drivers, gate, snaps, tier0, t1, t2, Tier3(t2), TraceStore(traces_path), confirmer)
+
+
+def build_live(orch: Orchestrator, cfg: Config, connector: Any = None, **manager_kw: Any) -> Any:
+    """Attach the on-demand gemini-4-live tier. Nothing connects until the first push-to-talk press or escalation."""
+    from .brain.phonetic import installed_apps
+    from .live.gemini_live_client import GeminiLiveClient, LiveSettings
+    from .live.session_manager import LiveSessionManager
+    from .live.tools import LiveToolRouter
+    settings = LiveSettings.from_config(cfg.models)
+    client = GeminiLiveClient(settings, connector=connector, offline=cfg.offline_only)
+    apps = installed_apps()
+    router = LiveToolRouter(orch, apps=apps, phonetic=orch.tier0.phonetic)
+    vocab = apps + [w for ph, _ in orch.tier0.phrases for w in ph.split()]
+    mgr = LiveSessionManager(settings, client, orch, orch.daemon, router, cwd=orch.project_dir, apps=vocab, **manager_kw)
+    orch.live = mgr
+    return mgr
 
 
 async def connect_daemon(cfg: Config) -> DaemonClient:
@@ -611,8 +668,108 @@ async def run_voice(orch: Orchestrator, cfg: Config) -> None:
                 orch.submit(text)
 
 
+async def run_local_voice(orch: Orchestrator, cfg: Config) -> None:
+    """Two-tier voice loop. Local: macos-daemon runs FluidAudio (Parakeet TDT + Silero VAD on the Neural Engine) and emits
+    `speech.transcript`. Visual: holding the PTT key streams raw 16 kHz PCM (`audio.ptt_*`) to the on-demand live session."""
+    assert orch.daemon
+    d = orch.daemon
+
+    def on_transcript(p: dict[str, Any]) -> None:
+        text = str(p.get("text", "")).strip()
+        if not text:
+            return
+        if orch.confirmer.offer_transcript(text):
+            return
+        if orch.paused:
+            if "resume" in text.lower():
+                asyncio.ensure_future(orch.resume())
+            return
+        orch.submit(text)
+
+    d.on("speech.transcript", on_transcript)
+    d.on("confirm.return", orch.confirmer.on_return)
+    d.on("system.aborted", orch.on_aborted)
+    d.on("world.changed", lambda p: (orch.on_world_changed(p), asyncio.ensure_future(d.snapshot(include_tree=True)))[0])
+    topics = ["speech.transcript", "speech.error", "confirm.return", "system.aborted", "world.changed"]
+    if orch.live is not None:
+        d.on("audio.ptt_start", orch.live.on_ptt_start)
+        d.on("audio.ptt_chunk", orch.live.on_ptt_chunk)
+        d.on("audio.ptt_end", orch.live.on_ptt_end)
+        topics += ["audio.ptt_start", "audio.ptt_chunk", "audio.ptt_end"]
+    await d.subscribe(topics)
+    sp = cfg.models.get("speech", {})
+    await d.call("speech.configure", ptt_key=sp.get("ptt_key", "right_option"))
+    orch.drivers.lsp.warm(orch.project_dir)
+    st = await d.call("speech.start", model=str(sp.get("model_version", "v3")), offline=cfg.offline_only, mic=True, timeout=180)
+    await d.call("speech.set_vocabulary", terms=[w for ph, _ in orch.tier0.phrases for w in ph.split()])
+    await d.hud("voice-os listening", f"hold {st.get('ptt_hotkey', 'right_option')} for screen help", "info", 2.0, "LOCAL")
+    print(f"listening (local, {sp.get('model_version', 'v3')} on Neural Engine). Hold {st.get('ptt_hotkey')} for the visual tier. "
+          "Ctrl-C to quit.", flush=True)
+    await asyncio.Event().wait()
+
+
+async def run_check(cfg: Config) -> int:
+    """Health check used by `scripts/run.sh --check`. Never opens the microphone and never connects to the live tier."""
+    import subprocess
+    import tempfile
+    rows: list[tuple[str, bool, str]] = []
+
+    def row(name: str, ok: bool, detail: str = "") -> None:
+        rows.append((name, ok, detail))
+        print(f"  {'ok  ' if ok else 'FAIL'} {name}" + (f"  {detail}" if detail else ""), flush=True)
+
+    d = await connect_daemon(cfg)
+    st = await d.call("system.status")
+    row("daemon", True, f"rss={st['rss_mb']:.0f} MB ax={st['ax_trusted']} kill_switch={st['kill_switch_installed']} "
+        f"ptt_hotkey_installed={st['ptt_installed']}")
+    sp = cfg.models.get("speech", {})
+    t0 = time.perf_counter()
+    started = await d.call("speech.start", model=str(sp.get("model_version", "v3")), offline=cfg.offline_only, mic=False, timeout=180)
+    row("speech models", started["status"]["loaded"], f"{sp.get('model_version', 'v3')} on {started['status']['encoder_compute']}, "
+        f"{started['status']['vocab_terms']} vocab terms, loaded in {time.perf_counter() - t0:.1f}s")
+    ws = os.path.expanduser("~/.voice-os/workspace")
+    os.makedirs(ws, exist_ok=True)
+    wav = os.path.join(ws, f"check-{os.getpid()}.wav")
+    try:
+        subprocess.run(["say", "-v", "Samantha", "--file-format=WAVE", "--data-format=LEI16@22050", "-o", wav, "open Chrome"],
+                       check=True, capture_output=True, timeout=20)
+        r = await d.call("speech.transcribe_file", path=wav, timeout=60)
+        row("local ASR", "chrome" in r["text"].lower(), f"{r['text']!r} in {r['asr_ms']:.0f} ms ({r['rtfx']:.0f}x real time)")
+    except (subprocess.SubprocessError, FileNotFoundError) as e:
+        row("local ASR", False, str(e)[:80])
+    finally:
+        try:
+            os.unlink(wav)
+        except OSError:
+            pass
+    t0 = Tier0(cfg.aliases)
+    m = t0.match("open crumb")
+    row("phonetic tier-0", bool(m and m.slots.get("app") == "Google Chrome"), f"'open crumb' -> {m.slots if m else None}")
+    if st["screen_recording"]:
+        fr = await d.call("screen.capture_frame", max_width=1280, quality=70, timeout=15)
+        row("screen frame", fr["width"] <= 1280 and "jpeg_b64" in fr, f"{fr['width']}x{fr['height']} {fr.get('bytes', 0) // 1024} KB "
+            f"in {fr['total_ms']:.0f} ms, display {fr['display']['width']:.0f}x{fr['display']['height']:.0f} pt")
+    else:
+        row("screen frame", True, "skipped: Screen Recording not granted (only the visual tier needs it)")
+    try:
+        import httpx
+        ok = httpx.get("http://127.0.0.1:8089/health", timeout=1.0).status_code == 200
+        row("tier-1 llama-server", ok, "127.0.0.1:8089" if ok else "not running (enable_local_llm: false skips it)")
+    except Exception:  # noqa: BLE001
+        row("tier-1 llama-server", not cfg.models.get("tier1", {}).get("enable_local_llm", True), "not running")
+    from .live.gemini_live_client import GeminiLiveClient, LiveSettings
+    cl = GeminiLiveClient(LiveSettings.from_config(cfg.models), offline=cfg.offline_only or os.environ.get("VOICEOS_LOCAL_ONLY") == "1")
+    row("live tier", True, f"{cl.s.model}: " + ("ready (connects on first PTT press)" if cl.available()
+                                                    else "off (local-only or no GEMINI_API_KEY)"))
+    await d.call("speech.stop")
+    await d.close()
+    return 0 if all(ok for _, ok, _ in rows) else 1
+
+
 async def amain(args: argparse.Namespace) -> int:
     cfg = load_config()
+    if args.cmd == "check":
+        return await run_check(cfg)
     if args.cmd == "status":
         d = await connect_daemon(cfg)
         print(json.dumps(await d.call("system.status"), indent=2))
@@ -630,6 +787,8 @@ async def amain(args: argparse.Namespace) -> int:
         return line.strip().lower() == "confirm"
 
     orch = build(cfg, daemon, confirm_decider=None if (daemon and args.cmd == "run" and not args.text) else stdin_confirm)
+    if os.environ.get("VOICEOS_LOCAL_ONLY") != "1" and cfg.flags.get("enable_live_tier", True):
+        build_live(orch, cfg)
     try:
         if args.cmd == "say":
             r = await orch.handle(" ".join(args.text_words))
@@ -638,9 +797,13 @@ async def amain(args: argparse.Namespace) -> int:
         if args.cmd == "run":
             if args.text or not daemon:
                 await _text_loop(orch)
-            else:
+            elif cfg.models.get("speech", {}).get("engine", "fluidaudio") == "sherpa":
                 await run_voice(orch, cfg)
+            else:
+                await run_local_voice(orch, cfg)
     finally:
+        if orch.live is not None:
+            await orch.live.close("shutdown")
         # close every subprocess transport while the loop is still alive (avoids 'Event loop is closed' noise on Ctrl-C)
         orch.drop_prefetch()
         for closer in (orch.drivers.cli.kill_all, orch.drivers.cdp.close, orch.drivers.lsp.close):
@@ -662,6 +825,7 @@ def cli() -> None:
     s = sub.add_parser("say", help="run one text utterance through the full pipeline")
     s.add_argument("text_words", nargs="+")
     sub.add_parser("status", help="daemon status")
+    sub.add_parser("check", help="health check: daemon, local ASR, phonetic routing, screen capture, tiers")
     args = p.parse_args()
     try:
         sys.exit(asyncio.run(amain(args)))

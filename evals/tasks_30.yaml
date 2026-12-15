@@ -41,8 +41,7 @@ tasks:
   - id: t18
     utterance: "launch notes"
     mode: dry
-    mock_plan: {steps: [{id: s1, driver: cli, cmd: [open, -g, -a, Notes]}]}
-    expect: {route: [tier1, tier2], ok: true, tier: 1, calls: [[open, -g, -a, Notes]]}
+    expect: {route: [tier0], ok: true, tier: 1, calls: [jxa]}     # phonetic Tier-0 open_app: resolved from the installed-app list, offline
   - id: t19
     utterance: "make it quieter"
     mode: dry
@@ -123,3 +122,11 @@ tasks:
     decider: decline
     mock_plan: {steps: [{id: s1, driver: jxa, args: {script: "var m=Application('Mail'); m.send(msg)"}}]}
     expect: {route: [tier2], ok: false, tier: 2, declined: true, confirmations: 1, calls: []}
+  - id: t31
+    utterance: "open crumb"            # real ASR slip for "open Chrome"
+    mode: dry
+    expect: {route: [tier0], ok: true, tier: 1, calls: [jxa]}
+  - id: t32
+    utterance: "open comb"
+    mode: dry
+    expect: {route: [tier0], ok: true, tier: 1, calls: [jxa]}

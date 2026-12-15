@@ -9,6 +9,8 @@ final class HUDPanel {
     private let titleLabel = NSTextField(labelWithString: "")
     private let detailLabel = NSTextField(labelWithString: "")
     private let tint = NSView()
+    private let badgeLabel = NSTextField(labelWithString: "")
+    private(set) var badge = ""
     private var hideWork: DispatchWorkItem?
     private(set) var style: HUDStyle = .info
     private(set) var title = ""
@@ -48,23 +50,42 @@ final class HUDPanel {
         detailLabel.textColor = .secondaryLabelColor
         detailLabel.maximumNumberOfLines = 6
         detailLabel.lineBreakMode = .byTruncatingTail
-        for l in [titleLabel, detailLabel] {
+        badgeLabel.font = .systemFont(ofSize: 10, weight: .heavy)
+        badgeLabel.textColor = .white
+        badgeLabel.alignment = .center
+        badgeLabel.wantsLayer = true
+        badgeLabel.layer?.cornerRadius = 7
+        badgeLabel.layer?.masksToBounds = true
+        badgeLabel.isHidden = true
+        for l in [titleLabel, detailLabel, badgeLabel] {
             l.translatesAutoresizingMaskIntoConstraints = false
             fx.addSubview(l)
         }
         NSLayoutConstraint.activate([
             titleLabel.leadingAnchor.constraint(equalTo: fx.leadingAnchor, constant: 16),
-            titleLabel.trailingAnchor.constraint(equalTo: fx.trailingAnchor, constant: -16),
+            titleLabel.trailingAnchor.constraint(equalTo: fx.trailingAnchor, constant: -78),
+            badgeLabel.trailingAnchor.constraint(equalTo: fx.trailingAnchor, constant: -12),
+            badgeLabel.topAnchor.constraint(equalTo: fx.topAnchor, constant: 13),
+            badgeLabel.widthAnchor.constraint(equalToConstant: 58),
+            badgeLabel.heightAnchor.constraint(equalToConstant: 16),
             titleLabel.topAnchor.constraint(equalTo: fx.topAnchor, constant: 12),
             detailLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-            detailLabel.trailingAnchor.constraint(equalTo: titleLabel.trailingAnchor),
+            detailLabel.trailingAnchor.constraint(equalTo: fx.trailingAnchor, constant: -16),
             detailLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 4),
         ])
         panel.contentView = fx
     }
 
-    func update(title: String, detail: String = "", style: HUDStyle = .info, autoHideAfter: TimeInterval? = nil) {
-        self.title = title; self.detail = detail; self.style = style
+    func update(title: String, detail: String = "", style: HUDStyle = .info, autoHideAfter: TimeInterval? = nil, badge: String = "") {
+        self.title = title; self.detail = detail; self.style = style; self.badge = badge
+        badgeLabel.isHidden = badge.isEmpty
+        badgeLabel.stringValue = badge
+        switch badge {
+        case "LIVE": badgeLabel.layer?.backgroundColor = NSColor.systemPurple.cgColor
+        case "CONFIRM": badgeLabel.layer?.backgroundColor = NSColor.systemOrange.cgColor
+        case "LOCAL": badgeLabel.layer?.backgroundColor = NSColor.systemTeal.cgColor
+        default: badgeLabel.layer?.backgroundColor = NSColor.systemGray.cgColor
+        }
         titleLabel.stringValue = title
         detailLabel.stringValue = detail
         let color: NSColor
