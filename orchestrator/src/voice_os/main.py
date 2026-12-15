@@ -641,10 +641,16 @@ async def amain(args: argparse.Namespace) -> int:
             else:
                 await run_voice(orch, cfg)
     finally:
-        await orch.drivers.cdp.close()
-        await orch.drivers.lsp.close()
+        # close every subprocess transport while the loop is still alive (avoids 'Event loop is closed' noise on Ctrl-C)
+        orch.drop_prefetch()
+        for closer in (orch.drivers.cli.kill_all, orch.drivers.cdp.close, orch.drivers.lsp.close):
+            try:
+                await asyncio.shield(closer())
+            except BaseException:  # noqa: BLE001 - shutting down; never mask the original exit
+                pass
         if daemon:
             await daemon.close()
+        await asyncio.sleep(0.05)
     return 0
 
 
