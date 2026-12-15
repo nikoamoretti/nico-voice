@@ -79,3 +79,11 @@ def test_phonetic_score_is_symmetric_enough_and_bounded():
 def test_installed_app_scan_finds_real_apps():
     apps = installed_apps()
     assert any(a in apps for a in ("Safari", "Finder"))
+
+
+def test_stray_hands_free_speech_is_ignored_but_commands_pass(t0):
+    from voice_os.main import is_stray_speech
+    for noise in ("Thank you.", "you", "Okay.", "hmm", "Thanks for watching!", "so", "Yeah"):
+        assert is_stray_speech(noise, t0), noise
+    for cmd in ("battery", "undo last", "open crumb", "open Slack and Finder", "scroll down a bit please"):
+        assert not is_stray_speech(cmd, t0), cmd

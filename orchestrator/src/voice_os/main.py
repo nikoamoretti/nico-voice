@@ -668,6 +668,22 @@ async def run_voice(orch: Orchestrator, cfg: Config) -> None:
                 orch.submit(text)
 
 
+# What a speech model "hears" in silence or background audio. Never worth a sound or a cloud session.
+_HALLUCINATIONS = {"you", "thank you", "thanks", "thanks for watching", "okay", "ok", "bye", "yeah", "yes", "no", "hmm", "uh", "um", "oh",
+                   "so", "the", "a", "i", "right", "well", "mm", "huh", "hello", "hi", "hey"}
+
+
+def is_stray_speech(text: str, tier0: Tier0) -> bool:
+    """True for hands-free transcripts that should be ignored: filler, a lone word that is not a known command, or too short
+    to be a command. Anything Tier 0 recognises (even one word, like "battery" or "confirm") always passes."""
+    words = normalize(text)
+    if not words:
+        return True
+    if tier0.match(text) is not None:
+        return False
+    return " ".join(words) in _HALLUCINATIONS or len(words) < 2
+
+
 async def run_local_voice(orch: Orchestrator, cfg: Config) -> None:
     """Two-tier voice loop. Local: macos-daemon runs FluidAudio (Parakeet TDT + Silero VAD on the Neural Engine) and emits
     `speech.transcript`. Visual: holding the PTT key streams raw 16 kHz PCM (`audio.ptt_*`) to the on-demand live session."""
@@ -678,12 +694,14 @@ async def run_local_voice(orch: Orchestrator, cfg: Config) -> None:
         text = str(p.get("text", "")).strip()
         if not text:
             return
-        if orch.confirmer.offer_transcript(text):
+        if orch.confirmer.offer_transcript(text):   # a spoken "confirm" answers a pending request, whatever it sounds like
             return
         if orch.paused:
             if "resume" in text.lower():
                 asyncio.ensure_future(orch.resume())
             return
+        if is_stray_speech(text, orch.tier0):
+            return                                  # room noise / TV / half a word: no sound, no HUD, no model call
         orch.submit(text)
 
     d.on("speech.transcript", on_transcript)

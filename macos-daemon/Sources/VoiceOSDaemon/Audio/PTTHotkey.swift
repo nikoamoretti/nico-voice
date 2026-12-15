@@ -6,7 +6,12 @@ import CoreGraphics
 final class PTTHotkey: @unchecked Sendable {
     static let named: [String: Int] = ["right_option": 61, "left_option": 58, "right_command": 54, "right_control": 62,
                                        "right_shift": 60, "fn": 63]
+    /// Fires only for a deliberate hold: the key must stay down for `holdMs` with no other key or modifier joining it.
+    /// A quick tap, or Right Option used as a typing modifier (accents, @, #), never starts a session or makes a sound.
     var onChange: (@Sendable (Bool) -> Void)?
+    let holdMs: Int = Int(ProcessInfo.processInfo.environment["VOICEOS_PTT_HOLD_MS"] ?? "") ?? 300
+    private let pending = Locked<DispatchWorkItem?>(nil)
+    private let active = Locked<Bool>(false)
     private let keycode = Locked<Int>(61)
     private let down = Locked<Bool>(false)
     private var tap: CFMachPort?
@@ -40,7 +45,7 @@ final class PTTHotkey: @unchecked Sendable {
         if tap != nil { return true }
         let me = Unmanaged.passUnretained(self).toOpaque()
         guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
-                                        eventsOfInterest: CGEventMask(1 << CGEventType.flagsChanged.rawValue),
+                                        eventsOfInterest: CGEventMask((1 << CGEventType.flagsChanged.rawValue) | (1 << CGEventType.keyDown.rawValue)),   // keyDown only tells us the key is being used as a modifier; its content is never read
                                         callback: pttCallback, userInfo: me) else { return false }
         tap = t
         CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0), .commonModes)
@@ -53,11 +58,28 @@ final class PTTHotkey: @unchecked Sendable {
             if let t = tap { CGEvent.tapEnable(tap: t, enable: true) }
             return
         }
+        let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
+        if type == .keyDown { cancelPending(); return }                      // chord: this is a modifier use, not a hold-to-talk
         guard type == .flagsChanged else { return }
-        if let pressed = edge(keycode: Int(event.getIntegerValueField(.keyboardEventKeycode)), flags: event.flags) {
-            onChange?(pressed)
+        guard let pressed = edge(keycode: code, flags: event.flags) else {
+            if code != keycode.value { cancelPending() }                      // another modifier joined
+            return
+        }
+        if pressed {
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, self.down.value else { return }
+                self.active.with { $0 = true }
+                self.onChange?(true)
+            }
+            pending.with { $0?.cancel(); $0 = item }
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(holdMs), execute: item)
+        } else {
+            cancelPending()
+            if active.with({ a -> Bool in let was = a; a = false; return was }) { onChange?(false) }
         }
     }
+
+    private func cancelPending() { pending.with { $0?.cancel(); $0 = nil } }
 }
 
 private let pttCallback: CGEventTapCallBack = { _, type, event, refcon in
