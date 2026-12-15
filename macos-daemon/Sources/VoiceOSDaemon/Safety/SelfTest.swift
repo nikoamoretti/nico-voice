@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import AVFoundation
 
 /// `voiceos-daemon --selftest`: exercises the pure/host-side logic without needing any TCC permission.
 enum SelfTest {
@@ -140,6 +141,8 @@ enum SelfTest {
         check("system roots match whole paths only", !perms.isPathDenied("~/projects/src/system/x") && perms.mentionsDeniedPath("src/systems") == nil
               && perms.isPathDenied("/etc/passwd") && perms.mentionsDeniedPath("cat /etc/passwd") != nil)
 
+        phase2Checks(check)
+
         // 6. Child registry: SIGTERM -> SIGKILL reaches orchestrator descendants.
         let reg = ChildRegistry()
         let sh = Process()
@@ -182,5 +185,124 @@ enum SelfTest {
         }
         print(allOK ? "SELFTEST OK (\(results.count) checks)" : "SELFTEST FAILED")
         return allOK
+    }
+
+    /// Live audio, mouse takeover, the session toggle and display choice: all pure logic, no mic, tap or capture.
+    @MainActor
+    static func phase2Checks(_ check: (String, Bool, String) -> Void) {
+        // Int16 24 kHz -> Float32 playback buffers.
+        let pcm = Data([0x00, 0x00, 0xFF, 0x7F, 0x00, 0x80, 0x00, 0x40, 0x07])     // 0, max, min, half, one stray byte
+        let f = LiveAudioIO.floats(fromInt16LE: pcm)
+        check("pcm int16 -> float32", f.count == 4 && f[0] == 0 && abs(f[1] - 32767.0 / 32768.0) < 1e-6 && f[2] == -1 && f[3] == 0.5, "\(f)")
+        let buf = LiveAudioIO.playbackBuffer(pcm)
+        check("24 kHz mono playback buffer", buf?.format.sampleRate == 24000 && buf?.format.channelCount == 1 && buf?.frameLength == 4
+              && buf?.floatChannelData?[0][3] == 0.5, "")
+        check("empty pcm makes no buffer", LiveAudioIO.playbackBuffer(Data()) == nil && LiveAudioIO.playbackBuffer(Data([1])) == nil, "")
+
+        // Mic path: 48 kHz multichannel (what voice processing hands over) -> 40 ms chunks of 16 kHz mono int16.
+        let framer = MicFramer()
+        var chunks: [Data] = []
+        if let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | 3) {
+            let fmt = AVAudioFormat(standardFormatWithSampleRate: 48000, channelLayout: layout)
+            for n in 0..<20 {                                                       // 20 x 100 ms
+                guard let b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 4800) else { break }
+                b.frameLength = 4800
+                for i in 0..<4800 {
+                    b.floatChannelData![0][i] = 0.25 * Float(sin(2 * Double.pi * 440 * Double(n * 4800 + i) / 48000))
+                    b.floatChannelData![1][i] = 0.9; b.floatChannelData![2][i] = -0.9       // other channels must be ignored
+                }
+                chunks += framer.feed(b)
+            }
+        }
+        let samples = chunks.flatMap { d in d.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) } }
+        let peak = samples.map { abs(Int($0)) }.max() ?? 0
+        check("mic chunks are 40 ms (1280 bytes)", !chunks.isEmpty && chunks.allSatisfy { $0.count == 1280 }, "n=\(chunks.count)")
+        check("resampler keeps the duration", chunks.count >= 48 && chunks.count <= 50, "n=\(chunks.count) of 50")
+        check("only the processed voice channel is sent", peak > 7000 && peak < 9500, "peak=\(peak)")
+
+        // Synthetic event tag and the takeover rule.
+        let mine = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: .zero, mouseButton: .left)
+        check("untagged event is human", mine.map { !ActionExecutor.isSynthetic($0) } ?? false, "")
+        if let mine { ActionExecutor.tag(mine) }
+        check("tagged event is ours", ActionExecutor.syntheticEventTag == 0x564F5331 && (mine.map { ActionExecutor.isSynthetic($0) } ?? false), "")
+
+        var t = TakeoverDetector()
+        func move(_ x: Double, _ y: Double, synthetic: Bool = false, click: Bool = false, armed: Bool = true) -> String? {
+            t.observe(at: CGPoint(x: x, y: y), click: click, synthetic: synthetic, armed: armed)
+        }
+        check("first position is only an anchor", move(100, 100) == nil, "")
+        check("small jitter is not a takeover", move(120, 100) == nil && move(100, 120) == nil && move(128, 100) == nil, "")
+        check("more than 28 points is", move(129, 100) == "mouse-move", "")
+        check("slow movement adds up", move(200, 200, armed: false) == nil && move(215, 200) == nil && move(231, 200) == "mouse-move", "")
+        check("our own moves re-anchor", move(900, 900, synthetic: true) == nil && move(910, 905) == nil, "")
+        check("our own clicks never count", move(910, 905, synthetic: true, click: true) == nil, "")
+        check("a physical click counts", move(910, 905, click: true) == "mouse-click", "")
+        check("nothing counts when disarmed", move(0, 0, armed: false) == nil && move(500, 500, click: true, armed: false) == nil, "")
+
+        var w = ActuationWindow()
+        check("idle is not actuating", !w.isActuating(at: 1000), "")
+        w.begin()
+        check("an action is actuating", w.isActuating(at: 1000), "")
+        w.end(); w.syntheticInput(at: 2000)
+        check("600 ms tail after synthetic input", w.isActuating(at: 2599) && !w.isActuating(at: 2601), "")
+        w.userTookOver(at: 3000)
+        check("after a takeover the pointer is the user's", w.userHolds(at: 3000) && w.userHolds(at: 4400) && !w.userHolds(at: 4600) && !w.isActuating(at: 3000), "")
+        w.userMoved(at: 4000)
+        check("moving on keeps it theirs", w.userHolds(at: 5400) && !w.userHolds(at: 5600), "")
+
+        let shared = Takeover()
+        func hand(_ x: Double) -> String? { shared.mouse(at: CGPoint(x: x, y: 0), click: false, synthetic: false, suppressed: true) }
+        shared.arm(true)
+        check("a question up and nothing moving: the mouse cancels nothing", hand(0) == nil && hand(100) == nil, "")
+        shared.begin()
+        check("a question up while another task moves things: it does", hand(300) == "mouse-move", "")
+
+        check("confirm needs a hardware Return", KillSwitch.isPhysical(sourcePid: 0, tagged: false) && !KillSwitch.isPhysical(sourcePid: 0, tagged: true)
+              && !KillSwitch.isPhysical(sourcePid: 4242, tagged: false), "")
+
+        // Session toggle: double tap, chords, ordinary typing.
+        var d = DoubleTap(windowMs: 350, maxHoldMs: 300)
+        func tap(_ down: Double, _ up: Double) -> Bool { _ = d.key(down: true, at: down, alone: true); return d.key(down: false, at: up, alone: true) }
+        check("double tap toggles", !tap(0, 80) && tap(200, 280), "")
+        check("a third tap starts over", !tap(400, 480), "")
+        d = DoubleTap(windowMs: 350, maxHoldMs: 300)
+        check("slow second tap does not", !tap(1000, 1080) && !tap(1400, 1480), "")
+        d = DoubleTap(windowMs: 350, maxHoldMs: 300)
+        check("a single tap does nothing", !tap(2000, 2080), "")
+        d = DoubleTap(windowMs: 350, maxHoldMs: 300)
+        _ = d.key(down: true, at: 3000, alone: true); d.interrupt(); _ = d.key(down: false, at: 3080, alone: true)
+        check("chord then tap does not (accents, @, #)", !tap(3150, 3230), "")
+        d = DoubleTap(windowMs: 350, maxHoldMs: 300)
+        check("tap then chord does not", !tap(4000, 4080) && { _ = d.key(down: true, at: 4150, alone: true); d.interrupt(); return !d.key(down: false, at: 4200, alone: true) }(), "")
+        d = DoubleTap(windowMs: 350, maxHoldMs: 300)
+        check("typing between taps cancels", !tap(5000, 5080) && { d.interrupt(); return !tap(5150, 5230) }(), "")
+        d = DoubleTap(windowMs: 350, maxHoldMs: 300)
+        check("tap then hold is talking, not toggling", !tap(6000, 6080) && !tap(6150, 6700), "")
+        d = DoubleTap(windowMs: 350, maxHoldMs: 300)
+        check("another modifier held cancels", !tap(7000, 7080) && { _ = d.key(down: true, at: 7150, alone: false); return !d.key(down: false, at: 7200, alone: true) }(), "")
+
+        let opt: CGEventFlags = [.maskControl, .maskAlternate]
+        check("ctrl-option-space is the chord", PTTHotkey.isToggleChord(keycode: 49, flags: opt, autorepeat: false)
+              && !PTTHotkey.isToggleChord(keycode: 49, flags: [.maskAlternate], autorepeat: false)
+              && !PTTHotkey.isToggleChord(keycode: 49, flags: [.maskControl, .maskAlternate, .maskCommand], autorepeat: false)
+              && !PTTHotkey.isToggleChord(keycode: 49, flags: opt, autorepeat: true)
+              && !PTTHotkey.isToggleChord(keycode: 36, flags: opt, autorepeat: false), "")
+        let hot = PTTHotkey()
+        check("toggle defaults", hot.toggle == .both && hot.holdToTalk && hot.toggleKeyName == "right_option", "")
+        check("toggle settings", hot.configure(toggle: "chord", toggleKey: "right_command", holdToTalk: false)
+              && hot.toggle == .chord && !hot.holdToTalk && hot.toggleKeyName == "right_command"
+              && !hot.configure(toggle: "banana", toggleKey: nil, holdToTalk: nil) && hot.toggle == .chord, "")
+
+        // Which display to look at.
+        let two: [(id: UInt32, frame: CGRect)] = [(1, CGRect(x: 0, y: 0, width: 1512, height: 982)), (2, CGRect(x: -1920, y: -100, width: 1920, height: 1080))]
+        func pick(_ win: CGPoint?, _ cur: CGPoint?) -> UInt32 { ScreenCapture.chooseDisplay(windowCenter: win, cursor: cur, displays: two, main: 1) }
+        check("the focused window picks the display", pick(CGPoint(x: -900, y: 300), CGPoint(x: 100, y: 100)) == 2, "")
+        check("else the pointer does", pick(nil, CGPoint(x: -5, y: 0)) == 2 && pick(CGPoint(x: 9000, y: 9000), CGPoint(x: 5, y: 5)) == 1, "")
+        check("else the main display", pick(nil, nil) == 1 && pick(nil, CGPoint(x: 9000, y: 0)) == 1, "")
+
+        check("live HUD badge colours", HUDPanel.badgeColor("LIVE") == .systemPurple && HUDPanel.badgeColor("SPEAKING") == .systemBlue
+              && HUDPanel.badgeColor("ACTING") == .systemTeal && HUDPanel.badgeColor("CONFIRM") == .systemOrange
+              && HUDPanel.badgeColor("STOPPED") == .systemRed && HUDPanel.badgeColor("LOCAL") == .systemGray, "")
+        check("live badges get a compact pill", HUDPanel.width(badge: "LIVE", detail: "", style: .info) < HUDPanel.width(badge: "LIVE", detail: "x", style: .info), "")
     }
 }

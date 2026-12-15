@@ -56,14 +56,25 @@ final class Daemon {
     var speech: LocalSpeechEngine?
     let executor: ActionExecutor
     let kill: KillSwitch
+    let takeover = Takeover()
+    let liveAudio = LiveAudioIO()
+    /// The connection that started live audio or armed the takeover: if it goes away, so do they.
+    /// `liveOwner` is set before the microphone opens, and every stop moves `liveEpoch`, so a start that was
+    /// overtaken by an abort, a stop or a disconnect closes what it opened.
+    private var liveOwner: UnixSocketServer.Connection?
+    private var liveEpoch = 0
+    private var takeoverOwner: UnixSocketServer.Connection?
+    private var confirmOwner: UnixSocketServer.Connection?
+    private var resumeSpeechMic = false
+    private var resumePipelineMic = false
     var server: UnixSocketServer!
     private var audioSeq = 0
 
     init() {
         world = WorldStateDaemon(ax: ax)
         speaker = Speaker(children: children)
-        executor = ActionExecutor(ax: ax, perms: perms, gate: gate, children: children)
-        kill = KillSwitch(windowMs: perms.killDoubleTapMs)
+        executor = ActionExecutor(ax: ax, perms: perms, gate: gate, children: children, takeover: takeover)
+        kill = KillSwitch(windowMs: perms.killDoubleTapMs, takeover: takeover)
     }
 
     func start() throws {
@@ -71,6 +82,7 @@ final class Daemon {
         server = UnixSocketServer(path: path) { [self] method, params, conn in
             try await self.dispatch(method, params, conn)
         }
+        server.onDisconnect = { [self] conn in Task { @MainActor in await self.disconnected(conn) } }
         try server.start()
         log("listening on \(path) (0600), perms from \(permissionsPath()), AX trusted=\(AXTreeBridge.isTrusted())")
 
@@ -83,11 +95,39 @@ final class Daemon {
         world.isHidden = { rules.isAppDenied($0) }
         world.start()
 
-        kill.onTrigger = { [self] why in Task { @MainActor in _ = self.abortAll(reason: why) } }
+        let brake = gate, procs = children
+        kill.onTrigger = { [self] why in
+            brake.trip(); procs.killAll()                 // at once, even if the main thread is busy running a script
+            Task { @MainActor in _ = self.abortAll(reason: why) }
+        }
         kill.onConfirmReturn = { [self] in
             Task { @MainActor in
                 self.hud.hide()
                 self.server.broadcast(topic: "confirm.return", params: ["ts_ms": nowMs()])
+            }
+        }
+        let gate = self.gate
+        let runner = executor
+        kill.onUserTakeover = { [self] why in
+            gate.bump()                                   // at once, on the tap's thread: whatever is mid-way stops
+            runner.cancelScripts()
+            Task { @MainActor in
+                self.cursor.hide()
+                self.hud.update(title: "You have control", style: .info, autoHideAfter: 1.5)
+                self.server.broadcast(topic: "user.takeover", params: ["reason": why, "ts_ms": nowMs()])
+                log("takeover reason=\(why)")
+            }
+        }
+        let hotkey = ptt
+        // Until something listens for the toggle, Control-Option-Space stays the input-source switch it already is.
+        kill.onToggleChord = { srv.hasSubscribers("session.toggle") && hotkey.chord(keycode: $0, flags: $1, autorepeat: $2) }
+        ptt.onToggle = { [self] in
+            Task { @MainActor in
+                guard self.server.hasSubscribers("session.toggle") else { return }
+                if self.gate.paused {                     // after a kill switch, the toggle is a deliberate "carry on"
+                    self.gate.resume(); self.server.broadcast(topic: "system.resumed", params: ["reason": "toggle"])
+                }
+                self.server.broadcast(topic: "session.toggle", params: ["source": "hotkey", "ts_ms": nowMs()])
             }
         }
         if !kill.install() {
@@ -102,6 +142,7 @@ final class Daemon {
                 if self.gate.paused {                       // after a kill switch, holding the key is a deliberate "carry on"
                     if down { self.gate.resume(); self.server.broadcast(topic: "system.resumed", params: ["reason": "ptt"]) } else { return }
                 }
+                if down && self.liveOwner != nil { return }   // the microphone is already in the live conversation
                 // While a confirmation is on screen the local recogniser keeps listening: "confirm" must be heard on this Mac, not by a model.
                 if down && self.kill.confirmArmed { return }
                 if !down { try? await Task.sleep(nanoseconds: 250_000_000) }   // the microphone buffer still holds the last syllable
@@ -120,6 +161,72 @@ final class Daemon {
         }
         appsWatcher.start { [self] in Task { await self.speech?.setVocabulary(extra: []) } }
         hud.update(title: "voice-os ready", detail: "", style: .done, autoHideAfter: 1.2, badge: "LOCAL")
+    }
+
+    // MARK: live audio
+
+    private func startLiveAudio(_ p: JObj, _ conn: UnixSocketServer.Connection) async throws -> JObj {
+        if gate.paused { throw RPCError.paused() }
+        liveEpoch += 1
+        let epoch = liveEpoch
+        liveOwner = conn
+        if let s = speech, await s.pauseMic() { resumeSpeechMic = true }
+        if audio.isRunning { audio.stop(); resumePipelineMic = true }
+        let srv = server!, ks = kill, local = speech
+        do {
+            let aec = try await liveAudio.start(voiceProcessing: p.bool("aec") ?? true) { chunk in
+                // A question is on screen: the answer is heard on this Mac, not by the model.
+                if ks.confirmArmed { local?.yieldAudio(LiveAudioIO.floats(fromInt16LE: chunk)); return }
+                if srv.hasSubscribers("live_audio.mic_chunk") {
+                    srv.broadcast(topic: "live_audio.mic_chunk", params: ["pcm_b64": chunk.base64EncodedString(), "rate": 16000])
+                }
+            }
+            if epoch != liveEpoch {
+                if liveOwner == nil { liveAudio.stop(); await resumeLocalMics() }   // a newer start keeps its own
+                throw RPCError.failed("live audio was stopped while it was starting")
+            }
+            return JObj(["ok": true, "aec": aec, "mic": AudioPipeline.micStatus()])
+        } catch {
+            if epoch == liveEpoch { liveOwner = nil }
+            if liveOwner == nil { await resumeLocalMics() }          // also when an abort overtook a start that then failed
+            throw error
+        }
+    }
+
+    private func stopLiveAudio() async {
+        closeLiveAudio()
+        if HUDPanel.liveBadges.contains(hud.badge) { hud.hide() }
+        await resumeLocalMics()
+    }
+
+    private func closeLiveAudio() {
+        liveEpoch += 1; liveOwner = nil
+        liveAudio.clearPlayback(); liveAudio.stop()
+    }
+
+    /// An abort must leave the local recogniser listening, or "resume" could never be heard. A device that is still
+    /// busy just after voice processing lets go gets a few tries.
+    private func resumeLocalMics() async {
+        for attempt in 1...5 {
+            guard liveOwner == nil, resumeSpeechMic || resumePipelineMic else { return }
+            do {
+                if resumeSpeechMic {
+                    try await speech?.resumeMic(); resumeSpeechMic = false
+                    if liveOwner != nil, await speech?.pauseMic() == true { resumeSpeechMic = true }   // live started meanwhile
+                }
+                if resumePipelineMic { try await audio.restart(); resumePipelineMic = false }
+                return
+            } catch {
+                log("microphone did not come back after live audio (attempt \(attempt)): \(error)")
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+    }
+
+    private func disconnected(_ conn: UnixSocketServer.Connection) async {
+        if takeoverOwner === conn { takeover.arm(false); takeoverOwner = nil }
+        if confirmOwner === conn { kill.armConfirm(false); confirmOwner = nil; hud.hide() }   // nobody is waiting for the answer
+        if liveOwner === conn { await stopLiveAudio() }          // nobody left to hear: close the microphone
     }
 
     func makeSpeech(_ p: JObj) -> LocalSpeechEngine {
@@ -150,7 +257,9 @@ final class Daemon {
         speaker.stop()                    // 2. silence
         earcons.stopAll()
         audio.stop()
-        Task { await speech?.abort() }    // drop any in-flight utterance or PTT stream; the orchestrator closes the live session
+        closeLiveAudio()
+        takeover.arm(false)
+        Task { await speech?.abort(); await resumeLocalMics() }    // drop any in-flight utterance or PTT stream; the orchestrator closes the live session
         let killed = children.killAll()   // 3. SIGTERM -> SIGKILL children
         kill.armConfirm(false)
         hud.update(title: "STOPPED: kill switch (\(reason))", detail: "Everything stopped. Say \"resume\" or hold the talk key to carry on.", style: .kill, autoHideAfter: nil)
@@ -192,8 +301,14 @@ final class Daemon {
             let style = HUDStyle(rawValue: p.string("style") ?? "info") ?? .info
             hud.update(title: p.string("title") ?? "", detail: p.string("detail") ?? "", style: style,
                        autoHideAfter: p.double("auto_hide_s"), badge: p.string("badge") ?? (style == .confirm ? "CONFIRM" : ""))
-            kill.armConfirm(style == .confirm)   // physical Return is accepted only while a confirm is on screen
-            if style == .confirm { earcons.play(.confirm) }
+            let fresh = style == .confirm && !kill.confirmArmed
+            kill.armConfirm(style == .confirm)   // physical Return is accepted only while a confirm is on screen; first, before any await
+            confirmOwner = style == .confirm ? conn : nil
+            if style == .confirm {               // the model is silent while a question is up, so it can never answer it
+                liveAudio.clearPlayback()
+                earcons.play(.confirm)
+                if fresh, liveOwner != nil { await speech?.abort() }   // half an earlier sentence is not an answer
+            }
             return JObj(["ok": true, "visible": hud.visible, "style": style.rawValue])
 
         case "earcon.play":
@@ -214,7 +329,33 @@ final class Daemon {
             speaker.say(p.string("text") ?? "")
             return JObj(["ok": true])
 
+        case "live_audio.start":
+            return try await startLiveAudio(p, conn)
+
+        case "live_audio.stop":
+            await stopLiveAudio()
+            return JObj(["ok": true])
+
+        case "live_audio.play_chunk":
+            if gate.paused { throw RPCError.paused() }
+            guard liveAudio.isRunning else { throw RPCError.failed("call live_audio.start first") }
+            guard let b64 = p.string("pcm_b64"), let pcm = Data(base64Encoded: b64) else { throw RPCError.invalid("pcm_b64 required") }
+            if kill.confirmArmed { return JObj(["ok": true, "played": false, "why": "a confirmation is on screen"]) }
+            liveAudio.playPCM24k(pcm)
+            return JObj(["ok": true, "played": true])
+
+        case "live_audio.clear_playback":
+            liveAudio.clearPlayback()
+            return JObj(["ok": true])
+
+        case "takeover.arm":
+            let on = p.bool("on") ?? true
+            takeover.arm(on, ttlSeconds: p.double("ttl_s") ?? 120)
+            takeoverOwner = on ? conn : nil
+            return JObj(["ok": true, "armed": takeover.armed])
+
         case "audio.start":
+            if liveOwner != nil { throw RPCError.failed("live audio has the microphone; call live_audio.stop first") }
             let srv = server!
             let spk = speaker, ear = earcons
             try await audio.start(sink: { data in
@@ -228,27 +369,38 @@ final class Daemon {
             return JObj(["ok": true, "mic": AudioPipeline.micStatus()])
 
         case "audio.stop":
+            resumePipelineMic = false
             audio.stop()
             return JObj(["ok": true])
 
         case "speech.start":
             if speech == nil { speech = makeSpeech(p) }
-            try await speech!.start(withMic: p.bool("mic") ?? true)
+            let wantsMic = p.bool("mic") ?? true
+            try await speech!.start(withMic: wantsMic && liveOwner == nil)
+            if wantsMic {                                     // live may have started or stopped while the models loaded
+                if liveOwner == nil { try await speech!.resumeMic() } else { _ = await speech!.pauseMic(); resumeSpeechMic = true }
+            }
             return JObj(["ok": true, "status": (await speech!.status()).d, "ptt_hotkey": ptt.keyName,
                          "ptt_installed": ptt.isInstalled, "mic": AudioPipeline.micStatus()])
 
         case "speech.stop":
+            resumeSpeechMic = false
             await speech?.stop()
             return JObj(["ok": true])
 
         case "speech.status":
             var d = (await speech?.status())?.d ?? ["loaded": false, "running": false]
             d["ptt_hotkey"] = ptt.keyName; d["ptt_installed"] = ptt.isInstalled
+            d["mic_open"] = await speech?.micOpen ?? false
             return JObj(d)
 
         case "speech.configure":
             if let k = p.string("ptt_key"), !ptt.setKey(name: k) { throw RPCError.invalid("ptt_key must be one of \(PTTHotkey.named.keys.sorted())") }
-            return JObj(["ok": true, "ptt_hotkey": ptt.keyName])
+            guard ptt.configure(toggle: p.string("toggle"), toggleKey: p.string("toggle_key"), holdToTalk: p.bool("hold_to_talk")) else {
+                throw RPCError.invalid("toggle must be double_tap|chord|both|off and toggle_key one of \(PTTHotkey.named.keys.sorted())")
+            }
+            return JObj(["ok": true, "ptt_hotkey": ptt.keyName, "toggle": ptt.toggle.rawValue,
+                         "toggle_key": ptt.toggleKeyName, "hold_to_talk": ptt.holdToTalk])
 
         case "speech.set_vocabulary":
             if speech == nil { speech = makeSpeech(p) }
@@ -278,14 +430,17 @@ final class Daemon {
             if gate.paused { throw RPCError.paused() }
             guard let n = p.string("name"), !n.isEmpty else { throw RPCError.invalid("name required") }
             if perms.isAppDenied(n) { throw RPCError.denied("app '\(n)' is in denied_apps") }
+            try takeover.check()
             return try await AppLauncher.open(name: n)
 
         case "app.open_url":
             if gate.paused { throw RPCError.paused() }
+            try takeover.check()
             return try AppLauncher.open(url: p.string("url") ?? "")
 
         case "app.media":
             if gate.paused { throw RPCError.paused() }
+            try takeover.check()
             return try AppLauncher.mediaKey(p.string("key") ?? "")
 
         case "screen.capture_frame":
@@ -295,6 +450,7 @@ final class Daemon {
                                              quality: min(1, max(0.2, (p.double("quality") ?? 70) / 100)),
                                              onlyIfChanged: p.bool("only_if_changed") ?? false,
                                              minDirtyTiles: p.int("min_dirty_tiles") ?? 1,
+                                             showsCursor: p.bool("shows_cursor") ?? true,
                                              hide: { rules.isAppDenied($0) || rules.isAppDenied($1) })
 
         case "hid.click", "hid.drag", "hid.scroll", "hid.type", "hid.hotkey":
@@ -320,7 +476,9 @@ final class Daemon {
                 "display_awake": ScreenCapture.displayAwake, "screen_recording": CGPreflightScreenCaptureAccess(), "mic": AudioPipeline.micStatus(),
                 "audio_running": audio.isRunning, "hud_visible": hud.visible, "hud_badge": hud.badge,
                 "ptt_installed": ptt.isInstalled, "ptt_hotkey": ptt.keyName, "speech_running": await speech?.isRunning ?? false,
-                "private_skylight": perms.privateSkylight, "last_earcon": earcons.lastPlayed?.rawValue ?? NSNull(),
+                "private_skylight": perms.privateSkylight,
+                "live_audio": liveAudio.isRunning, "live_aec": liveAudio.aec, "takeover_armed": kill.mouseTakeoverArmed,
+                "toggle": ptt.toggle.rawValue, "toggle_key": ptt.toggleKeyName, "hold_to_talk": ptt.holdToTalk, "last_earcon": earcons.lastPlayed?.rawValue ?? NSNull(),
                 "rss_mb": Double(residentBytes()) / 1_048_576,
             ])
 

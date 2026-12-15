@@ -632,6 +632,12 @@ class Orchestrator:
             t.cancel()
         return bool(live)
 
+    def on_user_takeover(self, _params: dict[str, Any]) -> None:
+        """A hand on the real mouse: drop the rest of the plan. Not paused, so the next sentence redirects."""
+        self.cancel_running()
+        if self.live is not None:
+            self.live.on_user_takeover()
+
     async def wait(self, tid: str) -> RunResult:
         return await self.tasks[tid]
 
@@ -756,8 +762,9 @@ async def run_voice(orch: Orchestrator, cfg: Config) -> None:
     d.on("audio.frame", lambda p: frames.put_nowait(base64.b64decode(p["pcm_b64"])) if not frames.full() else None)
     d.on("confirm.return", orch.confirmer.on_return)
     d.on("system.aborted", orch.on_aborted)
+    d.on("user.takeover", orch.on_user_takeover)
     d.on("world.changed", lambda p: (orch.on_world_changed(p), asyncio.ensure_future(d.snapshot(include_tree=True)))[0])
-    await d.subscribe(["audio.frame", "confirm.return", "system.aborted", "world.changed"])
+    await d.subscribe(["audio.frame", "confirm.return", "system.aborted", "user.takeover", "world.changed"])
     orch.drivers.lsp.warm(orch.project_dir)
     await d.call("audio.start")
     await d.hud("voice-os listening", "", "info", 1.5)
@@ -815,7 +822,9 @@ async def run_local_voice(orch: Orchestrator, cfg: Config) -> None:
     d.on("system.aborted", orch.on_aborted)
     d.on("system.resumed", on_resumed)
     d.on("world.changed", orch.on_world_changed)
-    topics = ["system.resumed", "speech.transcript", "speech.error", "confirm.return", "system.aborted", "world.changed"]
+    d.on("user.takeover", orch.on_user_takeover)
+    topics = ["system.resumed", "speech.transcript", "speech.error", "confirm.return", "system.aborted", "world.changed",
+              "user.takeover"]
     if orch.live is not None:
         d.on("audio.ptt_start", orch.live.on_ptt_start)
         d.on("audio.ptt_chunk", orch.live.on_ptt_chunk)

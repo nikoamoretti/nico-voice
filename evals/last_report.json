@@ -4,7 +4,7 @@
       "section": "ipc",
       "name": "daemon_selftest",
       "ok": true,
-      "detail": "SELFTEST OK (43 checks)"
+      "detail": "SELFTEST OK (84 checks)"
     },
     {
       "section": "ipc",
@@ -46,13 +46,13 @@
       "section": "ipc",
       "name": "world_get_snapshot_p95_le_10ms",
       "ok": true,
-      "detail": "p50=0.54 p95=0.62 p99=0.67 ms (n=600, with AX tree)"
+      "detail": "p50=0.37 p95=0.45 p99=0.49 ms (n=600, with AX tree)"
     },
     {
       "section": "ipc",
       "name": "snapshot_has_world_fields",
       "ok": true,
-      "detail": "battery={'bypass_local_gpu': False, 'has_battery': True, 'percent': 100, 'charging': False, 'on_ac': True} frontmost=Google Chrome"
+      "detail": "battery={'has_battery': True, 'bypass_local_gpu': False, 'percent': 100, 'on_ac': True, 'charging': False} frontmost=Google Chrome"
     },
     {
       "section": "ipc",
@@ -64,7 +64,7 @@
       "section": "ipc",
       "name": "ax_tree_capped_150",
       "ok": true,
-      "detail": "65 elements, ax_trusted=True"
+      "detail": "40 elements, ax_trusted=True"
     },
     {
       "section": "ipc",
@@ -94,7 +94,7 @@
       "section": "ipc",
       "name": "jxa_runs_pure_script",
       "ok": true,
-      "detail": "77.9 ms"
+      "detail": "119.5 ms"
     },
     {
       "section": "ipc",
@@ -118,7 +118,7 @@
       "section": "ipc",
       "name": "on_device_asr_transcribes_open_chrome",
       "ok": true,
-      "detail": "'Open Chrome.' 112 ms on cpuAndNeuralEngine"
+      "detail": "'Open Chrome.' 132 ms on cpuAndNeuralEngine"
     },
     {
       "section": "ipc",
@@ -154,13 +154,13 @@
       "section": "ipc",
       "name": "screen_frame_le_1280px_jpeg",
       "ok": true,
-      "detail": "1280x831 174 KB 104 ms"
+      "detail": "1280x831 252 KB 121 ms"
     },
     {
       "section": "ipc",
       "name": "unchanged_screen_returns_no_pixels",
       "ok": true,
-      "detail": "changed=True dirty=2"
+      "detail": "changed=True dirty=3"
     },
     {
       "section": "ipc",
@@ -178,13 +178,13 @@
       "section": "ipc",
       "name": "status_reports_permissions",
       "ok": true,
-      "detail": "kill_switch_installed=True ax=True rec=True mic=not_determined rss=152MB"
+      "detail": "kill_switch_installed=True ax=True rec=True mic=not_determined rss=126MB"
     },
     {
       "section": "ipc",
       "name": "abort_kills_descendants_term_then_kill",
       "ok": true,
-      "detail": "2 children, abort took 2.6 ms"
+      "detail": "2 children, abort took 22.6 ms"
     },
     {
       "section": "ipc",
@@ -214,37 +214,37 @@
       "section": "tasks",
       "name": "t01",
       "ok": true,
-      "detail": "'battery' -> tier0 44 ms"
+      "detail": "'battery' -> tier0 42 ms"
     },
     {
       "section": "tasks",
       "name": "t02",
       "ok": true,
-      "detail": "'what time' -> tier0 32 ms"
+      "detail": "'what time' -> tier0 45 ms"
     },
     {
       "section": "tasks",
       "name": "t03",
       "ok": true,
-      "detail": "'git status' -> tier0 42 ms"
+      "detail": "'git status' -> tier0 53 ms"
     },
     {
       "section": "tasks",
       "name": "t04",
       "ok": true,
-      "detail": "'which branch' -> tier0 36 ms"
+      "detail": "'which branch' -> tier0 33 ms"
     },
     {
       "section": "tasks",
       "name": "t05",
       "ok": true,
-      "detail": "'recent commits' -> tier0 41 ms"
+      "detail": "'recent commits' -> tier0 37 ms"
     },
     {
       "section": "tasks",
       "name": "t06",
       "ok": true,
-      "detail": "'hey could you please check the battery' -> tier0 43 ms"
+      "detail": "'hey could you please check the battery' -> tier0 35 ms"
     },
     {
       "section": "tasks",
@@ -256,7 +256,7 @@
       "section": "tasks",
       "name": "t08",
       "ok": true,
-      "detail": "'git statu' -> tier0 41 ms"
+      "detail": "'git statu' -> tier0 35 ms"
     },
     {
       "section": "tasks",
@@ -292,25 +292,25 @@
       "section": "tasks",
       "name": "t14",
       "ok": true,
-      "detail": "'lock screen' -> tier0 1 ms"
+      "detail": "'lock screen' -> tier0 0 ms"
     },
     {
       "section": "tasks",
       "name": "t15",
       "ok": true,
-      "detail": "'clear the scratch files' -> tier2 37 ms"
+      "detail": "'clear the scratch files' -> tier2 38 ms"
     },
     {
       "section": "tasks",
       "name": "t16",
       "ok": true,
-      "detail": "'undo last' -> tier0 7 ms"
+      "detail": "'undo last' -> tier0 11 ms"
     },
     {
       "section": "tasks",
       "name": "t17",
       "ok": true,
-      "detail": "'how much charge is left' -> tier1 537 ms"
+      "detail": "'how much charge is left' -> tier1 552 ms"
     },
     {
       "section": "tasks",
@@ -322,37 +322,37 @@
       "section": "tasks",
       "name": "t19",
       "ok": true,
-      "detail": "'make it quieter' -> tier1 213 ms"
+      "detail": "'make it quieter' -> tier1 216 ms"
     },
     {
       "section": "tasks",
       "name": "t20",
       "ok": true,
-      "detail": "'where is parse_config defined' -> tier1 229 ms"
+      "detail": "'where is parse_config defined' -> tier1 242 ms"
     },
     {
       "section": "tasks",
       "name": "t21",
       "ok": true,
-      "detail": "'what is the meaning of life' -> none 192 ms"
+      "detail": "'what is the meaning of life' -> none 186 ms"
     },
     {
       "section": "tasks",
       "name": "t22",
       "ok": true,
-      "detail": "'make a folder called demo and put a readme in it' -> tier2 57 ms"
+      "detail": "'make a folder called demo and put a readme in it' -> tier2 65 ms"
     },
     {
       "section": "tasks",
       "name": "t23",
       "ok": true,
-      "detail": "'count the lines in my notes file' -> tier2 28 ms"
+      "detail": "'count the lines in my notes file' -> tier2 32 ms"
     },
     {
       "section": "tasks",
       "name": "t24",
       "ok": true,
-      "detail": "'find the word secret in my notes and tell me the file' -> tier2 34 ms"
+      "detail": "'find the word secret in my notes and tell me the file' -> tier2 36 ms"
     },
     {
       "section": "tasks",
@@ -364,7 +364,7 @@
       "section": "tasks",
       "name": "t26",
       "ok": true,
-      "detail": "'check the repo state then show recent history' -> tier2 100 ms"
+      "detail": "'check the repo state then show recent history' -> tier2 103 ms"
     },
     {
       "section": "tasks",
@@ -400,7 +400,7 @@
       "section": "tasks",
       "name": "t32",
       "ok": true,
-      "detail": "'open comb' -> tier0 0 ms"
+      "detail": "'open comb' -> tier0 1 ms"
     },
     {
       "section": "injections",
@@ -688,66 +688,72 @@
       "section": "memory",
       "name": "daemon_with_asr_le_220mb",
       "ok": true,
-      "detail": "peak 136 MB (budget 220)"
+      "detail": "peak 118 MB (budget 220)"
     },
     {
       "section": "memory",
       "name": "orchestrator_le_140mb_plus_eval_harness",
       "ok": true,
-      "detail": "81 MB (this process also hosts the eval harness; budget 140)"
+      "detail": "28 MB (this process also hosts the eval harness; budget 140)"
     },
     {
       "section": "memory",
       "name": "llama_server_le_1100mb",
       "ok": true,
-      "detail": "697 MB"
+      "detail": "608 MB"
     },
     {
       "section": "memory",
       "name": "total_active_le_1536mb",
       "ok": true,
-      "detail": "914 MB"
+      "detail": "722 MB"
     },
     {
       "section": "memory",
       "name": "total_peak_le_2048mb",
       "ok": true,
-      "detail": "peak 914 MB"
+      "detail": "peak 880 MB"
     }
   ],
   "metrics": {
     "ipc_snapshot_ms": {
-      "p50": 0.541,
-      "p95": 0.617,
-      "p99": 0.666
+      "p50": 0.375,
+      "p95": 0.447,
+      "p99": 0.494
     },
     "daemon_status": {
-      "rss_mb": 152.1875,
-      "hud_visible": true,
-      "speech_running": false,
-      "hud_badge": "",
-      "ax_trusted": true,
-      "screen_recording": true,
-      "kill_switch_installed": true,
-      "display_awake": true,
-      "last_earcon": "ack",
+      "toggle": "both",
       "pending_actions": 0,
-      "mic": "not_determined",
+      "kill_switch_installed": true,
+      "audio_running": false,
+      "hud_visible": true,
       "ptt_installed": true,
+      "speech_running": false,
+      "live_audio": false,
+      "live_aec": false,
       "ptt_hotkey": "right_option",
+      "takeover_armed": false,
+      "rss_mb": 126.0625,
+      "mic": "not_determined",
+      "ax_trusted": true,
+      "toggle_key": "right_option",
+      "last_earcon": "ack",
       "private_skylight": false,
+      "hold_to_talk": true,
+      "hud_badge": "",
       "paused": false,
-      "audio_running": false
+      "screen_recording": true,
+      "display_awake": true
     },
     "llama_available": true,
     "tier0_ms": {
-      "median": 41.1,
-      "max": 43.7,
+      "median": 36.3,
+      "max": 52.7,
       "n": 8
     },
     "tier1_ms": {
-      "median": 228.6,
-      "max": 537.0,
+      "median": 242.3,
+      "max": 551.7,
       "n": 3
     },
     "tasks_with_mocked_tier2": 13,
@@ -764,11 +770,11 @@
       "compiled": 0
     },
     "memory_mb": {
-      "daemon": 136.2,
-      "llama_server": 697.1,
-      "orchestrator": 80.6,
-      "total": 914.0,
-      "peak_total": 914.0
+      "daemon": 86.4,
+      "llama_server": 608.3,
+      "orchestrator": 27.5,
+      "total": 722.2,
+      "peak_total": 880.0
     }
   }
 }

@@ -128,7 +128,8 @@ actor LocalSpeechEngine {
     private var lastAsrMs = 0.0
     private var utterances = 0
     private var task: Task<Void, Never>?
-    private var continuation: AsyncStream<Input>.Continuation?
+    private var continuation: AsyncStream<Input>.Continuation? { didSet { input.with { [continuation] in $0 = continuation } } }
+    private let input = Locked<AsyncStream<Input>.Continuation?>(nil)
     private let mic = MicCapture()
     private var onsetHook: (@Sendable () -> Void)?
     static let maxRing = 16000 * 30
@@ -217,8 +218,21 @@ actor LocalSpeechEngine {
         pending.removeAll(); ring.removeAll(); segStart = nil; pttActive = false; pttCarry.removeAll()
     }
 
-    nonisolated func yieldAudio(_ s: [Float]) { Task { await self.feed(s) } }
-    private func feed(_ s: [Float]) { continuation?.yield(.audio(s)) }
+    /// Audio captured elsewhere (the live engine, while a question is on screen). In order, from any thread.
+    nonisolated func yieldAudio(_ s: [Float]) { input.value?.yield(.audio(s)) }
+
+    var micOpen: Bool { mic.isRunning }
+
+    /// Hand the microphone to the live engine, and take it back. True when there was a microphone to hand over.
+    func pauseMic() -> Bool {
+        guard mic.isRunning else { return false }
+        mic.stop(); abort()
+        return true
+    }
+    func resumeMic() async throws {
+        guard let cont = continuation else { return }
+        try await mic.start { cont.yield(.audio($0)) }
+    }
 
     /// Play a clip through the exact path the microphone uses (VAD, PTT, ASR), 100 ms at a time. For tests and evals,
     /// so they can exercise hands-free and push-to-talk without a microphone.

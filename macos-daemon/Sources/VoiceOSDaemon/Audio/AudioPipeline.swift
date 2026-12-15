@@ -59,6 +59,11 @@ final class AudioPipeline: @unchecked Sendable {
         carry.removeAll()
     }
 
+    /// Start again with the same listeners, after something else has had the microphone.
+    func restart() async throws {
+        if let sink, let onset { try await start(sink: sink, onSpeechOnset: onset) }
+    }
+
     private func handle(_ buf: AVAudioPCMBuffer, _ conv: AVAudioConverter, _ outFmt: AVAudioFormat) {
         let ratio = outFmt.sampleRate / buf.format.sampleRate
         let cap = AVAudioFrameCount(Double(buf.frameLength) * ratio) + 32

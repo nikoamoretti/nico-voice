@@ -36,6 +36,18 @@ extension ActionExecutor {
         return (code, flags)
     }
 
+    /// Stamped on every event this daemon synthesizes ("VOS1"), so the event taps can tell its hand from the person's.
+    static let syntheticEventTag: Int64 = 0x564F5331
+    static func tag(_ e: CGEvent) { e.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag) }
+    static func isSynthetic(_ e: CGEvent) -> Bool { e.getIntegerValueField(.eventSourceUserData) == syntheticEventTag }
+
+    /// The one way an event leaves this process.
+    func emit(_ e: CGEvent?) {
+        guard let e else { return }
+        Self.tag(e)
+        e.post(tap: .cghidEventTap)
+    }
+
     private func deniedOwner(_ pid: pid_t, _ name: String) -> Bool {
         perms.isAppDenied(name) || NSRunningApplication(processIdentifier: pid).map { perms.isAppDenied($0) } ?? false
     }
@@ -64,7 +76,7 @@ extension ActionExecutor {
         guard ok else { throw RPCError.denied("app '\(owner.name)' under the pointer is not allowed") }
     }
 
-    private func frontWindowCenter() -> CGPoint? {
+    static func frontWindowCenter() -> CGPoint? {
         guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
               let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
         for w in list where (w[kCGWindowLayer as String] as? Int) == 0 && (w[kCGWindowOwnerPID as String] as? Int32) == pid {
@@ -97,11 +109,15 @@ extension ActionExecutor {
         }
     }
 
-    private static func post(_ type: CGEventType, _ pt: CGPoint, button: CGMouseButton = .left, clicks: Int64 = 1) {
+    func post(_ type: CGEventType, _ pt: CGPoint, button: CGMouseButton = .left, clicks: Int64 = 1) {
         guard let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: button) else { return }
         e.setIntegerValueField(.mouseEventClickState, value: clicks)
-        e.post(tap: .cghidEventTap)
+        takeover.syntheticInput()
+        emit(e)
     }
+
+    /// Long actions look between steps: a kill switch or a hand on the mouse stops them part-way.
+    private func stillOurs(_ generation: Int) -> Bool { !gate.paused && gate.generation == generation }
 
     func hid(_ method: String, _ p: JObj) async throws -> JObj {
         let cursor = onCursor
@@ -112,11 +128,11 @@ extension ActionExecutor {
             try checkTarget(pt)
             let right = (p.string("button") ?? "left") == "right"
             let n = Int64(max(1, min(3, p.int("clicks") ?? 1)))
-            return try await submit {
+            return try await submit { [self] in
                 cursor?(x, y)
                 let (d, u): (CGEventType, CGEventType) = right ? (.rightMouseDown, .rightMouseUp) : (.leftMouseDown, .leftMouseUp)
-                Self.post(.mouseMoved, pt)
-                for i in 1...n { Self.post(d, pt, button: right ? .right : .left, clicks: i); Self.post(u, pt, button: right ? .right : .left, clicks: i) }
+                post(.mouseMoved, pt)
+                for i in 1...n { post(d, pt, button: right ? .right : .left, clicks: i); post(u, pt, button: right ? .right : .left, clicks: i) }
                 return JObj(["ok": true, "rung": 4, "action": "click", "x": x, "y": y, "clicks": Int(n)])
             }
         case "hid.drag":
@@ -125,35 +141,43 @@ extension ActionExecutor {
             }
             let a = CGPoint(x: x1, y: y1), b = CGPoint(x: x2, y: y2)
             try checkTarget(a); try checkTarget(b)
-            return try await submit {
+            let gen = gate.generation
+            return try await submit { [self] in
                 cursor?(x1, y1)
-                Self.post(.mouseMoved, a); Self.post(.leftMouseDown, a)
+                post(.mouseMoved, a); post(.leftMouseDown, a)
                 let steps = 14
                 for i in 1...steps {
+                    if !stillOurs(gen) {                              // let go of the button wherever the pointer now is
+                        post(.leftMouseUp, CGEvent(source: nil)?.location ?? a)
+                        throw RPCError.takenOver()
+                    }
                     let t = Double(i) / Double(steps)
-                    Self.post(.leftMouseDragged, CGPoint(x: x1 + (x2 - x1) * t, y: y1 + (y2 - y1) * t))
+                    post(.leftMouseDragged, CGPoint(x: x1 + (x2 - x1) * t, y: y1 + (y2 - y1) * t))
                     usleep(8_000)
                 }
                 cursor?(x2, y2)
-                Self.post(.leftMouseUp, b)
+                post(.leftMouseUp, b)
                 return JObj(["ok": true, "rung": 4, "action": "drag"])
             }
         case "hid.scroll":
             // No point given ("scroll down"): the middle of the front window. Scrolling only moves a viewport, so any app is fine.
-            guard let pt = p.double("x").flatMap({ x in p.double("y").map { CGPoint(x: x, y: $0) } }) ?? frontWindowCenter() else {
+            guard let pt = p.double("x").flatMap({ x in p.double("y").map { CGPoint(x: x, y: $0) } }) ?? Self.frontWindowCenter() else {
                 throw RPCError.failed("no window to scroll")
             }
             _ = try ownerOfWindow(at: pt)                      // nothing of a denied app is even scrolled
             let dy = Int32(max(-2000, min(2000, p.int("dy") ?? 0))), dx = Int32(max(-2000, min(2000, p.int("dx") ?? 0)))
-            return try await submit {
+            let gen = gate.generation
+            return try await submit { [self] in
                 let back = CGEvent(source: nil)?.location
-                Self.post(.mouseMoved, pt)
+                post(.mouseMoved, pt)
                 let parts: Int32 = 8                                  // several small wheel events: apps ignore or clamp one huge one
                 for _ in 0..<parts {
-                    CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy / parts, wheel2: dx / parts, wheel3: 0)?.post(tap: .cghidEventTap)
+                    if !stillOurs(gen) { throw RPCError.takenOver() }     // and leave the pointer in the person's hand
+                    takeover.syntheticInput()
+                    emit(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy / parts, wheel2: dx / parts, wheel3: 0))
                     usleep(10_000)
                 }
-                if let back { Self.post(.mouseMoved, back) }          // leave the pointer where the user had it
+                if let back { post(.mouseMoved, back) }               // leave the pointer where the user had it
                 return JObj(["ok": true, "rung": 4, "action": "scroll"])
             }
         case "hid.type":
@@ -161,31 +185,34 @@ extension ActionExecutor {
             if text.count > 4000 { throw RPCError.invalid("text too long") }
             try checkTyping()
             let enter = p.bool("press_enter") ?? false
-            return try await submit {
+            let gen = gate.generation
+            return try await submit { [self] in
                 let units = Array(text.utf16)
                 var i = 0
                 while i < units.count {
+                    if !stillOurs(gen) { throw RPCError.takenOver() }
                     let slice = Array(units[i..<min(i + 16, units.count)]); i += 16
                     for down in [true, false] {
                         let e = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)
                         e?.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: slice)
-                        e?.post(tap: .cghidEventTap)
+                        emit(e)
                     }
                     usleep(4_000)
                 }
                 if enter {
-                    for down in [true, false] { CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: down)?.post(tap: .cghidEventTap) }
+                    if !stillOurs(gen) { throw RPCError.takenOver() }     // never send what was only half meant
+                    for down in [true, false] { emit(CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: down)) }
                 }
                 return JObj(["ok": true, "rung": 4, "action": "type", "chars": text.count])
             }
         case "hid.hotkey":
             guard let spec = p.string("keys"), let hk = Self.parseHotkey(spec) else { throw RPCError.invalid("unrecognised keys '\(p.string("keys") ?? "")'") }
             try checkTyping()
-            return try await submit {
+            return try await submit { [self] in
                 for down in [true, false] {
                     let e = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(hk.code), keyDown: down)
                     e?.flags = hk.flags
-                    e?.post(tap: .cghidEventTap)
+                    emit(e)
                 }
                 return JObj(["ok": true, "rung": 4, "action": "hotkey", "keys": spec])
             }

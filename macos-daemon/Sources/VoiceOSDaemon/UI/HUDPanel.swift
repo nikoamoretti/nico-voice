@@ -17,6 +17,25 @@ final class HUDPanel {
     private(set) var detail = ""
     private(set) var visible = false
 
+    /// Badges that describe a conversation in progress: they stay up until replaced, in a small pill when there is no text.
+    static let liveBadges: Set<String> = ["LIVE", "SPEAKING", "ACTING"]
+
+    static func badgeColor(_ badge: String) -> NSColor {
+        switch badge {
+        case "LIVE": return .systemPurple
+        case "SPEAKING": return .systemBlue
+        case "ACTING": return .systemTeal
+        case "CONFIRM": return .systemOrange
+        case "STOPPED": return .systemRed
+        default: return .systemGray
+        }
+    }
+
+    static func width(badge: String, detail: String, style: HUDStyle) -> CGFloat {
+        if style == .kill { return 640 }
+        return liveBadges.contains(badge) && detail.isEmpty ? 260 : 440
+    }
+
     init() {
         panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 74),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -65,10 +84,10 @@ final class HUDPanel {
         }
         NSLayoutConstraint.activate([
             titleLabel.leadingAnchor.constraint(equalTo: fx.leadingAnchor, constant: 16),
-            titleLabel.trailingAnchor.constraint(equalTo: fx.trailingAnchor, constant: -78),
+            titleLabel.trailingAnchor.constraint(equalTo: fx.trailingAnchor, constant: -84),
             badgeLabel.trailingAnchor.constraint(equalTo: fx.trailingAnchor, constant: -12),
             badgeLabel.topAnchor.constraint(equalTo: fx.topAnchor, constant: 13),
-            badgeLabel.widthAnchor.constraint(equalToConstant: 58),
+            badgeLabel.widthAnchor.constraint(equalToConstant: 64),
             badgeLabel.heightAnchor.constraint(equalToConstant: 16),
             titleLabel.topAnchor.constraint(equalTo: fx.topAnchor, constant: 12),
             detailLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
@@ -82,12 +101,7 @@ final class HUDPanel {
         self.title = title; self.detail = detail; self.style = style; self.badge = badge
         badgeLabel.isHidden = badge.isEmpty
         badgeLabel.stringValue = badge
-        switch badge {
-        case "LIVE": badgeLabel.layer?.backgroundColor = NSColor.systemPurple.cgColor
-        case "CONFIRM": badgeLabel.layer?.backgroundColor = NSColor.systemOrange.cgColor
-        case "LOCAL": badgeLabel.layer?.backgroundColor = NSColor.systemTeal.cgColor
-        default: badgeLabel.layer?.backgroundColor = NSColor.systemGray.cgColor
-        }
+        badgeLabel.layer?.backgroundColor = Self.badgeColor(badge).cgColor
         titleLabel.stringValue = title
         detailLabel.stringValue = detail
         let color: NSColor
@@ -108,13 +122,13 @@ final class HUDPanel {
         let h: CGFloat = detail.isEmpty ? 48 : 46 + CGFloat(lines) * 15
         let screen = NSScreen.main ?? NSScreen.screens.first
         let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let w: CGFloat = style == .kill ? min(vf.width, 640) : 440
+        let w = min(vf.width, Self.width(badge: badge, detail: detail, style: style))
         panel.setFrame(NSRect(x: vf.midX - w / 2, y: vf.maxY - h - 14, width: w, height: h), display: true)
         panel.orderFrontRegardless()  // does not activate the app or steal focus
         visible = true
 
         hideWork?.cancel()
-        let delay = autoHideAfter ?? (style == .confirm || style == .kill ? nil : 2.5)
+        let delay = autoHideAfter ?? (style == .confirm || style == .kill || Self.liveBadges.contains(badge) ? nil : 2.5)
         if let delay {
             let w = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.hide() } }
             hideWork = w

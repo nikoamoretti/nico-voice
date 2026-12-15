@@ -29,6 +29,7 @@ from .gemini_live_client import GeminiLiveClient, LiveSettings
 from .tools import LiveToolRouter, execute_tool
 
 NOT_HEARD = "I didn't hear anything. Hold the key while you speak."
+TOOK_OVER = "the user took over the mouse"
 BLOCKED = "I wasn't allowed to do that here."
 OPENING = re.compile(r"\b(open|launch|start|go to|switch|show|bring|visit|search|look up|ouvre|lance|va sur)\b", re.I)
 HEARD_WAIT_STEPS = 40                   # x 50 ms
@@ -91,6 +92,23 @@ class LiveSessionManager:
         self._last_tool = ""
         self._did: list[str] = []               # tool calls of this turn, for the activity log
         self._pressed_at = self._held = 0.0
+        self._halted: Any = None                # the turn the user took the mouse from
+        self._armed = False
+
+    # -- the user's hand on the mouse ----------------------------------------------------------------
+    async def _arm(self, on: bool) -> None:
+        """While a turn is operating the desktop, a hand on the mouse between two steps counts too."""
+        if on == self._armed or not self.daemon:
+            return
+        self._armed = on
+        try:
+            await self.daemon.call("takeover.arm", on=on)
+        except Exception:  # noqa: BLE001  an older daemon without it: its own window still applies
+            pass
+
+    def on_user_takeover(self) -> None:
+        """Nothing more runs for this turn; the next thing the user says starts afresh."""
+        self._halted, self._armed = self.task, False
 
     # -- state ---------------------------------------------------------------------------------------
     @property
@@ -188,6 +206,7 @@ class LiveSessionManager:
 
     async def abort(self, reason: str = "kill switch") -> None:
         """Out-of-band stop: nothing in flight survives, and the remote context is wiped with the connection."""
+        await self._arm(False)
         while not self._queue.empty():
             self._queue.get_nowait()
         await self.close(f"abort:{reason}")
@@ -385,6 +404,12 @@ class LiveSessionManager:
                         await self.session.send_tool_response(function_responses=[
                             types.FunctionResponse(id=fc.id, name=fc.name, response={"ok": False, "error": "the user said nothing; do nothing"})])
                         continue
+                    if task is self._halted:
+                        self._last_error = TOOK_OVER
+                        await self.session.send_tool_response(function_responses=[types.FunctionResponse(
+                            id=fc.id, name=fc.name, response={"ok": False, "error": TOOK_OVER + "; do nothing more until they speak"})])
+                        continue
+                    await self._arm(True)
                     await self._ui(fc.name, "", "running", earcon=None)
                     res = await execute_tool(self.router, task, fc.name, dict(fc.args or {}), fc.id or fc.name)
                     self.recent.append(f"{fc.name}({_brief(fc.args)})" + ("" if res.ok else " failed"))
@@ -421,6 +446,7 @@ class LiveSessionManager:
 
     async def _turn_complete(self) -> None:
         self._turn_open = False
+        await self._arm(False)
         reply = "".join(self._reply).strip()
         t = self.task
         said_done = reply.lower().rstrip(".!") == "done"

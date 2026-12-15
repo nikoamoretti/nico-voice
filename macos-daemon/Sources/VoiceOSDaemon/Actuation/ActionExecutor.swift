@@ -46,27 +46,36 @@ final class ActionExecutor: @unchecked Sendable {
     let perms: Permissions
     let gate: AbortGate
     let children: ChildRegistry
+    let takeover: Takeover
     private let queue = DispatchQueue(label: "voiceos.actuation", qos: .userInitiated)
     private let pendingCount = Locked<Int>(0)
     var onCursor: (@Sendable (Double, Double) -> Void)?
     private let jxa: JXARunner
 
-    @MainActor init(ax: AXTreeBridge, perms: Permissions, gate: AbortGate, children: ChildRegistry) {
-        self.ax = ax; self.perms = perms; self.gate = gate; self.children = children
+    @MainActor init(ax: AXTreeBridge, perms: Permissions, gate: AbortGate, children: ChildRegistry, takeover: Takeover = Takeover()) {
+        self.ax = ax; self.perms = perms; self.gate = gate; self.children = children; self.takeover = takeover
         self.jxa = JXARunner()
     }
 
     var pending: Int { pendingCount.value }
+    private let scripts = Locked<[Process]>([])
+    /// A script already typing or clicking in its own process does not look at the gate: end it.
+    func cancelScripts() { scripts.with { list in for p in list where p.isRunning { p.terminate() }; list.removeAll() } }
 
-    /// Serialise work; anything still queued when the kill switch trips is discarded unrun.
-    func submit<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+    /// Serialise work; anything still queued when the kill switch trips or the person takes the mouse is discarded unrun.
+    /// `reading` work moves nothing, so a takeover does not refuse it.
+    func submit<T: Sendable>(reading: Bool = false, _ work: @escaping @Sendable () throws -> T) async throws -> T {
         if gate.paused { throw RPCError.paused() }
+        if !reading { try takeover.check() }
         let gen = gate.generation
         pendingCount.with { $0 += 1 }
         return try await withCheckedThrowingContinuation { (c: CheckedContinuation<T, Error>) in
             queue.async { [self] in
                 defer { pendingCount.with { $0 -= 1 } }
-                if gate.paused || gate.generation != gen { c.resume(throwing: RPCError.paused()); return }
+                if gate.paused { c.resume(throwing: RPCError.paused()); return }
+                if gate.generation != gen { c.resume(throwing: RPCError.takenOver()); return }
+                if !reading { takeover.begin() }
+                defer { if !reading { takeover.end() } }
                 do { c.resume(returning: try work()) } catch { c.resume(throwing: error) }
             }
         }
@@ -79,6 +88,7 @@ final class ActionExecutor: @unchecked Sendable {
 
     func vetJXA(_ source: String) throws {
         if gate.paused { throw RPCError.paused() }
+        try takeover.check()
         for bad in Self.jxaForbidden where source.contains(bad) {
             throw RPCError.denied("jxa contains forbidden construct '\(bad)'; use the policy-gated CLI driver instead")
         }
@@ -101,15 +111,21 @@ final class ActionExecutor: @unchecked Sendable {
     }
 
     func runJXA(_ source: String, isolated: Bool, timeoutMs: Int) async throws -> JObj {
+        let gen = gate.generation
         try vetJXA(source)
         let t0 = nowMs()
         let out: String
+        takeover.begin()
+        defer { takeover.end() }
         if isolated {
-            out = try await runOsascript(source, timeoutMs: timeoutMs)
+            do { out = try await runOsascript(source, timeoutMs: timeoutMs) } catch {
+                if gate.generation != gen { throw gate.paused ? RPCError.paused() : RPCError.takenOver() }
+                throw error
+            }
         } else {
-            let gen = gate.generation
             out = try await MainActor.run {
-                if self.gate.paused || self.gate.generation != gen { throw RPCError.paused() }
+                if self.gate.paused { throw RPCError.paused() }
+                if self.gate.generation != gen { throw RPCError.takenOver() }
                 return try self.jxa.run(source)
             }
         }
@@ -124,6 +140,7 @@ final class ActionExecutor: @unchecked Sendable {
         p.standardOutput = out; p.standardError = err
         try p.run()
         children.add(p)
+        scripts.with { $0.removeAll { !$0.isRunning }; $0.append(p) }
         let kill = DispatchWorkItem { if p.isRunning { p.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(timeoutMs), execute: kill)
         let (o, e): (Data, Data) = await withCheckedContinuation { c in
@@ -162,7 +179,7 @@ final class ActionExecutor: @unchecked Sendable {
         let bridge = ax
         switch op {
         case "access":
-            return try await submit { JObj(["ok": true, "rung": 2, "element": bridge.describe(ref)]) }
+            return try await submit(reading: true) { JObj(["ok": true, "rung": 2, "element": bridge.describe(ref)]) }
         case "press":
             let action = p.string("action") ?? "AXPress"
             let frame = AXTreeBridge.frame(ref.el)
@@ -237,7 +254,7 @@ final class ActionExecutor: @unchecked Sendable {
         if sub == "key" { try checkTyping() }                // the same refusals as hid.type and hid.hotkey
         if sub == "click", let x = p.double("x"), let y = p.double("y") { try checkTarget(CGPoint(x: x, y: y)) }
         let cursor = onCursor
-        return try await submit {
+        return try await submit { [self] in
             switch sub {
             case "activate":
                 guard let appName,
@@ -256,7 +273,7 @@ final class ActionExecutor: @unchecked Sendable {
                 for down in [true, false] {
                     let e = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: down)
                     e?.flags = flags
-                    e?.post(tap: .cghidEventTap)
+                    emit(e)
                 }
                 return JObj(["ok": true, "rung": 4, "action": "key"])
             case "click":
@@ -264,7 +281,7 @@ final class ActionExecutor: @unchecked Sendable {
                 cursor?(x, y)
                 let pt = CGPoint(x: x, y: y)
                 for t in [CGEventType.leftMouseDown, .leftMouseUp] {
-                    CGEvent(mouseEventSource: nil, mouseType: t, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+                    post(t, pt)
                 }
                 return JObj(["ok": true, "rung": 4, "action": "click"])
             default:

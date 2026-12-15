@@ -42,6 +42,13 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - Browser automation: isolated profile `~/.voice-os/chrome-profile`, debugging pipe or loopback port for that profile only.
 - Reversibility gate: Tier 0 read-only auto-runs. Tier 1 reversible mutation auto-runs after an APFS `cp -cR` snapshot into `~/.voice-os/snapshots/<task_id>`; "undo last" is a Tier-0 alias. Tier 2 (irreversible, or tainted data reaching a sink) hard-pauses, shows the diff in the HUD, plays the confirm earcon, and needs a spoken "confirm" or physical Return.
 - Kill switch (`KillSwitch.swift`): double-tap Escape within 300 ms or ⌃⌥⌘K. Clears actuation queues, SIGTERM then SIGKILL on children, pauses the orchestrator, red HUD banner. No LLM involved.
+- Mouse takeover (`Takeover.swift`): while the agent is operating the desktop (or `takeover.arm` is on), moving the real mouse more than 28 points or clicking cancels what is running and refuses new actuation until 1.5 s after the mouse stops. Not a pause: listening continues. Every event the daemon synthesizes goes through `emit` and carries the `VOS1` tag; a confirmation Return must be untagged and from the keyboard.
+
+## Live conversation (`LiveAudioIO.swift`, `live_audio.*`)
+- One `AVAudioEngine` with voice processing for mic (16 kHz, 40 ms chunks) and playback (24 kHz), so the Mac does not hear itself. On this Mac it only initialises with the mixer connected to the output as mono at the mic's rate, and it stops once just after starting: restart the same engine, never build a new one for that.
+- Keep the input AGC on: with it off the residual echo was worse.
+- While it runs the local recogniser gives up the mic. While a question is on screen the model is muted and the mic goes to the local recogniser only, so a model can never answer its own confirmation. Keep both.
+- `session.toggle` (double-tap Right Option, or ⌃⌥Space, which is only taken over while something subscribes) is sent to the orchestrator; hold-to-talk stays on until `speech.configure {hold_to_talk: false}`.
 
 ## Layout
 `macos-daemon/` Swift 6 package. `orchestrator/` Python 3.12 (uv). `config/` YAML. `scripts/` bootstrap, cert, build, run. `evals/` tasks, injections, runner.

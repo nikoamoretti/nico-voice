@@ -21,6 +21,7 @@ struct RPCError: Error, Sendable {
     static func invalid(_ m: String) -> RPCError { .init(code: -32602, message: m) }
     static func denied(_ m: String) -> RPCError { .init(code: -32001, message: m) }
     static func failed(_ m: String) -> RPCError { .init(code: -32000, message: m) }
+    static func takenOver() -> RPCError { .init(code: -32003, message: "cancelled: the user took over the mouse") }
     static func paused() -> RPCError { .init(code: -32002, message: "paused by kill switch; call system.resume") }
 }
 

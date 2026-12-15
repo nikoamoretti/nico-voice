@@ -10,6 +10,10 @@ final class UnixSocketServer: @unchecked Sendable {
         let fd: Int32
         private let writeLock = NSLock()
         private let topicSet = Locked<Set<String>>([])
+        private var closed = false                        // guarded by writeLock: a queued write must never reach a reused fd
+        private let outbox = DispatchQueue(label: "voiceos.ipc.outbox")
+        private let backlog = Locked<Int>(0)
+        static let maxAudioBacklog = 100, maxBacklog = 2000
         init(fd: Int32) { self.fd = fd }
 
         func subscribe(_ topics: [String]) { topicSet.with { $0.formUnion(topics) } }
@@ -20,6 +24,7 @@ final class UnixSocketServer: @unchecked Sendable {
                   var data = try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes]) else { return }
             data.append(0x0A)
             writeLock.lock(); defer { writeLock.unlock() }
+            if closed { return }
             data.withUnsafeBytes { raw in
                 var off = 0
                 while off < raw.count {
@@ -29,9 +34,27 @@ final class UnixSocketServer: @unchecked Sendable {
                 }
             }
         }
+
+        /// A notification, queued so that a client which stops reading can never block the sender (the main thread and
+        /// the audio tap broadcast). Audio is dropped first; a client thousands of messages behind loses the rest.
+        func post(_ topic: String, _ obj: UncheckedBox<[String: Any]>) {
+            let audio = topic.hasSuffix("_chunk") || topic == "audio.frame"
+            let take = backlog.with { n -> Bool in
+                if n >= (audio ? Self.maxAudioBacklog : Self.maxBacklog) { return false }
+                n += 1; return true
+            }
+            if take { outbox.async { [self] in send(obj.v); backlog.with { $0 -= 1 } } }
+        }
+
+        func shut() {
+            shutdown(fd, SHUT_RDWR)                       // releases a write blocked on a client that stopped reading
+            writeLock.lock(); defer { writeLock.unlock() }
+            if !closed { closed = true; close(fd) }
+        }
     }
 
     let path: String
+    var onDisconnect: (@Sendable (Connection) -> Void)?
     private let handler: Handler
     private var listenFD: Int32 = -1
     private let connections = Locked<[Int32: Connection]>([:])
@@ -95,7 +118,7 @@ final class UnixSocketServer: @unchecked Sendable {
 
     func stop() {
         if listenFD >= 0 { close(listenFD); listenFD = -1 }
-        connections.with { c in for (_, v) in c { close(v.fd) }; c.removeAll() }
+        connections.with { c in for (_, v) in c { v.shut() }; c.removeAll() }
         unlink(path)
     }
 
@@ -131,7 +154,8 @@ final class UnixSocketServer: @unchecked Sendable {
             }
         }
         connections.with { _ = $0.removeValue(forKey: conn.fd) }
-        close(conn.fd)
+        conn.shut()
+        onDisconnect?(conn)
     }
 
     private static func process(_ line: Data, _ conn: Connection, _ handler: Handler) async {
@@ -157,7 +181,8 @@ final class UnixSocketServer: @unchecked Sendable {
         let all = connections.value.values.filter { $0.isSubscribed(topic) }
         guard !all.isEmpty else { return }
         let msg: [String: Any] = ["jsonrpc": "2.0", "method": topic, "params": params]
-        for c in all { c.send(msg) }
+        let box = UncheckedBox(msg)
+        for c in all { c.post(topic, box) }
     }
 
     func hasSubscribers(_ topic: String) -> Bool {

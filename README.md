@@ -83,6 +83,8 @@ cd ../macos-daemon && .build/out/Products/Release/voiceos-daemon --selftest
 
 **Local spine (always on, offline-capable).** `macos-daemon` runs FluidAudio: Parakeet TDT 0.6B v3 (`speech.model_version: v3|ultra`) and Silero VAD on Core ML / the Neural Engine, with the installed-app names and alias words boosted at decode time. Transcripts go to Tier 0 (exact + phonetic aliases: "open crumb" / "open comb" resolve to Google Chrome), then the optional Qwen3 router (`tier1.enable_local_llm`, tau 0.92, skipped on battery under 10 % unplugged).
 
+**Live conversation (daemon side ready, orchestrator not wired yet).** `live_audio.start/stop/play_chunk/clear_playback` run echo-cancelled two-way audio; `session.toggle` fires on a double-tap of Right Option or ⌃⌥Space; `user.takeover` fires when you grab the mouse while the agent is working, which cancels its actions.
+
 **Visual tier (only when needed).** Hold the PTT key (Right Option by default) or say something the local spine cannot resolve or that needs the screen. The first use opens one `gemini-4-live` session (`VOICE_OS_LIVE_MODEL` overrides the id): one 1280 px JPEG at press, one more 150 ms after a UI-changing tool only if the tiles changed, torn down after 60 s idle (8 min max), reseeded with a compact context on the next use. Silent by default (`live.voice_replies: false`): earcons and the HUD. Every tool call (`open_app`, `ax_action`, `click_xy`, `drag_xy`, `scroll_xy`, `type_text`, `press_hotkey`, `jxa_run`, `cli_run`, `cdp_browser`, `undo_last`) goes through the same host `PolicyGate` and taint tracking as Tier 1; the kill switch closes the session.
 
 ```bash

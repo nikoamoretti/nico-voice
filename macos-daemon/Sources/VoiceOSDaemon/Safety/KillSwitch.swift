@@ -10,6 +10,8 @@ final class AbortGate: @unchecked Sendable {
     @discardableResult
     func trip() -> Int { s.with { $0.paused = true; $0.generation += 1; return $0.generation } }
     func resume() { s.with { $0.paused = false } }
+    /// Drop whatever is queued or running without pausing: a mouse takeover ends this action, not the session.
+    func bump() { s.with { $0.generation += 1 } }
 }
 
 /// Tracks processes the daemon started plus the orchestrator's descendants, so the kill switch can
@@ -65,16 +67,30 @@ final class ChildRegistry: @unchecked Sendable {
 }
 
 /// Out-of-band hardware kill switch: double-tap Escape (inside the configured window, default 300 ms)
-/// or Control-Option-Command-K. Also the physical-Return channel for Tier-2 confirmations.
+/// or Control-Option-Command-K. Also the physical-Return channel for Tier-2 confirmations, the Control-Option-Space
+/// session toggle, and the mouse takeover. Events the daemon synthesizes itself are ignored throughout.
 final class KillSwitch: @unchecked Sendable {
     var onTrigger: (@Sendable (String) -> Void)?
     var onConfirmReturn: (@Sendable () -> Void)?
+    /// The person moved or clicked the real mouse while the agent was operating the desktop.
+    var onUserTakeover: (@Sendable (String) -> Void)?
+    /// Control-Option-Space. Returns true when it was used, so the key is not also passed to the focused app.
+    var onToggleChord: (@Sendable (_ keycode: Int, _ flags: CGEventFlags, _ autorepeat: Bool) -> Bool)?
+    let takeover: Takeover
+    var mouseTakeoverArmed: Bool { takeover.moving || (takeover.armed && !confirmArmed) }
+    private var mouseTap: CFMachPort?
     private let armed = Locked<Bool>(false)
     private var tap: CFMachPort?
     private var lastEscape: TimeInterval = 0
     private let windowSeconds: Double
 
-    init(windowMs: Int) { windowSeconds = Double(windowMs) / 1000.0 }
+    init(windowMs: Int, takeover: Takeover = Takeover()) {
+        windowSeconds = Double(windowMs) / 1000.0
+        self.takeover = takeover
+    }
+
+    /// A confirmation needs a key from the keyboard: not one this daemon typed, nor one another program posted.
+    static func isPhysical(sourcePid: Int64, tagged: Bool) -> Bool { sourcePid == 0 && !tagged }
 
     var isInstalled: Bool { tap != nil }
     var confirmArmed: Bool { armed.value }
@@ -99,7 +115,35 @@ final class KillSwitch: @unchecked Sendable {
         let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0)
         TapThread.shared.add(src)
         CGEvent.tapEnable(tap: t, enable: true)
+        installMouseTap()
         return true
+    }
+
+    /// Listen-only and separate from the key tap: the pointer must never wait on this process.
+    private func installMouseTap() {
+        if mouseTap != nil { return }
+        let types: [CGEventType] = [.mouseMoved, .leftMouseDown, .leftMouseDragged]
+        let mask = types.reduce(CGEventMask(0)) { $0 | CGEventMask(1 << $1.rawValue) }
+        guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
+                                        eventsOfInterest: mask, callback: mouseCallback,
+                                        userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
+            log("mouse takeover tap not installed")
+            return
+        }
+        mouseTap = t
+        TapThread.shared.add(CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0))
+        CGEvent.tapEnable(tap: t, enable: true)
+    }
+
+    fileprivate func handleMouse(type: CGEventType, event: CGEvent) {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let t = mouseTap { CGEvent.tapEnable(tap: t, enable: true) }
+            return
+        }
+        if let why = takeover.mouse(at: event.location, click: type == .leftMouseDown, synthetic: ActionExecutor.isSynthetic(event),
+                                    suppressed: confirmArmed) {
+            onUserTakeover?(why)
+        }
     }
 
     fileprivate func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -107,7 +151,7 @@ final class KillSwitch: @unchecked Sendable {
             if let t = tap { CGEvent.tapEnable(tap: t, enable: true) }
             return Unmanaged.passUnretained(event)
         }
-        guard type == .keyDown else { return Unmanaged.passUnretained(event) }
+        guard type == .keyDown, !ActionExecutor.isSynthetic(event) else { return Unmanaged.passUnretained(event) }
         let code = event.getIntegerValueField(.keyboardEventKeycode)
         let repeatFlag = event.getIntegerValueField(.keyboardEventAutorepeat)
         let flags = event.flags
@@ -118,7 +162,10 @@ final class KillSwitch: @unchecked Sendable {
             }
         } else if code == 40, flags.contains([.maskControl, .maskAlternate, .maskCommand]) {  // ⌃⌥⌘K
             onTrigger?("ctrl-opt-cmd-k")
-        } else if code == 36 || code == 76, armed.value, repeatFlag == 0 {  // Return / keypad Enter
+        } else if onToggleChord?(Int(code), flags, repeatFlag != 0) == true {
+            return nil
+        } else if code == 36 || code == 76, armed.value, repeatFlag == 0,   // Return / keypad Enter
+                  Self.isPhysical(sourcePid: event.getIntegerValueField(.eventSourceUnixProcessID), tagged: false) {
             armed.with { $0 = false }
             onConfirmReturn?()
             return nil  // swallow: the confirmation Return must not reach the focused app
@@ -131,4 +178,9 @@ private let killSwitchCallback: CGEventTapCallBack = { _, type, event, refcon in
     guard let refcon else { return Unmanaged.passUnretained(event) }
     let ks = Unmanaged<KillSwitch>.fromOpaque(refcon).takeUnretainedValue()
     return ks.handle(type: type, event: event)
+}
+
+private let mouseCallback: CGEventTapCallBack = { _, type, event, refcon in
+    if let refcon { Unmanaged<KillSwitch>.fromOpaque(refcon).takeUnretainedValue().handleMouse(type: type, event: event) }
+    return Unmanaged.passUnretained(event)
 }
