@@ -1,0 +1,35 @@
+[project]
+name = "voice-os"
+version = "1.0.0"
+description = "Local-first voice-driven Hybrid OS Orchestrator for macOS"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "pydantic>=2.7",
+  "pyyaml>=6.0",
+  "httpx>=0.27",
+  "websockets>=13",
+  "onnxruntime>=1.18",
+  "numpy>=1.26",
+  "sounddevice>=0.5",
+  "sherpa-onnx>=1.10",
+]
+
+[project.scripts]
+voice-os = "voice_os.main:cli"
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.24"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/voice_os"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["src"]
+markers = ["live: needs the real signed daemon or llama-server"]
