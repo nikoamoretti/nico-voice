@@ -345,7 +345,13 @@ class PolicyGate:
                 c.sinks.add("cdp_navigate_external")
                 c.reasons.append("open with a URL leaves the machine")
                 return c
-            if "-a" not in rest:
+            if "-a" in rest:
+                i = rest.index("-a")
+                app = rest[i + 1] if i + 1 < len(rest) else ""
+                if app.lower() not in self.apps:
+                    c.deny = f"app '{app}' is not in allowed_apps"
+                    return c
+            else:
                 self._scan_paths([x for x in rest if x not in ("-g", "-j", "-n")], cwd, c)
             c.paths = []  # opening something never rewrites it: nothing to snapshot
             return c

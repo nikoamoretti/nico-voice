@@ -1,0 +1,655 @@
+"""voice-os orchestrator: routes an utterance through Tier 0 -> 1 -> 2 -> 3, runs the steps through the policy gate,
+and keeps everything cancellable by the hardware kill switch.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import contextvars
+import json
+import os
+import re
+import sys
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable
+
+from .brain.tier0_aliases import AliasMatch, DAGExecutor, DAGResult, MutationBlocked, Tier0, normalize
+from .brain.tier1_local import Tier1Router
+from .brain.tier2_cloud import Offline, Tier2Client
+from .brain.tier3_escalation import Tier3
+from .compiler.trace_compiler import CompileRefused, Trace, TraceCompiler, TraceStep, TraceStore
+from .config import Config, expand, load_config
+from .drivers.cdp_driver import CDPDriver
+from .drivers.cli_driver import CLIDriver
+from .drivers.lsp_driver import LSPDriver
+from .ipc_client import DaemonClient
+from .plan import Plan, Step
+from .safety.apfs_rollback import SnapshotManager, SnapshotTooLarge
+from .safety.policy_gate import Action, Decision, PolicyGate, TaskContext, Verdict
+
+_pre_eou: contextvars.ContextVar[bool] = contextvars.ContextVar("pre_eou", default=False)
+
+
+class StepError(Exception):
+    pass
+
+
+class PolicyDenied(StepError):
+    pass
+
+
+class Declined(StepError):
+    pass
+
+
+@dataclass
+class RunResult:
+    task_id: str
+    utterance: str
+    ok: bool
+    route: str = ""
+    ms: float = 0.0
+    message: str = ""
+    outcomes: list[dict[str, Any]] = field(default_factory=list)
+    denied: bool = False
+    declined: bool = False
+    max_tier: int = 0
+    confirmations: int = 0
+
+
+class Confirmer:
+    """Tier-2 hard pause. Resolves on a spoken "confirm" or the physical Return key (via the daemon)."""
+
+    def __init__(self, daemon: DaemonClient | None, phrases: list[str], timeout: float = 30.0,
+                 decider: Callable[[str], Awaitable[bool]] | None = None):
+        self.daemon, self.timeout, self.decider = daemon, timeout, decider
+        self.phrases = {" ".join(normalize(p)) for p in phrases}
+        self._fut: asyncio.Future[bool] | None = None
+        self.pending_diff = ""
+
+    @property
+    def pending(self) -> bool:
+        return self._fut is not None and not self._fut.done()
+
+    async def ask(self, diff: str) -> bool:
+        if self.decider:
+            return await self.decider(diff)
+        if not self.daemon:
+            return False  # nobody can confirm: refuse
+        self._fut = asyncio.get_running_loop().create_future()
+        self.pending_diff = diff
+        try:
+            await self.daemon.hud("Confirm?", diff + "\n\nSay \"confirm\" or press Return. Anything else cancels.", "confirm")
+            return await asyncio.wait_for(self._fut, self.timeout)
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            self._fut = None
+            try:
+                await self.daemon.hud("", "", "info", auto_hide_s=0.1)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def on_return(self, *_: Any) -> None:
+        if self.pending and self._fut:
+            self._fut.set_result(True)
+
+    def offer_transcript(self, text: str) -> bool:
+        """True if this utterance was consumed as an answer to a pending confirmation."""
+        if not self.pending or not self._fut:
+            return False
+        t = " ".join(normalize(text))
+        if t in self.phrases:
+            self._fut.set_result(True)
+        else:
+            self._fut.set_result(False)  # any other speech cancels: confirmation must be explicit
+        return True
+
+    def cancel(self) -> None:
+        if self.pending and self._fut:
+            self._fut.set_result(False)
+
+
+@dataclass
+class Drivers:
+    cli: CLIDriver
+    cdp: CDPDriver
+    lsp: LSPDriver
+    daemon: DaemonClient | None = None
+
+
+def infer_slots(utterance: str, steps: list[Step]) -> dict[str, str]:
+    """String parameters that the user literally said become slots, so a compiled DAG can be re-triggered."""
+    slots: dict[str, str] = {}
+    low = utterance.lower()
+    for s in steps:
+        vals = [v for v in (s.cmd or []) if isinstance(v, str)] + [v for v in s.args.values() if isinstance(v, str)]
+        for v in vals:
+            if len(v) >= 3 and not v.startswith("-") and re.search(rf"\b{re.escape(v.lower())}\b", low) and v not in slots.values():
+                slots[f"p{len(slots)}"] = v
+    return slots
+
+
+class Orchestrator:
+    def __init__(self, cfg: Config, daemon: DaemonClient | None, drivers: Drivers, gate: PolicyGate,
+                 snapshots: SnapshotManager, tier0: Tier0, tier1: Tier1Router | None, tier2: Tier2Client | None,
+                 tier3: Tier3 | None, traces: TraceStore | None, confirmer: Confirmer,
+                 project_dir: str = "~/voice-os", concurrency: int = 4):
+        self.cfg, self.daemon, self.drivers, self.gate, self.snapshots = cfg, daemon, drivers, gate, snapshots
+        self.tier0, self.tier1, self.tier2, self.tier3, self.traces, self.confirmer = tier0, tier1, tier2, tier3, traces, confirmer
+        self.project_dir = expand(project_dir)
+        self.sem = asyncio.Semaphore(concurrency)
+        self.tasks: dict[str, asyncio.Task[RunResult]] = {}
+        self.paused = False
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._prefetch: dict[str, asyncio.Task[DAGResult]] = {}
+        self._settle = asyncio.Event()
+        self.compiler = TraceCompiler(traces) if traces else None
+        self.metrics: dict[str, int] = {"mutating_blocked_pre_eou": 0, "mutating_executed_pre_eou": 0, "prefetch_started": 0,
+                                        "prefetch_used": 0, "denied": 0, "confirmed": 0, "declined": 0, "compiled": 0}
+        if traces:
+            for dag in traces.load_compiled():
+                if not dag.needs_resolution:
+                    tier0.add_compiled(dag.intent_key, dag.trigger_template, dag.steps, dag.read_only)
+
+    # -- world state ------------------------------------------------------------------------------
+    async def world(self, tree: bool = False) -> dict[str, Any]:
+        if not self.daemon:
+            return {}
+        snap = self.daemon.cached_snapshot(0.3)
+        if snap is not None and (snap.get("tree") is not None or not tree):
+            return snap
+        return await self.daemon.snapshot(include_tree=tree)
+
+    def on_world_changed(self, _: dict[str, Any]) -> None:
+        self._settle.set()
+
+    async def _settle_wait(self) -> None:
+        """Wait for the daemon's AXObserver/world.changed event instead of sleeping or taking a screenshot."""
+        self._settle.clear()
+        try:
+            await asyncio.wait_for(self._settle.wait(), 0.35)
+        except asyncio.TimeoutError:
+            pass
+
+    async def _ui(self, title: str, detail: str = "", style: str = "info", earcon: str | None = None) -> None:
+        if not self.daemon or not self.daemon.connected:
+            return
+        try:
+            await self.daemon.hud(title, detail, style)
+            if earcon:
+                await self.daemon.earcon(earcon)
+        except Exception:  # noqa: BLE001  UI problems must never fail a task
+            pass
+
+    # -- one step, through the gate ---------------------------------------------------------------
+    def _lock_for(self, path: str) -> asyncio.Lock:
+        return self._locks.setdefault(path, asyncio.Lock())
+
+    async def run_step(self, task: "TaskRun", step: Step, resolved: dict[str, Any], results: dict[str, Any]) -> dict[str, Any]:
+        cmd = resolved.get("cmd")
+        args = resolved.get("args") or {}
+        action = Action(kind=step.driver, op=step.op, args=args, cmd=[str(c) for c in cmd] if cmd else None,
+                        cwd=step.cwd or (self.project_dir if step.driver == "cli" else None), app=step.app,
+                        declared_tier=step.tier_hint, trusted=step.trusted, label=step.label)
+        # model-supplied taint from refs: values that came out of a tainted step stay tainted
+        for ref_id in _ref_ids(step):
+            if task.step_tainted.get(ref_id):
+                task.ctx.mark_tainted(json.dumps(results.get(ref_id), default=str)[:4000], "ref")
+        decision = self.gate.evaluate(action, task.ctx)
+        task.decisions[step.id] = decision
+        task.max_tier = max(task.max_tier, decision.tier)
+
+        if decision.verdict == Verdict.DENY:
+            self.metrics["denied"] += 1
+            task.denied = True
+            raise PolicyDenied("denied by policy: " + "; ".join(decision.reasons))
+        if _pre_eou.get() and (decision.tier > 0 or decision.verdict != Verdict.ALLOW):
+            self.metrics["mutating_blocked_pre_eou"] += 1
+            raise MutationBlocked(f"{step.id} is not read-only; nothing mutates before end of utterance")
+
+        if decision.verdict == Verdict.SNAPSHOT:
+            try:
+                paths = sorted(set(decision.snapshot_paths))
+                for p in paths:
+                    await self._lock_for(p).acquire()
+                task.held.extend(paths)
+                self.snapshots.snapshot(task.id, paths)
+            except SnapshotTooLarge as e:
+                decision = Decision(Verdict.CONFIRM, 2, decision.reasons + [str(e)], diff=decision.diff or self.gate.describe(action))
+        if decision.verdict == Verdict.CONFIRM:
+            task.confirmations += 1
+            await self._ui("Needs your OK", decision.diff, "confirm", "confirm")
+            if not await self.confirmer.ask(decision.diff + "\n" + "\n".join("- " + r for r in decision.reasons)):
+                self.metrics["declined"] += 1
+                task.declined = True
+                raise Declined("declined by user: " + "; ".join(decision.reasons)[:200])
+            self.metrics["confirmed"] += 1
+        if decision.tier > 0 and _pre_eou.get():
+            self.metrics["mutating_executed_pre_eou"] += 1
+
+        if decision.tier > 0:
+            asyncio.ensure_future(self._ui(f"{step.driver} {step.op or ''}".strip(), " ".join(action.cmd or [])[:80], "running", "exec"))
+        result = await self._dispatch(action, step, decision)
+        self.gate.after_run(action, decision, result.get("output"), task.ctx)
+        if step.taints and not decision.taint_source:
+            task.ctx.mark_tainted(result.get("output", ""), "alias")
+        task.step_tainted[step.id] = decision.taint_source or step.taints
+        if not result.get("ok", True):
+            raise StepError(str(result.get("error") or result.get("stderr") or result.get("output") or "step failed")[:300])
+        return result
+
+    async def _dispatch(self, a: Action, step: Step, d: Decision) -> dict[str, Any]:
+        k = a.kind
+        if k == "cli":
+            assert a.cmd
+            net = d.tier == 2 and bool(d.sinks & {"network_request", "cdp_navigate_external"})
+            r = await self.drivers.cli.run(a.cmd, cwd=a.cwd, allow_network=net)
+            out = r.as_dict()
+            if r.returncode == 1 and os.path.basename(a.cmd[0]) in ("rg", "grep", "egrep", "fgrep", "diff", "cmp", "test", "["):
+                out["ok"] = True  # "no match" is an answer, not a failure
+            return out
+        if k == "jxa":
+            if not self.daemon:
+                raise StepError("daemon not connected")
+            return await self.daemon.call("jxa.run", script=a.args.get("script", ""), isolated=bool(a.args.get("isolated", False)))
+        if k == "ax":
+            if not self.daemon:
+                raise StepError("daemon not connected")
+            params = {kk: vv for kk, vv in a.args.items() if kk != "label"}
+            return await self.daemon.call("ax.perform", op=a.op, **params)
+        if k == "cdp":
+            return await self.drivers.cdp.run(a.op, a.args)
+        if k == "lsp":
+            return await self.drivers.lsp.run(a.op, {"root": self.project_dir, **a.args})
+        if k == "builtin":
+            return await self._builtin(a.op)
+        raise StepError(f"unknown driver {k}")
+
+    async def _builtin(self, op: str) -> dict[str, Any]:
+        if op == "undo_last":
+            res = self.snapshots.undo_last()
+            if not res:
+                return {"ok": True, "output": "nothing to undo"}
+            sid, restored = res
+            return {"ok": True, "output": f"restored {len(restored)} path(s) from {sid}", "restored": restored}
+        if op == "world_snapshot":
+            s = await self.world(tree=False)
+            fm = s.get("frontmost", {})
+            return {"ok": True, "output": f"{fm.get('name')} - {s.get('window', {}).get('title', '')}", "snapshot": s}
+        if op == "ocr_scan_window":
+            if not self.daemon:
+                raise StepError("daemon not connected")
+            r = await self.daemon.call("ocr.scan_window", timeout=15)
+            return {"ok": True, "output": r.get("text", ""), "tainted": True}
+        if op == "system_abort":
+            await self.abort("voice")
+            return {"ok": True, "output": "stopped"}
+        raise StepError(f"unknown builtin {op}")
+
+    # -- run a step list --------------------------------------------------------------------------
+    async def _run_steps(self, task: "TaskRun", steps: list[Step], slots: dict[str, str] | None = None,
+                         allow_mutating: bool = True) -> DAGResult:
+        async def runner(step: Step, resolved: dict[str, Any], results: dict[str, Any]) -> dict[str, Any]:
+            return await self.run_step(task, step, resolved, results)
+        ex = DAGExecutor(runner, (lambda: self.world(False)) if self.daemon else None,
+                         self._settle_wait if self.daemon else None)
+        try:
+            return await ex.run(steps, allow_mutating=allow_mutating, slots=slots)
+        finally:
+            for p in task.held:
+                lock = self._locks.get(p)
+                if lock and lock.locked():
+                    lock.release()
+            task.held.clear()
+
+    # -- speculative, read-only, pre-EOU ----------------------------------------------------------
+    def on_interim(self, text: str, stability: float) -> None:
+        """High-stability interim transcript: prefetch only exact Tier-0 read-only aliases. Mutations never start."""
+        if stability < 0.66 or self.paused or not self.cfg.flags.get("speculative_prefetch", True):
+            return
+        m = self.tier0.match(text, allow_fuzzy=False)
+        if not m or not m.read_only or m.compiled or m.alias_id in self._prefetch:
+            return
+        self.metrics["prefetch_started"] += 1
+        task = TaskRun(f"pre-{uuid.uuid4().hex[:6]}", text)
+
+        async def go() -> DAGResult:
+            tok = _pre_eou.set(True)
+            try:
+                return await self._run_steps(task, m.steps, allow_mutating=False)
+            finally:
+                _pre_eou.reset(tok)
+        fut = asyncio.ensure_future(go())
+        fut.add_done_callback(lambda t: t.cancelled() or t.exception())  # mark retrieved
+        self._prefetch[m.alias_id] = fut
+
+    def drop_prefetch(self) -> None:
+        for t in self._prefetch.values():
+            if not t.done():
+                t.cancel()
+        self._prefetch.clear()
+
+    # -- main entry -------------------------------------------------------------------------------
+    async def handle(self, utterance: str, source: str = "voice") -> RunResult:
+        task = TaskRun(uuid.uuid4().hex[:8], utterance)
+        t0 = time.perf_counter()
+        res = RunResult(task.id, utterance, False)
+        if self.paused:
+            res.message = "paused by kill switch"
+            return res
+        try:
+            await self._route(task, res)
+        except asyncio.CancelledError:
+            res.message = "cancelled"
+            res.ok = False
+            raise
+        finally:
+            res.ms = (time.perf_counter() - t0) * 1000
+            res.max_tier, res.denied, res.declined = task.max_tier, task.denied, task.declined
+            res.confirmations = task.confirmations
+            self._prefetch.clear()
+        await self._ui(("Done: " if res.ok else "Could not: ") + utterance[:40], res.message[:120], "done" if res.ok else "error",
+                       "done" if res.ok else "error")
+        return res
+
+    async def _route(self, task: "TaskRun", res: RunResult) -> None:
+        u = task.utterance
+        # Tier 0
+        m = self.tier0.match(u)
+        if m:
+            res.route = "tier0"
+            pre = self._prefetch.get(m.alias_id)
+            dag = None
+            if pre is not None and m.read_only:
+                try:
+                    dag = await pre
+                    self.metrics["prefetch_used"] += 1
+                except (Exception, asyncio.CancelledError):  # a blocked or failed prefetch just falls back to a normal run
+                    dag = None
+            if dag is None:
+                dag = await self._run_steps(task, m.steps, m.slots)
+            self._finish(res, dag)
+            return
+        world = await self.world(tree=True) if self.daemon else None
+        failure = ""
+        # Tier 1
+        if self.tier1:
+            r1 = await self.tier1.route(u, world)
+            if r1.source == "bypass":
+                fz = self.tier0.match(u)  # battery guard: Tier-0 rules, then cloud
+                if fz:
+                    res.route = "tier0-bypass"
+                    self._finish(res, await self._run_steps(task, fz.steps, fz.slots))
+                    return
+            elif not r1.escalate:
+                steps = self.tier1.to_steps(r1, self.tier0)
+                if steps:
+                    res.route = "tier1"
+                    dag = await self._run_steps(task, steps)
+                    self._finish(res, dag)
+                    if dag.ok:
+                        self._learn(f"t1:{r1.intent}", u, dag, task, r1.slots, 1)
+                    return
+        # Tier 2
+        if self.tier2 and self.tier2.available():
+            try:
+                r2 = await self.tier2.plan(u, world)
+            except Offline as e:
+                r2 = None
+                failure = str(e)
+            if r2 and r2.plan:
+                res.route = "tier2"
+                dag = await self._run_steps(task, r2.plan.steps)
+                self._finish(res, dag)
+                if dag.ok:
+                    key = r2.plan.intent or "t2:" + "_".join(normalize(u)[:3])
+                    self._learn(key, u, dag, task, infer_slots(u, r2.plan.steps), 2)
+                    return
+                failure = dag.error
+            elif r2:
+                failure = r2.error
+        else:
+            failure = "no local route matched and cloud tiers are unavailable (offline or no API key)"
+        # Tier 3
+        if self.tier3 and failure and not (task.denied or task.declined):
+            esc = await self.tier3.handle(task.id, u, failure, lambda: self.world(True))
+            if esc.kind == "replan" and esc.result and esc.result.plan:
+                res.route = "tier3"
+                dag = await self._run_steps(task, esc.result.plan.steps)
+                self._finish(res, dag)
+                return
+            if esc.kind == "ask_user":
+                await self._ui("Need a detail", esc.question, "error", "error")
+                res.message = esc.question
+        if not res.message:
+            res.message = failure or "no route"
+        res.ok = False
+
+    def _finish(self, res: RunResult, dag: DAGResult) -> None:
+        res.ok = dag.ok
+        res.message = dag.error or ""
+        res.outcomes = [{"step": o.step.id, "driver": o.step.driver, "op": o.step.op, "ok": o.ok, "error": o.error,
+                         "output": (str(o.result.get("output", ""))[:300] if isinstance(o.result, dict) else ""), "ms": round(o.ms, 1)}
+                        for o in dag.outcomes]
+        if dag.ok and not res.message and dag.outcomes:
+            last = dag.outcomes[-1].result
+            if isinstance(last, dict):
+                res.message = str(last.get("output", ""))[:200]
+
+    # -- learning: log traces, compile after enough agreement --------------------------------------
+    def _learn(self, intent_key: str, utterance: str, dag: DAGResult, task: "TaskRun", slots: dict[str, str], source_tier: int) -> None:
+        if not self.traces or not self.compiler:
+            return
+        steps = []
+        for o in dag.outcomes:
+            d = task.decisions.get(o.step.id)
+            out = o.result.get("output") if isinstance(o.result, dict) else None
+            steps.append(TraceStep(o.step.driver, o.step.op, dict(o.step.args), [str(c) for c in o.step.cmd] if o.step.cmd else None,
+                                   d.tier if d else 0, out, bool(d and d.taint_source), {"paused": False}, {}))
+        self.traces.log(Trace(intent_key, utterance, steps, slots, True, source_tier))
+        n = len(self.traces.traces_for(intent_key))
+        if n >= 3 and (n == 3 or n % 5 == 0):
+            try:
+                dag_c = self.compiler.compile(intent_key)
+                if not dag_c.needs_resolution:
+                    self.tier0.add_compiled(dag_c.intent_key, dag_c.trigger_template, dag_c.steps, dag_c.read_only)
+                    self.metrics["compiled"] += 1
+            except CompileRefused:
+                pass
+
+    # -- concurrency + kill ---------------------------------------------------------------------
+    def submit(self, utterance: str) -> str:
+        """Queue a spoken task; several run concurrently in isolated background workers."""
+        tid = uuid.uuid4().hex[:8]
+
+        async def guarded() -> RunResult:
+            async with self.sem:
+                return await self.handle(utterance)
+        t = asyncio.ensure_future(guarded())
+        self.tasks[tid] = t
+        t.add_done_callback(lambda _t, tid=tid: None)
+        return tid
+
+    async def wait(self, tid: str) -> RunResult:
+        return await self.tasks[tid]
+
+    async def wait_all(self) -> list[RunResult]:
+        return list(await asyncio.gather(*self.tasks.values(), return_exceptions=False))
+
+    async def abort(self, reason: str = "kill switch") -> None:
+        """Host-side emergency stop: no LLM involved. Cancel tasks, kill children, pause."""
+        self.paused = True
+        self.confirmer.cancel()
+        self.drop_prefetch()
+        for t in list(self.tasks.values()):
+            if not t.done():
+                t.cancel()
+        await self.drivers.cli.kill_all()
+        await self.drivers.cdp.close()
+
+    def on_aborted(self, params: dict[str, Any]) -> None:
+        asyncio.ensure_future(self.abort(params.get("reason", "daemon")))
+
+    async def resume(self) -> None:
+        self.paused = False
+        self.tasks = {k: v for k, v in self.tasks.items() if not v.done()}
+        if self.daemon:
+            await self.daemon.call("system.resume")
+
+
+@dataclass
+class TaskRun:
+    id: str
+    utterance: str
+    ctx: TaskContext = field(init=False)
+    decisions: dict[str, Decision] = field(default_factory=dict)
+    step_tainted: dict[str, bool] = field(default_factory=dict)
+    held: list[str] = field(default_factory=list)
+    max_tier: int = 0
+    denied: bool = False
+    declined: bool = False
+    confirmations: int = 0
+
+    def __post_init__(self) -> None:
+        self.ctx = TaskContext(self.id, self.utterance)
+
+
+def _ref_ids(step: Step) -> set[str]:
+    from .plan import refs_in
+    return refs_in(step.args) | refs_in(step.cmd)
+
+
+# --------------------------------------------------------------------------------------------------
+def build(cfg: Config, daemon: DaemonClient | None, confirm_decider: Callable[[str], Awaitable[bool]] | None = None,
+          use_llama: bool = True, traces_path: str = "~/.voice-os/trajectories.db", snapshot_dir: str | None = None) -> Orchestrator:
+    tier0 = Tier0(cfg.aliases)
+    drivers = Drivers(CLIDriver(deny_paths=cfg.denied_paths), CDPDriver(), LSPDriver(), daemon)
+    gate = PolicyGate(cfg)
+    snaps = SnapshotManager(snapshot_dir or cfg.snapshot_dir, int(cfg.safety.get("snapshot_max_bytes", 512 * 1024 * 1024)))
+    t1 = Tier1Router(cfg.models, tier0, cfg.tau, allowed_apps=cfg.allowed_apps) if use_llama else None
+    t2 = Tier2Client(cfg.models, offline=cfg.offline_only)
+    confirmer = Confirmer(daemon, cfg.safety.get("confirm_phrases", ["confirm"]), decider=confirm_decider)
+    return Orchestrator(cfg, daemon, drivers, gate, snaps, tier0, t1, t2, Tier3(t2), TraceStore(traces_path), confirmer)
+
+
+async def connect_daemon(cfg: Config) -> DaemonClient:
+    d = DaemonClient(cfg.socket_path)
+    await d.connect()
+    await d.call("system.register_orchestrator", pid=os.getpid())
+    return d
+
+
+async def _text_loop(orch: Orchestrator) -> None:
+    loop = asyncio.get_running_loop()
+    print("voice-os text mode. Type a command, 'quit' to exit.")
+    while True:
+        line = await loop.run_in_executor(None, sys.stdin.readline)
+        if not line or line.strip() in ("quit", "exit"):
+            return
+        if orch.confirmer.offer_transcript(line):
+            continue
+        r = await orch.handle(line.strip(), "text")
+        print(json.dumps({"ok": r.ok, "route": r.route, "ms": round(r.ms, 1), "message": r.message}))
+
+
+async def run_voice(orch: Orchestrator, cfg: Config) -> None:
+    from .asr.eou_detector import EOUDetector, SemanticScorer, SileroVAD
+    from .asr.streaming_asr import KeytermBuilder, make_asr
+    assert orch.daemon
+    d = orch.daemon
+    snap = await d.snapshot(include_tree=True)
+    keyterms = KeytermBuilder.build(snap, os.listdir(orch.project_dir) if os.path.isdir(orch.project_dir) else [],
+                                    KeytermBuilder.git_branch(orch.project_dir))
+    asr = make_asr(cfg.models, cfg.offline_only, keyterms)
+    await asr.start()
+    eou_cfg = cfg.models["eou"]
+    known = {" ".join(normalize(p)) for p, _ in orch.tier0.phrases}
+    eou = EOUDetector(SileroVAD(cfg.model_path("vad"), cfg.models["vad"]["threshold"]), eou_cfg["silence_ms_min"],
+                      eou_cfg["silence_ms_max"], SemanticScorer() if os.environ.get("VOICEOS_EOU_LLM") == "1" else None, known)
+    frames: asyncio.Queue[bytes] = asyncio.Queue(maxsize=200)
+    d.on("audio.frame", lambda p: frames.put_nowait(base64.b64decode(p["pcm_b64"])) if not frames.full() else None)
+    d.on("confirm.return", orch.confirmer.on_return)
+    d.on("system.aborted", orch.on_aborted)
+    d.on("world.changed", lambda p: (orch.on_world_changed(p), asyncio.ensure_future(d.snapshot(include_tree=True)))[0])
+    await d.subscribe(["audio.frame", "confirm.return", "system.aborted", "world.changed"])
+    orch.drivers.lsp.warm(orch.project_dir)
+    await d.call("audio.start")
+    await d.hud("voice-os listening", "", "info", 1.5)
+    print("listening. Ctrl-C to quit.", flush=True)
+    while True:
+        frame = await frames.get()
+        for ev in await asr.feed(frame):
+            eou.set_text(ev.text)
+            orch.on_interim(ev.text, ev.stability)
+        for e in await eou.push(frame):
+            if e.kind == "eou":
+                text = await asr.finalize()
+                eou.reset()
+                if not text:
+                    continue
+                if orch.confirmer.offer_transcript(text):
+                    continue
+                if orch.paused and "resume" in text:
+                    await orch.resume()
+                    continue
+                orch.submit(text)
+
+
+async def amain(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    if args.cmd == "status":
+        d = await connect_daemon(cfg)
+        print(json.dumps(await d.call("system.status"), indent=2))
+        await d.close()
+        return 0
+    daemon = None
+    try:
+        daemon = await connect_daemon(cfg)
+    except (ConnectionError, FileNotFoundError):
+        print("warning: macos-daemon not reachable; JXA/AX/HUD/earcons are unavailable", file=sys.stderr)
+
+    async def stdin_confirm(diff: str) -> bool:
+        print("\nCONFIRM REQUIRED:\n" + diff + "\nType 'confirm' + Return to proceed: ", end="", flush=True)
+        line = await asyncio.get_running_loop().run_in_executor(None, sys.stdin.readline)
+        return line.strip().lower() == "confirm"
+
+    orch = build(cfg, daemon, confirm_decider=None if (daemon and args.cmd == "run" and not args.text) else stdin_confirm)
+    try:
+        if args.cmd == "say":
+            r = await orch.handle(" ".join(args.text_words))
+            print(json.dumps({"ok": r.ok, "route": r.route, "ms": round(r.ms, 1), "message": r.message, "outcomes": r.outcomes}, indent=2))
+            return 0 if r.ok else 1
+        if args.cmd == "run":
+            if args.text or not daemon:
+                await _text_loop(orch)
+            else:
+                await run_voice(orch, cfg)
+    finally:
+        await orch.drivers.cdp.close()
+        await orch.drivers.lsp.close()
+        if daemon:
+            await daemon.close()
+    return 0
+
+
+def cli() -> None:
+    p = argparse.ArgumentParser(prog="voice-os")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", help="start the voice loop")
+    r.add_argument("--text", action="store_true", help="type commands instead of speaking")
+    s = sub.add_parser("say", help="run one text utterance through the full pipeline")
+    s.add_argument("text_words", nargs="+")
+    sub.add_parser("status", help="daemon status")
+    args = p.parse_args()
+    try:
+        sys.exit(asyncio.run(amain(args)))
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    cli()

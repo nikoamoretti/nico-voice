@@ -143,9 +143,11 @@ StepRunner = Callable[[Step, dict[str, Any], dict[str, Any]], Awaitable[Any]]
 class DAGExecutor:
     """Runs a validated step list in dependency order; independent read-only steps run concurrently."""
 
-    def __init__(self, run_step: StepRunner, state_fn: Callable[[], Awaitable[dict[str, Any]]] | None = None):
+    def __init__(self, run_step: StepRunner, state_fn: Callable[[], Awaitable[dict[str, Any]]] | None = None,
+                 settle: Callable[[], Awaitable[None]] | None = None):
         self.run_step = run_step
         self.state_fn = state_fn
+        self.settle = settle  # waits for the OS event that proves the mutation landed (no polling, no screenshot)
 
     async def run(self, steps: list[Step], allow_mutating: bool = True, slots: dict[str, str] | None = None) -> DAGResult:
         t_start = time.perf_counter()
@@ -199,6 +201,8 @@ class DAGExecutor:
             resolved = {"args": _fill_slots(args, slots), "cmd": _fill_slots(cmd, slots)}
             res = await self.run_step(step, resolved, results)
             if self.state_fn and step.post:
+                if self.settle:
+                    await self.settle()
                 state = await self.state_fn()
                 for a in step.post:
                     a = a.model_copy(update={"value": _fill_slots(a.value, slots)})

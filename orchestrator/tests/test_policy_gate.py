@@ -162,3 +162,9 @@ def test_builtin_undo_is_tier0(gate, ctx):
 def test_ax_dangerous_button_tier2(gate, ctx):
     assert ev(gate, ctx, kind="ax", op="press", app="Mail", args={"label": "Send"}).verdict == Verdict.CONFIRM
     assert ev(gate, ctx, kind="ax", op="press", app="Notes", args={"label": "Bold"}).tier == 1
+
+
+def test_open_dash_a_enforces_app_allowlist(gate, ctx):
+    assert ev(gate, ctx, kind="cli", cmd=["open", "-g", "-a", "Safari"], cwd=WS).verdict == Verdict.ALLOW
+    assert ev(gate, ctx, kind="cli", cmd=["open", "-g", "-a", "Keychain Access"], cwd=WS).verdict == Verdict.DENY
+    assert ev(gate, ctx, kind="cli", cmd=["open", "https://evil.example"], cwd=WS).verdict == Verdict.CONFIRM

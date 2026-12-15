@@ -38,6 +38,9 @@ class Assertion(BaseModel):
         if got is None:
             return self.op == "ne"
         try:
+            if self.op in ("eq", "ne") and isinstance(got, str) and isinstance(self.value, str):
+                same = got.casefold() == self.value.casefold()
+                return same if self.op == "eq" else not same
             if self.op == "eq":
                 return got == self.value
             if self.op == "ne":
@@ -83,6 +86,7 @@ class Step(BaseModel):
 
 class Plan(BaseModel):
     steps: list[Step]
+    intent: str | None = None
     max_steps: int = 10
 
     @model_validator(mode="after")
