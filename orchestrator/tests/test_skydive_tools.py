@@ -51,7 +51,8 @@ def of(daemon, method):
 # -- what the model is offered -------------------------------------------------------------------------
 def test_one_toolset_for_the_screen_in_front_of_the_user():
     assert set(SPECS) == {"open_app", "open_url", "close_tab", "list_controls", "ax_action", "click_text", "click_xy", "drag_xy", "scroll_xy",
-                          "type_text", "press_hotkey", "wait_ms", "jxa_run", "cli_run", "undo_last", "highlight_screen", "end_session"}
+                          "type_text", "press_hotkey", "wait_ms", "jxa_run", "cli_run", "undo_last", "highlight_screen", "end_session",
+                          "list_tabs", "switch_tab", "read_page", "browser_nav"}
     assert "negative dy scrolls down" in SPECS["scroll_xy"]["description"] and "dx" in SPECS["scroll_xy"]["properties"]
 
 

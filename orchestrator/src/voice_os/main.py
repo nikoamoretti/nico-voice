@@ -27,7 +27,7 @@ from .config import Config, expand, load_config
 from .drivers.cdp_driver import CDPDriver
 from .drivers.cli_driver import CLIDriver
 from .drivers.lsp_driver import LSPDriver
-from .drivers.tabs import TabError, close_tab
+from .drivers.tabs import TabError, browser_nav, close_tab, read_page, summarize_tabs, switch_tab
 from .ipc_client import DaemonClient
 from .live.coord_mapper import DisplayGeometry  # noqa: F401  (re-exported for callers)
 from .plan import Plan, Step
@@ -344,11 +344,22 @@ class Orchestrator:
         if k == "app":
             if not self.daemon:
                 raise StepError("daemon not connected")
-            if a.op == "close_tab":
+            if a.op in ("close_tab", "list_tabs", "switch_tab", "read_page", "browser_nav"):
                 front = a.app or ((await self.world(tree=False)).get("frontmost") or {}).get("name")
+                browsers = self.gate.browsers(self.supervised and self.gate.interactive_mode)
+                name = str(a.args.get("name", ""))
                 try:
-                    return await close_tab(self.daemon, str(a.args.get("name", "")), front, self.gate.sites,
-                                           self.gate.browsers(self.supervised and self.gate.interactive_mode))
+                    if a.op == "close_tab":
+                        return await close_tab(self.daemon, name, front, self.gate.sites, browsers)
+                    if a.op == "switch_tab":
+                        return await switch_tab(self.daemon, name, front, self.gate.sites, browsers)
+                    if a.op == "list_tabs":
+                        return await summarize_tabs(self.daemon, a.args.get("browser"), a.args.get("query"), front, browsers)
+                    if a.op == "read_page":
+                        if front and self.gate.is_denied_app(front):
+                            raise TabError(f"{front} is never read")
+                        return await read_page(self.daemon, front, browsers)
+                    return await browser_nav(self.daemon, str(a.args.get("action", "")), front, browsers)
                 except TabError as e:
                     raise StepError(str(e)) from None
             return await self.daemon.call(f"app.{a.op}", **a.args)

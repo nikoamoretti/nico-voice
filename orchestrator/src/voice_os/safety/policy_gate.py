@@ -766,6 +766,18 @@ class PolicyGate:
             if not self.browsers(interactive):
                 c.deny = "no browser may be controlled here"
             return c
+        if a.op in ("list_tabs", "read_page", "switch_tab", "browser_nav"):
+            allowed = self.browsers(interactive)
+            front = str(a.app or "")
+            if not allowed and a.op != "read_page":
+                c.deny = "no browser may be controlled here"
+            elif front and (reason := self._app_refusal(front, interactive)) and (front in BROWSERS or a.op == "read_page"):
+                c.deny = reason                # a password store's window, or a browser this mode does not allow, is never read
+            elif a.op == "browser_nav" and front not in allowed:
+                c.deny = "no browser is in front"
+            if a.op in ("list_tabs", "read_page"):
+                c.tier, c.taint_source = Tier.READ, True     # tab titles and page text are web content, whoever is watching
+            return c
         if a.op == "open_url":
             url = str(a.args.get("url", ""))
             p = urlparse(url)
@@ -927,7 +939,8 @@ class PolicyGate:
     def after_run(self, a: Action, d: Decision, output: Any, ctx: TaskContext) -> None:
         """Propagate taint from whatever this step read."""
         if d.taint_source:
-            src = {"cdp": "web_page", "jxa": "email", "cli": "file_from_download", "ax": "ocr", "builtin": "ocr"}.get(a.kind, "unknown")
+            src = {"cdp": "web_page", "app": "web_page", "jxa": "email", "cli": "file_from_download", "ax": "ocr",
+                   "builtin": "ocr"}.get(a.kind, "unknown")
             ctx.mark_tainted(output if output is not None else "", src)
 
     def describe(self, a: Action, c: _Class | None = None, tainted: bool = False) -> str:
