@@ -187,6 +187,8 @@ app_synonyms:
   system preferences: "System Settings"
   preferences: "System Settings"
   text messages: "Messages"
+  claude code: "Claude"
+  claude desktop: "Claude"
 
 # "go to <name>" / "open <name>" when no installed app has that name. Opens in the default browser.
 sites:

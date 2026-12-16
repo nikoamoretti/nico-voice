@@ -128,3 +128,19 @@ class PhoneticAppIndex:
         if top >= self.THRESHOLD and top - second >= self.MARGIN:
             return PhoneticHit(top_app, top, "phonetic", second)
         return None
+
+    def suggest(self, spoken: str, limit: int = 5) -> list[str]:
+        """Closest installed apps when resolve() was unsure or missed, so a caller can pick or ask."""
+        s = " ".join(t for t in _clean(spoken).split() if t not in _STOP)
+        if not s:
+            return []
+        words = set(s.split())
+        best: dict[str, float] = {}
+        for text, app in self.variants:
+            sc = phonetic_score(s, text)
+            if words & set(text.split()):
+                sc = max(sc, 0.7)
+            if sc > best.get(app, 0.0):
+                best[app] = sc
+        ranked = [a for a, sc in sorted(best.items(), key=lambda kv: (-kv[1], len(kv[0]))) if sc >= 0.48]
+        return ranked[:limit]

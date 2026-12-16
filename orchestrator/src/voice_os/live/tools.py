@@ -193,7 +193,9 @@ class LiveToolRouter:
                 return ToolResult(False, error="invalid app name")
             hit = self.phonetic.resolve(app) if self.phonetic else None
             if self.phonetic and not hit:
-                return ToolResult(False, error=f"{app} is not installed")
+                sugg = [a for a in self.phonetic.suggest(app) if not self.orch.gate.is_denied_app(a)]
+                hint = f"; similar installed apps: {', '.join(sugg)}" if sugg else ""
+                return ToolResult(False, error=f"{app} is not installed{hint}")
             return Step(id=sid, driver="app", op="open", args={"name": hit.app if hit else app}, mutating=True, tier_hint=1)
         if name == "open_url":
             url = str(a.get("url", "")).strip()

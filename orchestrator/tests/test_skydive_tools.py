@@ -287,3 +287,12 @@ async def test_click_text_clicks_exact_ocr_match_and_still_gates_dangerous_butto
     await call(r, s, "click_text", {"text": "nonexistent headline"})
     assert "not found" in s.responses()[-1].response["error"]
     await r.mgr.stop_session()
+
+
+def test_claude_code_resolves_to_claude_and_unknown_apps_suggest_installed(cfg):
+    from voice_os.brain.phonetic import PhoneticAppIndex
+    idx = PhoneticAppIndex(["Claude", "Claude Duet", "Claude Code URL Handler", "Google Chrome"],
+                           cfg.aliases.get("asr_confusions"), cfg.aliases.get("app_synonyms"))
+    hit = idx.resolve("Claude Code")
+    assert hit is not None and hit.app == "Claude"
+    assert "Claude" in idx.suggest("Claude Assistant")
