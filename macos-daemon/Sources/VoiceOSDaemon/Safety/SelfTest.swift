@@ -304,5 +304,21 @@ enum SelfTest {
               && HUDPanel.badgeColor("ACTING") == .systemTeal && HUDPanel.badgeColor("CONFIRM") == .systemOrange
               && HUDPanel.badgeColor("STOPPED") == .systemRed && HUDPanel.badgeColor("LOCAL") == .systemGray, "")
         check("live badges get a compact pill", HUDPanel.width(badge: "LIVE", detail: "", style: .info) < HUDPanel.width(badge: "LIVE", detail: "x", style: .info), "")
+
+        // Top-bar menu icon state derivation & eval suppression.
+        check("menubar state derivation",
+              MenuBarState.derive(paused: false, confirmArmed: false, liveActive: false, hudBadge: "", connected: false) == .disconnected
+              && MenuBarState.derive(paused: false, confirmArmed: false, liveActive: false, hudBadge: "", connected: true) == .standby
+              && MenuBarState.derive(paused: false, confirmArmed: false, liveActive: true, hudBadge: "LIVE", connected: true) == .listening
+              && MenuBarState.derive(paused: false, confirmArmed: false, liveActive: true, hudBadge: "SPEAKING", connected: true) == .speaking
+              && MenuBarState.derive(paused: false, confirmArmed: false, liveActive: true, hudBadge: "ACTING", connected: true) == .acting
+              && MenuBarState.derive(paused: false, confirmArmed: true, liveActive: true, hudBadge: "LIVE", connected: true) == .confirm
+              && MenuBarState.derive(paused: true, confirmArmed: false, liveActive: false, hudBadge: "", connected: true) == .stopped, "")
+        check("menubar renders symbols for all states", MenuBarState.allCases.allSatisfy { MenuBarState.symbolImage(for: $0) != nil }, "")
+        check("menubar hidden on temp sockets and when disabled",
+              !MenuBarItem.shouldShow(socketPath: "/tmp/test.sock", env: [:])
+              && !MenuBarItem.shouldShow(socketPath: "/private/tmp/test.sock", env: [:])
+              && !MenuBarItem.shouldShow(socketPath: "/Users/x/Library/Application Support/VoiceOS/daemon.sock", env: ["VOICEOS_NO_MENUBAR": "1"])
+              && MenuBarItem.shouldShow(socketPath: "/Users/x/Library/Application Support/VoiceOS/daemon.sock", env: [:]), "")
     }
 }

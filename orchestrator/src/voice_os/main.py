@@ -847,10 +847,15 @@ async def run_skydive(orch: Orchestrator, cfg: Config, autostart: bool = False) 
     def on_resumed(_p: dict[str, Any]) -> None:
         orch.paused = False
 
+    quit_event = asyncio.Event()
+
+    def on_quit(_p: dict[str, Any]) -> None:
+        quit_event.set()
+
     handlers = {"session.toggle": orch.live.on_toggle, "live_audio.mic_chunk": orch.live.on_mic_chunk,
                 "user.takeover": orch.on_user_takeover, "confirm.return": orch.confirmer.on_return,
-                "system.aborted": orch.on_aborted, "system.resumed": on_resumed, "world.changed": orch.on_world_changed,
-                "speech.transcript": on_transcript}
+                "system.aborted": orch.on_aborted, "system.resumed": on_resumed, "system.quit": on_quit,
+                "world.changed": orch.on_world_changed, "speech.transcript": on_transcript}
     for topic, handler in handlers.items():
         d.on(topic, handler)
     await _configure_toggle(d, sp)
@@ -866,7 +871,7 @@ async def run_skydive(orch: Orchestrator, cfg: Config, autostart: bool = False) 
     print(f"Skydive ready: {how} to start and stop; double-tap Escape or ⌃⌥⌘K stops everything. Ctrl-C to quit.", flush=True)
     if autostart:
         await orch.live.start_session()
-    await asyncio.Event().wait()
+    await quit_event.wait()
 
 
 async def run_local_voice(orch: Orchestrator, cfg: Config) -> None:

@@ -15,16 +15,26 @@ scripts/setup-dev-cert.sh     # creates the persistent VoiceOSDevCert signing id
 scripts/build-daemon.sh       # swift build -c release + codesign (never ad-hoc); again after any Swift change
 ```
 
-**Start it** (Ctrl-C stops everything):
+**Start it** (easiest — runs in the background with a waveform icon in your top bar):
+
+```bash
+scripts/install-app.sh        # once: installs ~/Applications/VoiceOS.app + ~/.local/bin/voiceos
+voiceos                       # start in background (or open "VoiceOS" from Spotlight / Dock)
+voiceos login on              # optional: appear in the top bar automatically at macOS login
+```
+
+Or run in the foreground in a terminal (Ctrl-C stops everything):
 
 ```bash
 scripts/run.sh                # waits, microphone closed, for the toggle
 scripts/run.sh --autostart    # or: already in a conversation
 ```
 
-It needs `GEMINI_LIVE_API_KEY` (or `GEMINI_API_KEY`); `run.sh` reads it with `key` when it is not already set.
+It needs `GEMINI_LIVE_API_KEY` (or `GEMINI_API_KEY`); `run.sh` and `voiceos` read it with `key` when it is not already set.
 
-**Talk:** double-tap **Right Option** (or **⌃⌥Space**) to start a conversation, and again to end it. Saying "goodbye",
+**Top-bar icon:** shows at a glance whether the mic is open — monochrome `waveform` when ready (mic off), bright red circle when **Live (Listening)**, purple when **Speaking**, teal when **Acting**, orange on **Confirm**, red octagon when **Stopped**. Click the icon to **Start / Stop Skydive**, open the activity log, or **Quit VoiceOS**. Opening `VoiceOS.app` again while it is running toggles Skydive live on/off.
+
+**Talk:** click **Start Skydive** in the top bar, or double-tap **Right Option** (or **⌃⌥Space**) to start a conversation, and again to end it. Saying "goodbye",
 "go to sleep" or "stop listening" ends it too, as does locking the Mac, or five minutes of quiet. While a conversation is on,
 **everything said in the room goes to Gemini**, along with pictures of your screen.
 

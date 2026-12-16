@@ -45,6 +45,7 @@ final class Daemon {
     let ax = AXTreeBridge()
     let world: WorldStateDaemon
     let hud = HUDPanel()
+    let menuBar = MenuBarItem()
     let cursor = VirtualCursorOverlay()
     let earcons = EarconPlayer()
     let audio = AudioPipeline()
@@ -104,6 +105,7 @@ final class Daemon {
         kill.onConfirmReturn = { [self] in
             Task { @MainActor in
                 self.hud.hide()
+                self.refreshMenuBar()
                 self.server.broadcast(topic: "confirm.return", params: ["ts_ms": nowMs()])
             }
         }
@@ -123,13 +125,20 @@ final class Daemon {
         // Until something listens for the toggle, Control-Option-Space stays the input-source switch it already is.
         kill.onToggleChord = { srv.hasSubscribers("session.toggle") && hotkey.chord(keycode: $0, flags: $1, autorepeat: $2) }
         ptt.onToggle = { [self] in
-            Task { @MainActor in
-                guard self.server.hasSubscribers("session.toggle") else { return }
-                if self.gate.paused {                     // after a kill switch, the toggle is a deliberate "carry on"
-                    self.gate.resume(); self.server.broadcast(topic: "system.resumed", params: ["reason": "toggle"])
-                }
-                self.server.broadcast(topic: "session.toggle", params: ["source": "hotkey", "ts_ms": nowMs()])
-            }
+            Task { @MainActor in self.triggerToggle(source: "hotkey") }
+        }
+        menuBar.onToggle = { [self] in self.triggerToggle(source: "menubar") }
+        menuBar.onAbort = { [self] in _ = self.abortAll(reason: "menubar") }
+        menuBar.onResume = { [self] in
+            self.gate.resume()
+            self.hud.hide()
+            self.server.broadcast(topic: "system.resumed", params: ["reason": "menubar"])
+            self.refreshMenuBar()
+        }
+        menuBar.onQuit = { [self] in self.quitAll() }
+        if MenuBarItem.shouldShow(socketPath: path) {
+            menuBar.install()
+            refreshMenuBar()
         }
         if !kill.install() {
             log("kill switch tap not installed yet (needs Accessibility/Input Monitoring); retrying every 3 s")
@@ -164,6 +173,53 @@ final class Daemon {
         hud.update(title: "voice-os ready", detail: "", style: .done, autoHideAfter: 1.2, badge: "LOCAL")
     }
 
+    // MARK: menu bar & lifecycle
+
+    private func refreshMenuBar() {
+        let s = MenuBarState.derive(
+            paused: gate.paused,
+            confirmArmed: kill.confirmArmed,
+            liveActive: liveOwner != nil || liveAudio.isRunning,
+            hudBadge: hud.badge,
+            connected: server?.hasSubscribers("session.toggle") ?? false
+        )
+        menuBar.update(s)
+    }
+
+    @discardableResult
+    private func triggerToggle(source: String) -> Bool {
+        guard server.hasSubscribers("session.toggle") else { return false }
+        if gate.paused {                     // after a kill switch, the toggle is a deliberate "carry on"
+            gate.resume()
+            server.broadcast(topic: "system.resumed", params: ["reason": source])
+            refreshMenuBar()
+        }
+        server.broadcast(topic: "session.toggle", params: ["source": source, "ts_ms": nowMs()])
+        return true
+    }
+
+    private func quitAll() {
+        closeLiveAudio()
+        speaker.stop()
+        earcons.stopAll()
+        audio.stop()
+        server?.broadcast(topic: "system.quit", params: ["reason": "menubar", "ts_ms": nowMs()])
+        let uid = getuid()
+        for label in ["ai.voiceos.orchestrator", "ai.voiceos.daemon"] {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            p.arguments = ["bootout", "gui/\(uid)/\(label)"]
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try? p.run()
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            self.server?.stop()
+            exit(0)
+        }
+    }
+
     // MARK: live audio
 
     private func startLiveAudio(_ p: JObj, _ conn: UnixSocketServer.Connection) async throws -> JObj {
@@ -171,6 +227,7 @@ final class Daemon {
         liveEpoch += 1
         let epoch = liveEpoch
         liveOwner = conn
+        refreshMenuBar()
         if let s = speech, await s.pauseMic() { resumeSpeechMic = true }
         if audio.isRunning { audio.stop(); resumePipelineMic = true }
         let srv = server!, ks = kill
@@ -194,6 +251,7 @@ final class Daemon {
         } catch {
             if epoch == liveEpoch { liveOwner = nil }
             if liveOwner == nil { await resumeLocalMics() }          // also when an abort overtook a start that then failed
+            refreshMenuBar()
             throw error
         }
     }
@@ -201,12 +259,14 @@ final class Daemon {
     private func stopLiveAudio() async {
         closeLiveAudio()
         if HUDPanel.liveBadges.contains(hud.badge) { hud.hide() }
+        refreshMenuBar()
         await resumeLocalMics()
     }
 
     private func closeLiveAudio() {
         liveEpoch += 1; liveOwner = nil
         liveAudio.clearPlayback(); liveAudio.stop()
+        refreshMenuBar()
     }
 
     /// An abort must leave the local recogniser listening, or "resume" could never be heard. A device that is still
@@ -232,6 +292,7 @@ final class Daemon {
         if takeoverOwner === conn { takeover.arm(false); takeoverOwner = nil }
         if confirmOwner === conn { kill.armConfirm(false); confirmOwner = nil; hud.hide() }   // nobody is waiting for the answer
         if liveOwner === conn { await stopLiveAudio() }          // nobody left to hear: close the microphone
+        refreshMenuBar()
     }
 
     func makeSpeech(_ p: JObj) -> LocalSpeechEngine {
@@ -270,6 +331,7 @@ final class Daemon {
         let key = ptt.toggleKeyName.replacingOccurrences(of: "_", with: " ").capitalized
         let again = listening ? "Say \"resume\" to carry on." : "Double-tap \(key) to start again."
         hud.update(title: "STOPPED: kill switch (\(reason))", detail: "Everything stopped. \(again)", style: .kill, autoHideAfter: nil)
+        refreshMenuBar()
         earcons.play(.error)
         server?.broadcast(topic: "system.aborted", params: ["reason": reason, "killed": killed.map { Int($0) }])
         log("ABORT reason=\(reason) killed=\(killed)")
@@ -287,7 +349,12 @@ final class Daemon {
         case "events.subscribe":
             let topics = (p["topics"] as? [String]) ?? []
             conn.subscribe(topics)
+            refreshMenuBar()
             return JObj(["subscribed": topics])
+
+        case "session.toggle":
+            let toggled = triggerToggle(source: p.string("source") ?? "rpc")
+            return JObj(["ok": toggled])
 
         case "ax.perform":
             let r = try await executor.axPerform(p)
@@ -316,6 +383,7 @@ final class Daemon {
                 earcons.play(.confirm)
                 if fresh, liveOwner != nil { await speech?.abort() }   // half an earlier sentence is not an answer
             }
+            refreshMenuBar()
             return JObj(["ok": true, "visible": hud.visible, "style": style.rawValue])
 
         case "earcon.play":
@@ -470,6 +538,7 @@ final class Daemon {
         case "system.resume":
             gate.resume()
             hud.hide()
+            refreshMenuBar()
             return JObj(["ok": true, "paused": false])
 
         case "system.register_orchestrator":
@@ -488,6 +557,7 @@ final class Daemon {
                 "private_skylight": perms.privateSkylight,
                 "live_audio": liveAudio.isRunning, "live_aec": liveAudio.aec, "takeover_armed": kill.mouseTakeoverArmed,
                 "toggle": ptt.toggle.rawValue, "toggle_key": ptt.toggleKeyName, "hold_to_talk": ptt.holdToTalk, "last_earcon": earcons.lastPlayed?.rawValue ?? NSNull(),
+                "menubar_state": menuBar.state.rawValue,
                 "rss_mb": Double(residentBytes()) / 1_048_576,
             ])
 
