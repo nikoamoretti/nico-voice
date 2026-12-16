@@ -58,6 +58,12 @@ def screen_locked() -> bool:
     return '"CGSSessionScreenIsLocked"=Yes' in out
 
 
+def voice_os_running() -> bool:
+    """The user's own daemon (scripts/run.sh). While it runs, a second copy's ScreenCaptureKit calls never return (16 Dec 2026)."""
+    out = subprocess.run(["launchctl", "list"], capture_output=True, text=True).stdout
+    return any(line.split("\t")[-1] == "ai.voiceos.daemon" for line in out.splitlines())
+
+
 def speech_pcm(text: str, tmp: str) -> bytes:
     """`say` as 16 kHz mono Int16 little-endian, with the trailing silence cut so "stopped talking" means the last word."""
     path = os.path.join(tmp, f"{abs(hash(text))}.wav")
@@ -642,6 +648,9 @@ async def main() -> int:
         return 2
     if screen_locked():
         print("the screen is locked: there is nothing to look at. Unlock the Mac and run this again.")
+        return 2
+    if voice_os_running():
+        print("voice-os is running: a second daemon cannot capture the screen while it does. Quit it and run this again.")
         return 2
     awake = subprocess.Popen(["caffeinate", "-d", "-u", "-t", "600"])      # wake the display and keep it on while this runs
     await asyncio.sleep(2.0)
