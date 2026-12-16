@@ -152,7 +152,9 @@ final class LocalOCR: @unchecked Sendable {
         cache.with { $0 = Cache(hashes: th.hashes, cols: th.cols, rows: th.rows, size: size, lines: lines, pid: pid) }
         return JObj([
             "mode": mode, "pid": Int(pid), "tainted": true,  // anything on screen may be attacker-controlled
-            "window": ["width": image.width, "height": image.height],
+            "window": ["x": Double(win.frame.minX), "y": Double(win.frame.minY),
+                       "logical_width": Double(win.frame.width), "logical_height": Double(win.frame.height),
+                       "width": image.width, "height": image.height],
             "dirty_tiles": dirty.count, "total_tiles": th.hashes.count,
             "capture_ms": captureMs, "total_ms": nowMs() - t0,
             "text": lines.map(\.text).joined(separator: "\n"),
@@ -160,19 +162,109 @@ final class LocalOCR: @unchecked Sendable {
         ])
     }
 
+    /// Pure text matcher for `ocr.find_text`: finds the best matching OCR line (or wrapped pair of adjacent lines)
+    /// and returns logical screen coordinates (top-left origin) suitable for `hid.click`.
+    static func matchText(_ query: String, in lines: [OCRLine], windowFrame: CGRect, imageSize: CGSize) -> [(text: String, x: Double, y: Double, score: Int)] {
+        func norm(_ s: String) -> String {
+            s.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: " ")
+        }
+        let q = norm(query)
+        let qWords = q.split(separator: " ").map(String.init)
+        guard !q.isEmpty, !qWords.isEmpty, imageSize.width > 0, imageSize.height > 0 else { return [] }
+        let sx = Double(windowFrame.width) / Double(imageSize.width)
+        let sy = Double(windowFrame.height) / Double(imageSize.height)
+        let ox = Double(windowFrame.minX), oy = Double(windowFrame.minY)
+
+        func center(_ rect: [Double]) -> (Double, Double) {
+            (ox + (rect[0] + rect[2] / 2.0) * sx, oy + (rect[1] + rect[3] / 2.0) * sy)
+        }
+
+        var scored: [(text: String, x: Double, y: Double, score: Int)] = []
+        for l in lines where l.rect.count == 4 {
+            let t = norm(l.text)
+            guard !t.isEmpty else { continue }
+            if t == q {
+                let (cx, cy) = center(l.rect)
+                scored.append((l.text, cx, cy, 1000))
+            } else if t.contains(q) {
+                let (cx, cy) = center(l.rect)
+                // Prefer tighter matches (short exact button/headline over a huge paragraph).
+                scored.append((l.text, cx, cy, 800 - min(200, max(0, t.count - q.count))))
+            } else {
+                let tSet = Set(t.split(separator: " ").map(String.init))
+                let hits = qWords.filter { w in tSet.contains(w) || (w.count >= 4 && t.contains(w)) }.count
+                if hits > 0 && hits * 2 >= qWords.count {
+                    let (cx, cy) = center(l.rect)
+                    scored.append((l.text, cx, cy, hits * 100 / qWords.count * 5 + hits * 10))
+                }
+            }
+        }
+        // Also check pairs of vertically adjacent lines for wrapped multi-line headlines (e.g. NYTimes 2-line titles).
+        if qWords.count >= 2 && scored.allSatisfy({ $0.score < 600 }) {
+            let sorted = lines.filter { $0.rect.count == 4 }.sorted { $0.rect[1] < $1.rect[1] }
+            for i in 0..<sorted.count {
+                let a = sorted[i]
+                for j in (i + 1)..<min(sorted.count, i + 8) {
+                    let b = sorted[j]
+                    let dy = b.rect[1] - (a.rect[1] + a.rect[3])
+                    let dx = abs(a.rect[0] - b.rect[0])
+                    guard dy >= -10 && dy <= max(a.rect[3], b.rect[3]) * 1.6 && dx <= 160 else { continue }
+                    let combined = norm(a.text + " " + b.text)
+                    if combined.contains(q) {
+                        let (cx, cy) = center(a.rect)
+                        scored.append((a.text + " " + b.text, cx, cy, 750))
+                    } else {
+                        let cSet = Set(combined.split(separator: " ").map(String.init))
+                        let hits = qWords.filter { w in cSet.contains(w) || (w.count >= 4 && combined.contains(w)) }.count
+                        if hits == qWords.count {
+                            let (cx, cy) = center(a.rect)
+                            scored.append((a.text + " " + b.text, cx, cy, 650))
+                        }
+                    }
+                }
+            }
+        }
+        return scored.sorted { $0.score > $1.score }
+    }
+
+    func findText(query: String, pid wanted: pid_t?,
+                  hidden: @Sendable (NSRunningApplication) -> Bool = { _ in false }) async throws -> JObj {
+        let t0 = nowMs()
+        let scan = try await scanWindow(pid: wanted, requestPermission: false, hidden: hidden)
+        guard let w = scan["window"] as? [String: Any],
+              let wx = w["x"] as? Double, let wy = w["y"] as? Double,
+              let lw = w["logical_width"] as? Double, let lh = w["logical_height"] as? Double,
+              let iw = w["width"] as? Int, let ih = w["height"] as? Int else {
+            throw RPCError.failed("window geometry missing")
+        }
+        let rawLines = (scan["lines"] as? [[String: Any]]) ?? []
+        let lines = rawLines.compactMap { d -> OCRLine? in
+            guard let t = d["text"] as? String, let r = d["rect"] as? [Double] else { return nil }
+            return OCRLine(text: t, rect: r)
+        }
+        let matches = Self.matchText(query, in: lines,
+                                     windowFrame: CGRect(x: wx, y: wy, width: lw, height: lh),
+                                     imageSize: CGSize(width: iw, height: ih))
+        let top = matches.prefix(5).map { ["text": $0.text, "x": ($0.x * 10).rounded() / 10, "y": ($0.y * 10).rounded() / 10, "score": $0.score] }
+        return JObj(["ok": !top.isEmpty, "matches": top, "count": matches.count, "ms": nowMs() - t0])
+    }
+
     /// macOS 15+ Swift-concurrency Vision API (`RecognizeTextRequest`, not `VNRecognizeTextRequest`).
+    /// Runs detached off the main actor so `.accurate` Vision/CoreML work never blocks or deadlocks the main RunLoop.
     static func recognize(_ image: CGImage, crop: CGRect?) async throws -> [OCRLine] {
         let target = crop.flatMap { image.cropping(to: $0) } ?? image
-        var req = RecognizeTextRequest()
-        req.recognitionLevel = .fast
-        req.usesLanguageCorrection = false
-        let obs = try await req.perform(on: target)
         let ox = crop?.minX ?? 0, oy = crop?.minY ?? 0
         let size = CGSize(width: target.width, height: target.height)
-        return obs.compactMap { o in
-            guard let c = o.topCandidates(1).first else { return nil }
-            let r = o.boundingBox.toImageCoordinates(size, origin: .upperLeft)
-            return OCRLine(text: c.string, rect: [Double(r.minX + ox), Double(r.minY + oy), Double(r.width), Double(r.height)])
-        }
+        return try await Task.detached(priority: .userInitiated) {
+            var req = RecognizeTextRequest()
+            req.recognitionLevel = .accurate
+            req.usesLanguageCorrection = false
+            let obs = try await req.perform(on: target)
+            return obs.compactMap { o in
+                guard let c = o.topCandidates(1).first else { return nil }
+                let r = o.boundingBox.toImageCoordinates(size, origin: .upperLeft)
+                return OCRLine(text: c.string, rect: [Double(r.minX + ox), Double(r.minY + oy), Double(r.width), Double(r.height)])
+            }
+        }.value
     }
 }

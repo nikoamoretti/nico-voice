@@ -371,6 +371,14 @@ final class Daemon {
             return try await ocr.scanWindow(pid: p.int("pid").map { pid_t($0) }, requestPermission: p.bool("request_permission") ?? false,
                                             hidden: { rules.isAppDenied($0) })
 
+        case "ocr.find_text":
+            if gate.paused { throw RPCError.paused() }
+            guard let q = p.string("query"), !q.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw RPCError.invalid("query required")
+            }
+            let rules = perms
+            return try await ocr.findText(query: q, pid: p.int("pid").map { pid_t($0) }, hidden: { rules.isAppDenied($0) })
+
         case "hud.update":
             let style = HUDStyle(rawValue: p.string("style") ?? "info") ?? .info
             hud.update(title: p.string("title") ?? "", detail: p.string("detail") ?? "", style: style,

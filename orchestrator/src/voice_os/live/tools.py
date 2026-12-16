@@ -24,7 +24,7 @@ APP_NAME = re.compile(r"^[\w .&+'\-]{1,60}$")
 ELEMENT_ID = re.compile(r"^e\d{1,4}$")
 
 # Tools that change what is on screen: a fresh frame follows them (if the pixels really changed).
-UI_MUTATING = {"open_app", "open_url", "close_tab", "ax_action", "click_xy", "drag_xy", "scroll_xy", "type_text", "press_hotkey", "jxa_run"}
+UI_MUTATING = {"open_app", "open_url", "close_tab", "ax_action", "click_text", "click_xy", "drag_xy", "scroll_xy", "type_text", "press_hotkey", "jxa_run"}
 MAX_CONTROLS = 60
 WAIT_DEFAULT_MS, WAIT_MAX_MS = 500, 2000
 
@@ -38,8 +38,12 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {"name": "ax_action", "description": "Press or set a control by its element id from list_controls. More precise than click_xy.",
      "properties": {"element_id": {"type": "string"}, "action": {"type": "string", "enum": ["press", "set_value"]},
                     "value": {"type": "string"}}, "required": ["element_id", "action"]},
+    {"name": "click_text", "description": "Find visible text on the front window using on-device OCR and click its exact centre. "
+     "Prefer this over click_xy for article headlines, links, buttons, tabs and menu items (pass a distinctive 2-4 word phrase like 'Howard Lutnick' or 'Taylor Swift').",
+     "properties": {"text": {"type": "string"}, "button": {"type": "string", "enum": ["left", "right"]},
+                    "clicks": {"type": "integer"}}, "required": ["text"]},
     {"name": "click_xy", "description": "Click a point on the screenshot you were shown. x,y are 0..1000 (0,0 top-left; 1000,1000 bottom-right). "
-     "Only for visual elements that have no accessibility id.",
+     "Use for icons, images or controls without readable text, or if click_text didn't match.",
      "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "button": {"type": "string", "enum": ["left", "right"]},
                     "clicks": {"type": "integer"}}, "required": ["x", "y"]},
     {"name": "drag_xy", "description": "Drag from one screenshot point to another (both 0..1000).",
@@ -214,6 +218,27 @@ class LiveToolRouter:
                             args={"element": el, "attribute": "AXValue", "value": str(a.get("value", "")), "label": label},
                             app=front, mutating=True, tier_hint=1)
             return ToolResult(False, error="action must be press or set_value")
+        if name == "click_text":
+            query = str(a.get("text", "")).strip()
+            if not query:
+                return ToolResult(False, error="text is required")
+            if not self.orch.daemon:
+                return ToolResult(False, error="daemon not connected")
+            try:
+                found = await self.orch.daemon.call("ocr.find_text", query=query, timeout=8)
+            except Exception as e:  # noqa: BLE001
+                return ToolResult(False, error=str(e))
+            matches = found.get("matches") or []
+            if not matches:
+                return ToolResult(False, error=f"text {query!r} not found in the front window; try scrolling or click_xy")
+            top = matches[0]
+            px, py = float(top["x"]), float(top["y"])
+            ax_label = self.label_at(world, px, py)
+            ocr_label = str(top.get("text") or query)
+            label = f"{ax_label} {ocr_label}".strip() if ax_label and ax_label.lower() != ocr_label.lower() else (ax_label or ocr_label)
+            return Step(id=sid, driver="hid", op="click", args={"x": px, "y": py, "button": str(a.get("button", "left")),
+                        "clicks": int(a.get("clicks", 1)), "target_label": label, "window_title": title},
+                        app=front, mutating=True, tier_hint=1)
         if name in ("click_xy", "drag_xy", "scroll_xy"):
             g = self.geometry
             if g is None:

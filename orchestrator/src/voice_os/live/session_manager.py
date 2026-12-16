@@ -926,6 +926,6 @@ class LiveSessionManager:
 
 def _brief(args: Any) -> str:
     try:
-        return ", ".join(f"{k}={str(v)[:24]}" for k, v in list(dict(args or {}).items())[:2])
+        return ", ".join(f"{k}={str(v)[:28]}" for k, v in list(dict(args or {}).items())[:4])
     except Exception:  # noqa: BLE001
         return ""

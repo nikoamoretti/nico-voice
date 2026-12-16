@@ -128,11 +128,19 @@ extension ActionExecutor {
             try checkTarget(pt)
             let right = (p.string("button") ?? "left") == "right"
             let n = Int64(max(1, min(3, p.int("clicks") ?? 1)))
+            let gen = gate.generation
             return try await submit { [self] in
                 cursor?(x, y)
                 let (d, u): (CGEventType, CGEventType) = right ? (.rightMouseDown, .rightMouseUp) : (.leftMouseDown, .leftMouseUp)
                 post(.mouseMoved, pt)
-                for i in 1...n { post(d, pt, button: right ? .right : .left, clicks: i); post(u, pt, button: right ? .right : .left, clicks: i) }
+                usleep(25_000)                                        // let macOS/Chrome settle hover & target window before click
+                for i in 1...n {
+                    if !stillOurs(gen) { throw RPCError.takenOver() }
+                    post(d, pt, button: right ? .right : .left, clicks: i)
+                    usleep(35_000)                                    // realistic press hold so web links & Electron buttons register
+                    post(u, pt, button: right ? .right : .left, clicks: i)
+                    if i < n { usleep(50_000) }
+                }
                 return JObj(["ok": true, "rung": 4, "action": "click", "x": x, "y": y, "clicks": Int(n)])
             }
         case "hid.drag":
@@ -170,6 +178,7 @@ extension ActionExecutor {
             return try await submit { [self] in
                 let back = CGEvent(source: nil)?.location
                 post(.mouseMoved, pt)
+                usleep(25_000)                                        // let macOS route wheel events to the window under pt
                 let parts: Int32 = 8                                  // several small wheel events: apps ignore or clamp one huge one
                 for _ in 0..<parts {
                     if !stillOurs(gen) { throw RPCError.takenOver() }     // and leave the pointer in the person's hand

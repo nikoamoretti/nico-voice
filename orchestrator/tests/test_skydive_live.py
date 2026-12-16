@@ -61,7 +61,7 @@ async def test_config_follows_the_gemini_4_live_rules(rig):
     assert c.context_window_compression.sliding_window is not None
     assert c.session_resumption is not None and c.session_resumption.handle is None
     assert c.speech_config.voice_config.prebuilt_voice_config.voice_name == "Aoede"
-    assert c.media_resolution == types.MediaResolution.MEDIA_RESOLUTION_MEDIUM
+    assert c.media_resolution == types.MediaResolution.MEDIA_RESOLUTION_HIGH
     aad = c.realtime_input_config.automatic_activity_detection
     assert not aad.disabled and 500 <= aad.silence_duration_ms <= 700          # server VAD stays on
     assert c.proactivity is None

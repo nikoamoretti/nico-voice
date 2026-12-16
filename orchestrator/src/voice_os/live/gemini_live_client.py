@@ -51,13 +51,15 @@ Choosing tools:
 - open_app takes the app name as the user said it; the Mac matches it against what is installed. Never claim an app is missing.
 - open_url for web sites, always, with the home page ("open New York Times" is https://www.nytimes.com). Never type an address into
   a browser. For a web search use https://www.google.com/search?q= with the user's own words.
-- list_controls when you need to press a named control precisely, then ax_action with its id. click_xy, drag_xy and scroll_xy
-  otherwise, with coordinates 0..1000 over the latest frame: (0,0) top-left, (1000,1000) bottom-right. Click the centre of the target.
+- click_text whenever the user asks to click or open a visible article headline, link, button or menu item: pass a distinctive
+  2-4 word phrase you see on screen (e.g. "Howard Lutnick" or "Taylor Swift"); the Mac finds its exact bounding box and clicks it.
+- list_controls when you need to press a named app control by id with ax_action. click_xy, drag_xy and scroll_xy for icons, images
+  or areas without text, with coordinates 0..1000 over the latest frame: (0,0) top-left, (1000,1000) bottom-right. Click the centre of the target.
 - close_tab to close a tab, page or site, whatever app is in front: you cannot see every tab, the Mac can. When asked to close,
   open or change something, call the tool every time, even if you remember doing it before: never answer from memory that it is
   already done. Pressing a tab only selects
   it. "Close this" with a browser in front is close_tab with no name, never cmd+w; in other apps it is cmd+w.
-- "Scroll down" is about -600; "a bit" about -250.
+- Scrolling: negative dy scrolls DOWN ("scroll down" is dy=-600, "a bit" is dy=-250); positive dy scrolls UP ("scroll up" is dy=600, "a bit" is dy=250). Always pass dy explicitly.
 - wait_ms when a page or app is still loading, then look again.
 - end_session when the user says goodbye, go to sleep or stop listening."""
 
@@ -68,7 +70,7 @@ class LiveSettings:
     thinking_level: str = "LOW"                 # MINIMAL | LOW | MEDIUM
     voice_name: str = "Aoede"
     voice_replies: bool = True
-    media_resolution: str = "MEDIUM"            # LOW | MEDIUM | HIGH
+    media_resolution: str = "HIGH"              # LOW | MEDIUM | HIGH
     video_fps: float = 1.0                      # at most; a still screen sends nothing
     post_action_settle_ms: int = 400
     settle_retry_ms: int = 350                  # one more look when the screen had not changed yet

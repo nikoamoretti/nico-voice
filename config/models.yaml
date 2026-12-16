@@ -71,7 +71,7 @@ live:
   thinking_level: "MINIMAL"         # MINIMAL | LOW | MEDIUM. MINIMAL acts about 2 s sooner than LOW (measured 16 Dec 2026)
   voice_name: "Aoede"
   voice_replies: true               # false: HUD and earcons only
-  media_resolution: "MEDIUM"        # LOW | MEDIUM | HIGH
+  media_resolution: "HIGH"          # LOW | MEDIUM | HIGH (HIGH keeps small headlines and buttons readable)
   video_fps: 1.0                    # at most one frame a second, and none while the screen is still
   post_action_settle_ms: 400        # look again this long after an action, and once more 350 ms later if nothing moved
   silence_duration_ms: 600          # the pause that ends your sentence

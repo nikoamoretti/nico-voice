@@ -320,5 +320,20 @@ enum SelfTest {
               && !MenuBarItem.shouldShow(socketPath: "/private/tmp/test.sock", env: [:])
               && !MenuBarItem.shouldShow(socketPath: "/Users/x/Library/Application Support/VoiceOS/daemon.sock", env: ["VOICEOS_NO_MENUBAR": "1"])
               && MenuBarItem.shouldShow(socketPath: "/Users/x/Library/Application Support/VoiceOS/daemon.sock", env: [:]), "")
+
+        // OCR text matching (single line & wrapped headline -> logical screen points).
+        let sampleLines = [
+            OCRLine(text: "The Odyssey and", rect: [100, 200, 200, 30]),
+            OCRLine(text: "Taylor Swift's New Era", rect: [102, 236, 220, 30]),
+            OCRLine(text: "Opinion: Howard Lutnick on Tariffs", rect: [600, 500, 300, 30]),
+        ]
+        let wf = CGRect(x: 0, y: 40, width: 1800, height: 1120)
+        let isz = CGSize(width: 900, height: 560)
+        let m1 = LocalOCR.matchText("Howard Lutnick", in: sampleLines, windowFrame: wf, imageSize: isz)
+        let m2 = LocalOCR.matchText("Odyssey Taylor Swift", in: sampleLines, windowFrame: wf, imageSize: isz)
+        check("ocr matches headline to exact logical points",
+              m1.first?.text.contains("Howard Lutnick") == true && abs((m1.first?.x ?? 0) - 1500) < 1 && abs((m1.first?.y ?? 0) - 1070) < 1, "")
+        check("ocr matches wrapped two-line headline",
+              m2.first?.text.contains("Odyssey") == true && abs((m2.first?.x ?? 0) - 400) < 1 && abs((m2.first?.y ?? 0) - 470) < 1, "")
     }
 }

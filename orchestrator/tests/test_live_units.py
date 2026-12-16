@@ -82,7 +82,7 @@ def test_tools_block_at_minimal_and_must_be_non_blocking_above():
     assert {d.behavior for d in build_declarations("MINIMAL")} == {types.Behavior.BLOCKING}
     assert {d.behavior for d in build_declarations("LOW")} == {types.Behavior.NON_BLOCKING}
     assert {d.behavior for d in build_declarations("MEDIUM")} == {types.Behavior.NON_BLOCKING}
-    assert {t["name"] for t in TOOL_SPECS} == {"open_app", "ax_action", "click_xy", "drag_xy", "scroll_xy", "type_text", "press_hotkey",
+    assert {t["name"] for t in TOOL_SPECS} == {"open_app", "ax_action", "click_text", "click_xy", "drag_xy", "scroll_xy", "type_text", "press_hotkey",
                                                "jxa_run", "cli_run", "undo_last", "open_url", "close_tab", "list_controls", "wait_ms", "end_session"}
 
 

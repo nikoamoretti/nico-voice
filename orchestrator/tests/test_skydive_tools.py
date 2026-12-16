@@ -50,7 +50,7 @@ def of(daemon, method):
 
 # -- what the model is offered -------------------------------------------------------------------------
 def test_one_toolset_for_the_screen_in_front_of_the_user():
-    assert set(SPECS) == {"open_app", "open_url", "close_tab", "list_controls", "ax_action", "click_xy", "drag_xy", "scroll_xy",
+    assert set(SPECS) == {"open_app", "open_url", "close_tab", "list_controls", "ax_action", "click_text", "click_xy", "drag_xy", "scroll_xy",
                           "type_text", "press_hotkey", "wait_ms", "jxa_run", "cli_run", "undo_last", "end_session"}
     assert "negative dy scrolls down" in SPECS["scroll_xy"]["description"] and "dx" in SPECS["scroll_xy"]["properties"]
 
@@ -255,3 +255,35 @@ def test_the_local_model_starts_whenever_the_local_loop_will_run(tmp_path, args,
     out = subprocess.run(["bash", "-euc", f'ROOT="{tmp_path}"\n{flags}\necho "LLM=$LLM"', "run.sh", *args],
                          env={"PATH": os.environ["PATH"], **env}, capture_output=True, text=True, check=True).stdout
     assert (out.strip().splitlines()[-1] != "LLM=0") is llm
+
+
+async def test_click_text_clicks_exact_ocr_match_and_still_gates_dangerous_buttons(rig):
+    class OCRDaemon(FakeDaemon):
+        async def call(self, method, timeout=10.0, **kw):
+            if method == "ocr.find_text":
+                self.calls.append((method, kw))
+                q = kw["query"].lower()
+                if "lutnick" in q:
+                    return {"ok": True, "matches": [{"text": "Opinion: Howard Lutnick", "x": 640.5, "y": 412.0, "score": 800}], "count": 1}
+                if "pay" in q:
+                    return {"ok": True, "matches": [{"text": "Pay $99", "x": 500.0, "y": 500.0, "score": 1000}], "count": 1}
+                return {"ok": False, "matches": [], "count": 0}
+            return await super().call(method, timeout=timeout, **kw)
+
+    async def decline(_diff):
+        return False
+
+    d = OCRDaemon(front="Google Chrome", frames=[frame_meta("a")])
+    r, s = await live(rig, daemon=d)
+    r.orch.confirmer.decider = decline  # decline any confirmation
+    await call(r, s, "click_text", {"text": "Howard Lutnick"})
+    clicks = of(d, "hid.click")
+    assert len(clicks) == 1 and clicks[0]["x"] == 640.5 and clicks[0]["y"] == 412.0
+    # Dangerous text matched by OCR still hits PolicyGate confirmation!
+    await call(r, s, "click_text", {"text": "Pay $99"})
+    assert len(of(d, "hid.click")) == 1
+    assert "declined" in s.responses()[-1].response["error"]
+    # Missing text returns a clear error without clicking
+    await call(r, s, "click_text", {"text": "nonexistent headline"})
+    assert "not found" in s.responses()[-1].response["error"]
+    await r.mgr.stop_session()
