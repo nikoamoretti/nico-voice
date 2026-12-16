@@ -59,6 +59,7 @@ Choosing tools:
   open or change something, call the tool every time, even if you remember doing it before: never answer from memory that it is
   already done. Pressing a tab only selects
   it. "Close this" with a browser in front is close_tab with no name, never cmd+w; in other apps it is cmd+w.
+- highlight_screen when the user asks "where is...", "show me...", or you want to point out a button, setting, or line on screen while explaining.
 - Scrolling: negative dy scrolls DOWN ("scroll down" is dy=-600, "a bit" is dy=-250); positive dy scrolls UP ("scroll up" is dy=600, "a bit" is dy=250). Always pass dy explicitly.
 - wait_ms when a page or app is still loading, then look again.
 - end_session when the user says goodbye, go to sleep or stop listening."""

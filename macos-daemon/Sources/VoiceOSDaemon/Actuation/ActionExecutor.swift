@@ -50,6 +50,8 @@ final class ActionExecutor: @unchecked Sendable {
     private let queue = DispatchQueue(label: "voiceos.actuation", qos: .userInitiated)
     private let pendingCount = Locked<Int>(0)
     var onCursor: (@Sendable (Double, Double) -> Void)?
+    /// A click ripple on the overlay where a press or click really landed (after the events were posted).
+    var onRipple: (@Sendable (Double, Double) -> Void)?
     private let jxa: JXARunner
 
     @MainActor init(ax: AXTreeBridge, perms: Permissions, gate: AbortGate, children: ChildRegistry, takeover: Takeover = Takeover()) {
@@ -183,11 +185,14 @@ final class ActionExecutor: @unchecked Sendable {
         case "press":
             let action = p.string("action") ?? "AXPress"
             let frame = AXTreeBridge.frame(ref.el)
-            let cursor = onCursor
+            let cursor = onCursor, ripple = onRipple
             return try await submit {
                 let rc = AXUIElementPerformAction(ref.el, action as CFString)
                 guard rc == .success else { throw RPCError.failed("AXUIElementPerformAction \(action) failed: \(rc.rawValue)") }
-                if frame.count == 4 { cursor?(frame[0] + frame[2] / 2, frame[1] + frame[3] / 2) }
+                if frame.count == 4 {
+                    cursor?(frame[0] + frame[2] / 2, frame[1] + frame[3] / 2)
+                    ripple?(frame[0] + frame[2] / 2, frame[1] + frame[3] / 2)
+                }
                 return JObj(["ok": true, "rung": 2, "action": action])
             }
         case "set_state":
@@ -253,7 +258,7 @@ final class ActionExecutor: @unchecked Sendable {
         if let appName, !perms.isAppAllowed(appName) { throw RPCError.denied(refusal(appName)) }
         if sub == "key" { try checkTyping() }                // the same refusals as hid.type and hid.hotkey
         if sub == "click", let x = p.double("x"), let y = p.double("y") { try checkTarget(CGPoint(x: x, y: y)) }
-        let cursor = onCursor
+        let cursor = onCursor, ripple = onRipple
         return try await submit { [self] in
             switch sub {
             case "activate":
@@ -283,6 +288,7 @@ final class ActionExecutor: @unchecked Sendable {
                 for t in [CGEventType.leftMouseDown, .leftMouseUp] {
                     post(t, pt)
                 }
+                ripple?(x, y)
                 return JObj(["ok": true, "rung": 4, "action": "click"])
             default:
                 throw RPCError.invalid("unknown foreground action \(sub)")

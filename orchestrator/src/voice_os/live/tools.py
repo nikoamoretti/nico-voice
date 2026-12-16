@@ -26,6 +26,8 @@ ELEMENT_ID = re.compile(r"^e\d{1,4}$")
 # Tools that change what is on screen: a fresh frame follows them (if the pixels really changed).
 UI_MUTATING = {"open_app", "open_url", "close_tab", "ax_action", "click_text", "click_xy", "drag_xy", "scroll_xy", "type_text", "press_hotkey", "jxa_run"}
 MAX_CONTROLS = 60
+HIGHLIGHT_COLORS = ("teal", "amber", "green", "red", "purple")
+HIGHLIGHT_DEFAULT_S, HIGHLIGHT_MIN_S, HIGHLIGHT_MAX_S = 3.0, 0.5, 10.0
 WAIT_DEFAULT_MS, WAIT_MAX_MS = 500, 2000
 
 TOOL_SPECS: list[dict[str, Any]] = [
@@ -70,6 +72,13 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {"name": "undo_last", "description": "Restore the files changed by the last task from its APFS snapshot.", "properties": {}, "required": []},
     {"name": "wait_ms", "description": "Wait for a page to load or an animation to end (at most 2000 ms), then look at the screen again.",
      "properties": {"ms": {"type": "integer"}}, "required": []},
+    {"name": "highlight_screen", "description": "Draw a temporary glowing highlight box (and optional short callout label) on the user's "
+     "screen to visually point at something while talking. Coordinates x1,y1,x2,y2 are 0..1000 over the latest screenshot. "
+     "Never clicks or modifies anything.",
+     "properties": {"x1": {"type": "number"}, "y1": {"type": "number"}, "x2": {"type": "number"}, "y2": {"type": "number"},
+                    "label": {"type": "string"}, "color": {"type": "string", "enum": list(HIGHLIGHT_COLORS)},
+                    "duration_s": {"type": "number"}},
+     "required": ["x1", "y1", "x2", "y2"]},
     {"name": "end_session", "description": "End this voice conversation. Call it when the user says goodbye, go to sleep or stop listening.",
      "properties": {}, "required": []},
 ]
@@ -149,6 +158,42 @@ class LiveToolRouter:
         nx, ny = g.to_normalised(x, y)
         nw, nh = g.to_normalised(g.x + w, g.y + h)
         return f" at [{round(nx)},{round(ny)},{round(nw)},{round(nh)}]"
+
+    async def highlight(self, a: dict[str, Any]) -> ToolResult:
+        """Draws on the daemon's own overlay only: nothing is clicked, typed or sent, so no gate step and no settle frame."""
+        if self.orch.paused:
+            return ToolResult(False, error="paused by kill switch")
+        g = self.geometry
+        if g is None:
+            return ToolResult(False, error="no screenshot has been shown yet; geometry unknown")
+        if not self.orch.daemon:
+            return ToolResult(False, error="daemon not connected")
+        world = await self._world()
+        if self.orch.gate.is_denied_app((world.get("frontmost") or {}).get("name") or ""):
+            return ToolResult(False, error="nothing can be shown over this app")
+        try:
+            x1, y1 = g.to_points(a["x1"], a["y1"])
+            x2, y2 = g.to_points(a["x2"], a["y2"])
+        except (KeyError, TypeError, ValueError):
+            return ToolResult(False, error="x1, y1, x2 and y2 must be numbers in 0..1000")
+        params: dict[str, Any] = {"x1": x1, "y1": y1, "x2": x2, "y2": y2}
+        label = " ".join(str(a.get("label") or "").split())[:80]
+        if label:
+            params["label"] = label
+        color = str(a.get("color") or "teal").lower()
+        params["color"] = color if color in HIGHLIGHT_COLORS else "teal"
+        try:
+            dur = float(a.get("duration_s", HIGHLIGHT_DEFAULT_S))
+        except (TypeError, ValueError):
+            dur = HIGHLIGHT_DEFAULT_S
+        if dur != dur:                                                  # NaN
+            dur = HIGHLIGHT_DEFAULT_S
+        params["duration_s"] = min(max(dur, HIGHLIGHT_MIN_S), HIGHLIGHT_MAX_S)
+        try:
+            await self.orch.daemon.call("overlay.highlight", timeout=3, **params)
+        except Exception as e:  # noqa: BLE001
+            return ToolResult(False, error=str(e)[:200])
+        return ToolResult(True, "highlighted on screen")
 
     async def _world(self) -> dict[str, Any]:
         try:
@@ -293,6 +338,8 @@ async def execute_tool(router: LiveToolRouter, task: Any, name: str, args: dict[
     from ..main import Declined, PolicyDenied, StepError
     if name == "list_controls":
         return await router.list_controls(task)
+    if name == "highlight_screen":
+        return await router.highlight(args)
     if name == "wait_ms":
         try:
             ms = int(float(args.get("ms", WAIT_DEFAULT_MS)))

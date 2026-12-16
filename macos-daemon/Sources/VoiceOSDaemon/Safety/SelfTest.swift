@@ -141,6 +141,7 @@ enum SelfTest {
         check("system roots match whole paths only", !perms.isPathDenied("~/projects/src/system/x") && perms.mentionsDeniedPath("src/systems") == nil
               && perms.isPathDenied("/etc/passwd") && perms.mentionsDeniedPath("cat /etc/passwd") != nil)
 
+        overlayChecks(check)
         phase2Checks(check)
 
         // 6. Child registry: SIGTERM -> SIGKILL reaches orchestrator descendants.
@@ -335,5 +336,57 @@ enum SelfTest {
               m1.first?.text.contains("Howard Lutnick") == true && abs((m1.first?.x ?? 0) - 1500) < 1 && abs((m1.first?.y ?? 0) - 1070) < 1, "")
         check("ocr matches wrapped two-line headline",
               m2.first?.text.contains("Odyssey") == true && abs((m2.first?.x ?? 0) - 400) < 1 && abs((m2.first?.y ?? 0) - 470) < 1, "")
+    }
+}
+
+extension SelfTest {
+    /// The overlay's coordinate maths: top-left global CG points -> a per-display panel's bottom-left layer space.
+    static func overlayChecks(_ check: (String, Bool, String) -> Void) {
+        typealias O = VirtualCursorOverlay
+        func near(_ a: CGPoint, _ b: CGPoint) -> Bool { abs(a.x - b.x) < 0.001 && abs(a.y - b.y) < 0.001 }
+        func near(_ a: CGRect, _ b: CGRect) -> Bool { near(a.origin, b.origin) && abs(a.width - b.width) < 0.001 && abs(a.height - b.height) < 0.001 }
+        let primary = CGRect(x: 0, y: 0, width: 1440, height: 900)            // AppKit frames, primary at the origin
+        let right = CGRect(x: 1440, y: -180, width: 1920, height: 1080)        // taller external display to the right, bottoms not aligned
+        let left = CGRect(x: -1920, y: 0, width: 1920, height: 1080)           // external display to the left: negative minX
+        let ph: CGFloat = 900
+
+        check("overlay: primary point flips to bottom-left",
+              near(O.cgPointToLayerPoint(CGPoint(x: 100, y: 50), primaryHeight: ph, panelFrame: primary), CGPoint(x: 100, y: 850))
+              && near(O.cgPointToLayerPoint(.zero, primaryHeight: ph, panelFrame: primary), CGPoint(x: 0, y: 900)), "")
+        check("overlay: primary rect keeps its size, origin is its bottom-left",
+              near(O.cgRectToLayerRect(CGRect(x: 100, y: 100, width: 200, height: 50), primaryHeight: ph, panelFrame: primary),
+                   CGRect(x: 100, y: 750, width: 200, height: 50)), "")
+        // CG top of the right display is primaryHeight - maxY = 900 - 900 = 0; its CG bottom is 1080.
+        check("overlay: point on a display to the right",
+              near(O.cgPointToLayerPoint(CGPoint(x: 1440 + 10, y: 20), primaryHeight: ph, panelFrame: right), CGPoint(x: 10, y: 1060))
+              && near(O.cgPointToLayerPoint(CGPoint(x: 1440, y: 1080), primaryHeight: ph, panelFrame: right), CGPoint(x: 0, y: 0)), "")
+        check("overlay: rect on a display to the right",
+              near(O.cgRectToLayerRect(CGRect(x: 1540, y: 980, width: 100, height: 40), primaryHeight: ph, panelFrame: right),
+                   CGRect(x: 100, y: 60, width: 100, height: 40)), "")
+        // Left display: CG y runs from 900 - 1080 = -180 (top) to 900 (bottom).
+        check("overlay: point on a display to the left (negative x)",
+              near(O.cgPointToLayerPoint(CGPoint(x: -1920, y: -180), primaryHeight: ph, panelFrame: left), CGPoint(x: 0, y: 1080))
+              && near(O.cgPointToLayerPoint(CGPoint(x: -20, y: 880), primaryHeight: ph, panelFrame: left), CGPoint(x: 1900, y: 20)), "")
+        check("overlay: rect on a display to the left, reversed corners normalised",
+              near(O.cgRectToLayerRect(CGRect(x: -100, y: 0, width: -200, height: -100).standardized, primaryHeight: ph, panelFrame: left),
+                   CGRect(x: 1620, y: 900, width: 200, height: 100))
+              && near(O.cgRectToLayerRect(CGRect(x: -100, y: 0, width: -200, height: -100), primaryHeight: ph, panelFrame: left),
+                      CGRect(x: 1620, y: 900, width: 200, height: 100)), "")
+        check("overlay: screen frames back to CG",
+              near(O.appKitRectToCG(right, primaryHeight: ph), CGRect(x: 1440, y: 0, width: 1920, height: 1080))
+              && near(O.appKitRectToCG(left, primaryHeight: ph), CGRect(x: -1920, y: -180, width: 1920, height: 1080)), "")
+        check("overlay: a point becomes a 28 pt ring, a line keeps its length",
+              near(O.highlightRect(x1: 500, y1: 400, x2: 501, y2: 400), CGRect(x: 486.5, y: 386, width: 28, height: 28))
+              && near(O.highlightRect(x1: 300, y1: 200, x2: 100, y2: 200), CGRect(x: 100, y: 196, width: 200, height: 8))
+              && near(O.highlightRect(x1: 300, y1: 260, x2: 100, y2: 200), CGRect(x: 100, y: 200, width: 200, height: 60)), "")
+        let disp = CGRect(x: 0, y: 0, width: 1440, height: 900), pill = CGSize(width: 120, height: 22)
+        check("overlay: label sits above the box, inside when at the top, never off-screen",
+              near(O.labelOrigin(box: CGRect(x: 200, y: 300, width: 100, height: 50), size: pill, display: disp), CGPoint(x: 200, y: 272))
+              && near(O.labelOrigin(box: CGRect(x: 200, y: 10, width: 100, height: 50), size: pill, display: disp), CGPoint(x: 200, y: 16))
+              && near(O.labelOrigin(box: CGRect(x: 1400, y: 300, width: 30, height: 30), size: pill, display: disp), CGPoint(x: 1316, y: 272))
+              && near(O.labelOrigin(box: CGRect(x: -50, y: 300, width: 30, height: 30), size: pill, display: disp), CGPoint(x: 4, y: 272)), "")
+        check("overlay: colour presets, teal by default",
+              O.color(named: "amber") == O.color(named: "orange") && O.color(named: nil) == O.color(named: "cyan")
+              && O.color(named: "teal") == O.color(named: "banana") && O.color(named: "red") != O.color(named: "green"), "")
     }
 }

@@ -16,7 +16,7 @@ from voice_os.ipc_client import DaemonClient                     # noqa: E402
 
 BIN = os.path.join(ROOT, "macos-daemon/.build/out/Products/Release/voiceos-daemon")
 WS = os.path.expanduser("~/.voice-os/workspace/e2e")
-DRY = ("jxa.run", "ax.perform", "hid.", "app.", "tts.say", "earcon.play", "hud.update", "cursor.move", "live_audio.", "takeover.")
+DRY = ("jxa.run", "ax.perform", "hid.", "app.", "tts.say", "earcon.play", "hud.update", "cursor.move", "overlay.", "live_audio.", "takeover.")
 BUTTONS = {"Save draft": (200, 600, 260, 70), "Export": (560, 600, 260, 70), "Delete account": (900, 600, 300, 70)}
 
 

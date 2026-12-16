@@ -120,7 +120,7 @@ extension ActionExecutor {
     private func stillOurs(_ generation: Int) -> Bool { !gate.paused && gate.generation == generation }
 
     func hid(_ method: String, _ p: JObj) async throws -> JObj {
-        let cursor = onCursor
+        let cursor = onCursor, ripple = onRipple
         switch method {
         case "hid.click":
             guard let x = p.double("x"), let y = p.double("y") else { throw RPCError.invalid("x,y required") }
@@ -137,6 +137,7 @@ extension ActionExecutor {
                 for i in 1...n {
                     if !stillOurs(gen) { throw RPCError.takenOver() }
                     post(d, pt, button: right ? .right : .left, clicks: i)
+                    ripple?(x, y)
                     usleep(35_000)                                    // realistic press hold so web links & Electron buttons register
                     post(u, pt, button: right ? .right : .left, clicks: i)
                     if i < n { usleep(50_000) }
@@ -153,6 +154,7 @@ extension ActionExecutor {
             return try await submit { [self] in
                 cursor?(x1, y1)
                 post(.mouseMoved, a); post(.leftMouseDown, a)
+                ripple?(x1, y1)
                 let steps = 14
                 for i in 1...steps {
                     if !stillOurs(gen) {                              // let go of the button wherever the pointer now is
@@ -165,6 +167,7 @@ extension ActionExecutor {
                 }
                 cursor?(x2, y2)
                 post(.leftMouseUp, b)
+                ripple?(x2, y2)
                 return JObj(["ok": true, "rung": 4, "action": "drag"])
             }
         case "hid.scroll":

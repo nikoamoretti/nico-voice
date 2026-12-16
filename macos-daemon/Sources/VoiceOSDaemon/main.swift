@@ -93,6 +93,7 @@ final class Daemon {
             if srv.hasSubscribers("world.changed") { srv.broadcast(topic: "world.changed", params: ["reason": reason]) }
         }
         executor.onCursor = { [self] x, y in Task { @MainActor in self.cursor.move(toX: x, y: y) } }
+        executor.onRipple = { [self] x, y in Task { @MainActor in self.cursor.ripple(atX: x, y: y) } }
         let rules = perms
         world.isHidden = { rules.isAppDenied($0) }
         world.start()
@@ -115,7 +116,7 @@ final class Daemon {
             gate.bump()                                   // at once, on the tap's thread: whatever is mid-way stops
             runner.cancelScripts()
             Task { @MainActor in
-                self.cursor.hide()
+                self.cursor.clear()                      // nothing of ours lingers under the user's hand
                 self.hud.update(title: "You have control", style: .info, autoHideAfter: 1.5)
                 self.server.broadcast(topic: "user.takeover", params: ["reason": why, "ts_ms": nowMs()])
                 log("takeover reason=\(why)")
@@ -258,6 +259,7 @@ final class Daemon {
 
     private func stopLiveAudio() async {
         closeLiveAudio()
+        cursor.clear()
         if HUDPanel.liveBadges.contains(hud.badge) { hud.hide() }
         refreshMenuBar()
         await resumeLocalMics()
@@ -324,6 +326,7 @@ final class Daemon {
         earcons.stopAll()
         audio.stop()
         closeLiveAudio()
+        cursor.clear()                    // no highlight or ripple outlives a stop
         takeover.arm(false)
         Task { await speech?.abort(); await resumeLocalMics() }    // drop any in-flight utterance or PTT stream; the orchestrator closes the live session
         let killed = children.killAll()   // 3. SIGTERM -> SIGKILL children
@@ -405,6 +408,23 @@ final class Daemon {
         case "cursor.move":
             guard let x = p.double("x"), let y = p.double("y") else { throw RPCError.invalid("x,y required") }
             cursor.move(toX: x, y: y)
+            return JObj(["ok": true])
+
+        case "overlay.highlight":
+            if gate.paused { throw RPCError.paused() }
+            guard let x1 = p.double("x1"), let y1 = p.double("y1"), let x2 = p.double("x2"), let y2 = p.double("y2") else {
+                throw RPCError.invalid("x1,y1,x2,y2 required")
+            }
+            guard [x1, y1, x2, y2].allSatisfy({ $0.isFinite && abs($0) < 100_000 }) else {
+                throw RPCError.invalid("x1,y1,x2,y2 must be finite screen points")
+            }
+            let label = p.string("label").map { String($0.prefix(80)) }
+            let duration = p.double("duration_s") ?? 3.0
+            let r = cursor.highlight(x1: x1, y1: y1, x2: x2, y2: y2, label: label, color: p.string("color"), duration: duration)
+            return JObj(["ok": true, "rect": [r.minX, r.minY, r.width, r.height], "count": cursor.highlightCount])
+
+        case "overlay.clear":
+            cursor.clear()
             return JObj(["ok": true])
 
         case "tts.say":

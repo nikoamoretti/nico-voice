@@ -375,6 +375,7 @@ class LiveSessionManager:
         self._reset_turn()
         previous = self._teardown
         done = self._teardown = asyncio.get_running_loop().create_future()
+        self._spawn(self._rpc("overlay.clear"))                    # fire and forget: highlights go with the session
         try:
             if previous is not None:
                 await asyncio.shield(previous)
@@ -885,6 +886,7 @@ class LiveSessionManager:
         self._spawn(self._after_takeover(dropped, busy))
 
     async def _after_takeover(self, dropped: list[Any], busy: bool) -> None:
+        self._spawn(self._rpc("overlay.clear"))                   # no highlight lingers under the user's hand
         await self._silence()
         if not busy:
             return
