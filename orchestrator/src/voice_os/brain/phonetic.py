@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import plistlib
 import re
+import subprocess
 from dataclasses import dataclass
 from functools import lru_cache
 from urllib.parse import unquote, urlparse
@@ -20,6 +21,49 @@ APP_DIRS = ("/Applications", "/Applications/Utilities", "/System/Applications", 
             "/System/Library/CoreServices", os.path.expanduser("~/Applications"))
 OPEN_VERBS = {"open", "launch", "start", "switch", "go", "show", "focus", "activate", "run", "bring", "get"}
 _STOP = {"the", "app", "application", "please", "to", "up", "my", "a", "me", "it"}
+
+
+_IGNORE_APP_PARTS = ("/.Trash/", "/DerivedData/", "/node_modules/", "/.git/", "/Volumes/", ".app/Contents/")
+
+
+def is_usable_app_path(path: str) -> bool:
+    """True for a real top-level macOS .app bundle (not in Trash, build caches, node_modules, or nested inside another .app)."""
+    if not path.endswith(".app") or not os.path.isdir(path):
+        return False
+    return not any(bad in path for bad in _IGNORE_APP_PARTS)
+
+
+def _rank_app_path(path: str, exact_lower: str) -> tuple[int, int, int]:
+    base = os.path.basename(path)[:-4].lower()
+    exact = 0 if base == exact_lower else 1
+    if path.startswith(("/Applications/", "/System/Applications/")):
+        loc = 0
+    elif path.startswith(os.path.expanduser("~/Applications/")):
+        loc = 1
+    elif path.startswith(os.path.expanduser("~/")):
+        loc = 2
+    else:
+        loc = 3
+    return (exact, loc, len(base))
+
+
+def spotlight_find_app(name: str, *, timeout: float = 1.2) -> str | None:
+    """Universal macOS Spotlight fallback: finds any .app bundle on disk by exact or prefix name."""
+    cleaned = re.sub(r"[^A-Za-z0-9 .\-_]+", "", (name or "").strip())
+    if len(cleaned) < 2:
+        return None
+    # Search exact or prefix match on filesystem name (case/diacritic insensitive) among application bundles.
+    query = f'kMDItemContentType == "com.apple.application-bundle" && kMDItemFSName == "{cleaned}*.app"cd'
+    try:
+        r = subprocess.run(["/usr/bin/mdfind", query], capture_output=True, text=True, timeout=timeout, check=False)
+    except Exception:  # noqa: BLE001
+        return None
+    hits = [line.strip() for line in r.stdout.splitlines() if is_usable_app_path(line.strip())]
+    if not hits:
+        return None
+    exact_lower = cleaned.lower()
+    hits.sort(key=lambda p: _rank_app_path(p, exact_lower))
+    return os.path.basename(hits[0])[:-4]
 
 
 def dock_apps(plist_path: str | None = None) -> list[str]:

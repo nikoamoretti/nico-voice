@@ -107,11 +107,24 @@ TOOL_SPECS: list[dict[str, Any]] = [
 ]
 
 
-def build_declarations(thinking_level: str = "LOW") -> list[types.FunctionDeclaration]:
+# Focused voice-first Live toolset: removes noisy/overlapping tools (cli_run, jxa_run, list_controls, ax_action, drag_xy,
+# wait_ms, undo_last) so MINIMAL-thinking Live sessions stop thrashing on shell/script detours and delegate complex UI work to run_desktop_task.
+SKYDIVE_TOOLS: frozenset[str] = frozenset({
+    "open_app", "open_url",
+    "list_tabs", "switch_tab", "close_tab", "browser_nav", "read_page",
+    "click_text", "click_xy", "scroll_xy", "type_text", "press_hotkey",
+    "highlight_screen", "run_desktop_task", "end_session",
+})
+
+
+def build_declarations(thinking_level: str = "LOW", tool_profile: str = "skydive") -> list[types.FunctionDeclaration]:
     """At MINIMAL thinking tools block; above it they must be NON_BLOCKING (gemini-4-live rule)."""
     behavior = types.Behavior.BLOCKING if thinking_level == "MINIMAL" else types.Behavior.NON_BLOCKING
+    allowed = SKYDIVE_TOOLS if tool_profile == "skydive" else None
     out = []
     for t in TOOL_SPECS:
+        if allowed is not None and t["name"] not in allowed:
+            continue
         params = {"type": "object", "properties": t["properties"], "required": t["required"]}
         out.append(types.FunctionDeclaration(name=t["name"], description=t["description"], parameters_json_schema=params,
                                              behavior=behavior))
@@ -262,6 +275,10 @@ class LiveToolRouter:
                 return ToolResult(False, error="invalid app name")
             hit = self.phonetic.resolve(app) if self.phonetic else None
             if self.phonetic and not hit:
+                from ..brain.phonetic import spotlight_find_app
+                found = spotlight_find_app(app)
+                if found and not self.orch.gate.is_denied_app(found):
+                    return Step(id=sid, driver="app", op="open", args={"name": found}, mutating=True, tier_hint=1)
                 sugg = [a for a in self.phonetic.suggest(app) if not self.orch.gate.is_denied_app(a)]
                 hint = f"; similar installed apps: {', '.join(sugg)}" if sugg else ""
                 return ToolResult(False, error=f"{app} is not installed{hint}")

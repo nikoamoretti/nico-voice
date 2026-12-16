@@ -339,3 +339,25 @@ async def test_mouse_move_during_reply_does_not_silence_or_fail_completed_action
     s.push(server(turn_complete=True, status="IDLE")); await spin()
     assert r.daemon.huds[-1][1] == "done"
     await r.mgr.stop_session()
+
+
+def test_skydive_tool_profile_exposes_focused_15_tools():
+    from voice_os.live.tools import SKYDIVE_TOOLS, build_declarations
+    skydive = {d.name for d in build_declarations("MINIMAL", "skydive")}
+    full = {d.name for d in build_declarations("MINIMAL", "full")}
+    assert skydive == SKYDIVE_TOOLS and len(skydive) == 15
+    assert not (skydive & {"cli_run", "jxa_run", "list_controls", "ax_action", "drag_xy", "wait_ms", "undo_last"})
+    assert full == {t["name"] for t in TOOL_SPECS}
+
+
+def test_spotlight_usable_path_filters_caches_and_helpers(tmp_path):
+    from voice_os.brain.phonetic import is_usable_app_path
+    good = tmp_path / "Demo.app"
+    good.mkdir()
+    nested = good / "Contents" / "Helper.app"
+    nested.mkdir(parents=True)
+    derived = tmp_path / "DerivedData" / "Demo.app"
+    derived.mkdir(parents=True)
+    assert is_usable_app_path(str(good))
+    assert not is_usable_app_path(str(nested))
+    assert not is_usable_app_path(str(derived))

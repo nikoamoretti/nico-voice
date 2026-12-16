@@ -69,6 +69,7 @@ live:
   # nothing connects before that except a typed request that needs the screen.
   model: "gemini-4-live"            # override with VOICE_OS_LIVE_MODEL
   thinking_level: "MINIMAL"         # MINIMAL | LOW | MEDIUM. MINIMAL acts ~2-3 s sooner than LOW with zero filler speech
+  tool_profile: "skydive"           # skydive (focused 15 GUI/browser/agent tools) | full (all tools incl. cli/jxa/ax)
   voice_name: "Aoede"
   voice_replies: true               # false: HUD and earcons only
   media_resolution: "HIGH"          # LOW | MEDIUM | HIGH (HIGH keeps small headlines and buttons readable)

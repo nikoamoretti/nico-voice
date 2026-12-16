@@ -91,6 +91,11 @@ enum SelfTest {
         check("app launcher finds Safari by name", AppLauncher.bundleURL(for: "safari") != nil && AppLauncher.bundleURL(for: "No Such App") == nil)
         check("app launcher only opens http(s)", AppLauncher.webURL("https://github.com") != nil && AppLauncher.webURL("file:///etc/passwd") == nil
               && AppLauncher.webURL("javascript:alert(1)") == nil)
+        check("app launcher filters Trash and nested helper apps",
+              AppLauncher.isUsableAppPath("/Applications/Demo.app")
+              && !AppLauncher.isUsableAppPath("/Users/x/.Trash/Demo.app")
+              && !AppLauncher.isUsableAppPath("/Applications/Chrome.app/Contents/Helpers/Helper.app")
+              && !AppLauncher.isUsableAppPath("/Users/x/DerivedData/Build/Demo.app"))
 
         // 4. Earcons are synthesized, bounded, and non-empty.
         let player = EarconPlayer()

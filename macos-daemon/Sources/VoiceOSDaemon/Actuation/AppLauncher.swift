@@ -4,6 +4,52 @@ import AppKit
 /// foreground, and only for bundles found in the applications folders. Opening an app grants no control over it: clicks, typing
 /// and accessibility actions are checked on their own (Permissions.isAppAllowed).
 enum AppLauncher {
+    static let ignoredAppSubstrings = ["/.Trash/", "/DerivedData/", "/node_modules/", "/.git/", "/Volumes/", ".app/Contents/"]
+
+    static func isUsableAppPath(_ path: String) -> Bool {
+        guard path.hasSuffix(".app") else { return false }
+        return !ignoredAppSubstrings.contains(where: path.contains)
+    }
+
+    /// Spotlight fallback: finds a top-level .app bundle anywhere indexed on this Mac (e.g. local dev builds or Homebrew Casks).
+    static func spotlightBundleURL(for name: String) -> URL? {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " .-_"))
+        let cleaned = String(name.unicodeScalars.filter { allowed.contains($0) }).trimmingCharacters(in: .whitespaces)
+        guard cleaned.count >= 2 else { return nil }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/mdfind")
+        p.arguments = ["kMDItemContentType == \"com.apple.application-bundle\" && kMDItemFSName == \"\(cleaned)*.app\"cd"]
+        let pipe = Pipe()
+        p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        let kill = DispatchWorkItem { if p.isRunning { p.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 1.5, execute: kill)
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        kill.cancel()
+        let low = cleaned.lowercased()
+        let home = NSHomeDirectory() + "/"
+        let hits = String(decoding: data, as: UTF8.self)
+            .split(separator: "\n")
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { isUsableAppPath($0) && FileManager.default.fileExists(atPath: $0) }
+            .sorted { a, b in
+                let na = URL(fileURLWithPath: a).deletingPathExtension().lastPathComponent.lowercased()
+                let nb = URL(fileURLWithPath: b).deletingPathExtension().lastPathComponent.lowercased()
+                let ea = na == low ? 0 : 1, eb = nb == low ? 0 : 1
+                if ea != eb { return ea < eb }
+                func tier(_ s: String) -> Int {
+                    if s.hasPrefix("/Applications/") || s.hasPrefix("/System/Applications/") { return 0 }
+                    if s.hasPrefix(home + "Applications/") { return 1 }
+                    if s.hasPrefix(home) { return 2 }
+                    return 3
+                }
+                let ta = tier(a), tb = tier(b)
+                return ta != tb ? ta < tb : na.count < nb.count
+            }
+        return hits.first.map { URL(fileURLWithPath: $0) }
+    }
+
     static func bundleURL(for name: String) -> URL? {
         for d in VocabularyBuilder.appDirs {
             guard let items = try? FileManager.default.contentsOfDirectory(atPath: d) else { continue }
@@ -25,7 +71,7 @@ enum AppLauncher {
                 return url
             }
         }
-        return nil
+        return spotlightBundleURL(for: name)
     }
 
     static func open(name: String) async throws -> JObj {
