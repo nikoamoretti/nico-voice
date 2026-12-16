@@ -79,6 +79,7 @@ every 3 s and installs the kill switch the moment you toggle it, with no restart
 |---|---|
 | `GEMINI_LIVE_API_KEY` | the Skydive conversation (`GEMINI_API_KEY` and `GOOGLE_API_KEY` also work) |
 | `VOICE_OS_LIVE_MODEL` | another Live model id than `gemini-4-live` |
+| `VOICE_OS_CU_MODEL` | another Computer Use model id than `gemini-4-hydrogen` for `run_desktop_task` |
 | `ANTHROPIC_API_KEY` | cloud planning for typed requests that need it (`--text`, `voice-os say`) |
 | `DEEPGRAM_API_KEY` | cloud speech recognition for the old `speech.engine: sherpa` pipeline |
 | `VOICEOS_OFFLINE=1` | airplane mode: no cloud at all |
@@ -124,11 +125,28 @@ See `AGENTS.md` for the architecture and the rules a contributor must keep.
 ## Inside Skydive
 
 One continuous `gemini-4-live` session hears you through an echo-cancelled microphone, answers aloud (`live.voice_name`) and
-gets a picture whenever the screen changes (at most one a second, none while it is still). It reconnects by itself. The tools
-are `open_app`, `open_url`, `close_tab` (Chrome, Safari, Brave, Arc), `list_controls`, `ax_action`, `click_xy`, `drag_xy`,
-`scroll_xy`, `type_text`, `press_hotkey`, `wait_ms`, `jxa_run`, `cli_run`, `undo_last` and `end_session`; every action goes
-through the same host `PolicyGate`. Settings are under `live:` in `config/models.yaml`: `thinking_level: MINIMAL` is what
-makes it act within about a second, and `voice_replies: false` leaves only the on-screen pill and sounds.
+gets a picture whenever the screen changes. It reconnects by itself. The tools are `open_app`, `open_url`, `click_text`,
+`list_controls`, `ax_action`, `click_xy`, `drag_xy`, `scroll_xy`, `type_text`, `press_hotkey`, `wait_ms`, `jxa_run`, `cli_run`,
+`undo_last`, the browser tools, `highlight_screen`, `run_desktop_task` and `end_session`; every action goes through the same
+host `PolicyGate`. Settings are under `live:` in `config/models.yaml`: `thinking_level: MINIMAL` is what makes it act within
+about a second, and `voice_replies: false` leaves only the on-screen pill and sounds.
+
+* **Adaptive vision.** `video_fps` (1.0) while things are quiet, `video_burst_fps` (2.5) for `video_burst_window_s` (3 s) after
+  you speak or a tool runs, and never more than `video_max_frames_per_minute` (45) automatic frames in any minute. An unchanged
+  screen sends nothing at any rate; the frame that answers a tool call is not counted against the cap.
+* **Pointing at things.** `highlight_screen` draws a glowing box with an optional label on any display (`overlay.highlight`,
+  cleared by `overlay.clear`, when the conversation ends or when you take the mouse). Every click and drag the Mac makes shows a
+  ripple. The overlay belongs to the daemon, so it is never in the screenshots the model sees.
+* **Your real browsers.** `list_tabs`, `switch_tab`, `close_tab`, `read_page` and `browser_nav` (back, forward, reload) work on
+  Chrome, Safari, Brave and Arc through Apple Events, never by switching Spaces. `read_page` reads the page's own text, or the
+  window by OCR when the browser does not allow JavaScript from Apple Events. Tab titles and page text are marked `web_page`
+  for the rest of the conversation, in interactive mode too, so nothing a page says can steer a send, a command or an address
+  without your "confirm". Addresses reach the model only as host and a short path.
+* **Long desktop tasks.** `run_desktop_task(goal, max_steps)` hands a multi-step job (a form, nested settings, filters, a drag)
+  to a Gemini Computer Use agent (`computer_use:` in `config/models.yaml`, model `gemini-4-hydrogen`, Interactions API). It
+  works one action at a time on fresh screenshots, and each action is an ordinary gated step: the host names the app and the
+  control under the click, the gate asks before a Send, Pay or Delete whatever the agent calls it, and a refusal, your "cancel",
+  your hand on the mouse or the kill switch ends the whole task. The HUD shows each step and a box marks where it clicks.
 
 ## The offline mode
 

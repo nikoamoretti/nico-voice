@@ -134,16 +134,27 @@ cmd_stop() {
   echo "VoiceOS stopped."
 }
 
+agent_state() {
+  # "running" when launchd has the agent with a live PID, "loaded" without one, "stopped" when it is not loaded
+  local line
+  line="$(launchctl list 2>/dev/null | awk -v l="$1" '$3 == l')"
+  if [ -z "$line" ]; then echo "stopped"
+  elif [ "$(echo "$line" | awk '{print $1}')" != "-" ]; then echo "running"
+  else echo "loaded"; fi
+}
+
 cmd_status() {
+  local agents
+  agents="daemon=$(agent_state "$DAEMON_LABEL") orchestrator=$(agent_state "$ORCH_LABEL")"
   if ! is_running; then
-    echo "VoiceOS: stopped"
+    echo "VoiceOS: stopped | $agents"
     exit 1
   fi
-  rpc "system.status" | python3 -c '
-import json, sys
+  rpc "system.status" | AGENTS="$agents" python3 -c '
+import json, os, sys
 r = json.load(sys.stdin).get("result", {})
-print("VoiceOS: {m} | live_audio={la} aec={aec} | rss={rss:.0f} MB | ax={ax} rec={rec} mic={mic}".format(
-    m=r.get("menubar_state", "unknown"), la=r.get("live_audio"), aec=r.get("live_aec"),
+print("VoiceOS: {m} | {ag} | live_audio={la} aec={aec} | rss={rss:.0f} MB | ax={ax} rec={rec} mic={mic}".format(
+    m=r.get("menubar_state", "unknown"), ag=os.environ["AGENTS"], la=r.get("live_audio"), aec=r.get("live_aec"),
     rss=r.get("rss_mb", 0), ax=r.get("ax_trusted"), rec=r.get("screen_recording"), mic=r.get("mic"),
 ))
 '

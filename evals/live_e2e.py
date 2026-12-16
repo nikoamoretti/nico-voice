@@ -56,7 +56,7 @@ def browser_scene(front: str) -> dict:
     tabs = [{"id": f"e{i + 1}", "role": "AXRadioButton", "label": t, "enabled": True, "focused": False, "frame": [80 + i * 240, 6, 230, 34]} for i, t in enumerate(TABS)]
     if front != "Google Chrome":
         return {"front": front, "title": front, "tree": [{"id": "e1", "role": "AXButton", "label": "New chat", "enabled": True, "focused": False, "frame": [10, 60, 100, 30]}]}
-    return {"front": front, "title": TABS[3] + " - Google Chrome - Nico", "tree": tabs}
+    return {"front": front, "title": TABS[3] + " - Google Chrome - Work", "tree": tabs}
 
 
 def clip(text: str, voice: str = "Samantha") -> str:

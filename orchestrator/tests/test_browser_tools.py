@@ -127,7 +127,7 @@ def setup_browsers():
     return {
         "Google Chrome": [{"id": 11, "active": 0, "tabs": [
             tab(101, "New York Times - Breaking News", "https://www.nytimes.com/2026/12/16/world/story.html?smid=share&token=SECRET1#top"),
-            tab(102, "Inbox (3) - nico@example.com - Gmail", "https://mail.google.com/mail/u/0/?authuser=SESSIONX#inbox"),
+            tab(102, "Inbox (3) - user@example.com - Gmail", "https://mail.google.com/mail/u/0/?authuser=SESSIONX#inbox"),
         ]}],
         "Safari": [{"id": 21, "active": 0, "tabs": [
             tab(0, "Apple", "https://www.apple.com/"),
@@ -167,7 +167,7 @@ async def test_summarize_tabs_filters_by_browser_and_query():
     out = (await T.summarize_tabs(d, "safari", None, "Google Chrome", ALL))["output"]
     assert all("[Safari]" in x for x in out.splitlines()) and len(out.splitlines()) == 2
     out = (await T.summarize_tabs(d, None, "GMAIL", "Google Chrome", ALL))["output"]
-    assert out.splitlines() == ["1. [Chrome] Inbox (3) - nico@example.com - Gmail — mail.google.com/mail/u"]
+    assert out.splitlines() == ["1. [Chrome] Inbox (3) - user@example.com - Gmail — mail.google.com/mail/u"]
     out = (await T.summarize_tabs(d, None, "wikipedia.org", "Safari", ALL))["output"]
     assert "[Brave] Wikipedia" in out
     with pytest.raises(T.TabError, match="may not be controlled"):
@@ -190,7 +190,7 @@ async def test_switch_tab_in_chrome_selects_by_id_raises_the_window_and_checks()
     b["Google Chrome"].insert(0, {"id": 10, "active": 0, "tabs": [tab(90, "Docs", "https://docs.google.com/")]})
     d = Browsers(b)
     out = await T.switch_tab(d, "the gmail tab", "Google Chrome", {}, ALL)
-    assert out == {"ok": True, "output": "switched to Inbox (3) - nico@example.com - Gmail in Chrome"}
+    assert out == {"ok": True, "output": "switched to Inbox (3) - user@example.com - Gmail in Chrome"}
     s = d.ran[-2]
     assert 'Application("Google Chrome").windows.byId(11)' in s and ".map(String).indexOf(\"102\")" in s and "w.activeTabIndex=k+1;w.index=1" in s
     assert "activate" not in s                                  # brought forward by the daemon (NSWorkspace), never JXA

@@ -70,6 +70,12 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - A locked screen ends the conversation (`system.status.screen_locked`, looked at once a second): an open microphone behind the
   lock would still run commands and open addresses.
 - gemini-4-live, as measured at LOW (15 Dec 2026): `interaction_status` arrives only with `turn_complete`; speech over a pending tool sends `tool_call_cancellation` without `interrupted`; a `realtime_input` text makes it speak, `send_client_content(turn_complete=False)` does not; its call ids are longer than a step id may be.
+- Video (`_current_video_interval`): `video_fps` idle, `video_burst_fps` for `video_burst_window_s` after speech, a tool call
+  or a mutation, and a sliding cap of `video_max_frames_per_minute` automatic frames (checked before any capture is asked
+  for; forced frames that answer a tool bypass it). The FrameGate still sends nothing for an unchanged screen.
+- The overlay (`VirtualCursorOverlay.swift`) is one panel per display, rebuilt when displays change; `overlay.highlight`
+  takes global top-left points, so a display left of or above the main one has negative coordinates. Screen capture leaves
+  out the daemon's own windows, so neither the overlay nor the HUD is ever in a frame. It is cleared on stop, takeover and abort.
 - Keep these (each was a real defect in review): taint from pages and files lasts the whole conversation; the kill switch calls `live.halt()` before anything that yields; no code path draws on the HUD while `confirmer.pending`; a new session waits for the old one's teardown; a tool call after IDLE or a barge-in never borrows the previous sentence's words.
 - Echo cancellation holds (none of a played clip came back through the mic); speech or TV in the room does come through and is acted on.
 

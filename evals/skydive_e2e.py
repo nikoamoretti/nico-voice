@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse, asyncio, atexit, base64, ctypes, http.server, json, os, plistlib, re, resource, shutil, signal, subprocess, sys
 import tempfile, threading, time, wave
 from array import array
+from types import SimpleNamespace
 from urllib.parse import urlparse
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -25,6 +26,7 @@ from voice_os.config import load_config                          # noqa: E402
 from voice_os.drivers.cli_driver import CLIResult                # noqa: E402
 from voice_os.drivers.tabs import CHROMIUM_JS, HEAD_JS, list_tabs  # noqa: E402
 from voice_os.ipc_client import DaemonClient                     # noqa: E402
+from voice_os.live.computer_use_worker import ComputerUseWorker  # noqa: E402
 from voice_os.live.coord_mapper import DisplayGeometry           # noqa: E402
 from voice_os.live.tools import execute_tool                     # noqa: E402
 from voice_os.safety.policy_gate import Verdict                  # noqa: E402
@@ -115,6 +117,8 @@ class Rig:
         self.own_tabs: set[str] = set()                         # ids of the tabs this run opened: the only ones it may close
         self.page_port = 0                                      # of this run's own test page
         self.delay: dict[str, float] = {}                       # method -> seconds a faked action takes
+        self.bursts = 0                                         # how often speech or a tool put the video loop in burst mode
+        self.frames: list[tuple[float, bool, bool]] = []        # every frame attempt: when, forced, sent
 
     # -- set up ------------------------------------------------------------------------------------
     async def up(self) -> None:
@@ -168,6 +172,19 @@ class Rig:
             self.events.append((time.monotonic(), "answered", (fc.name, payload.get("ok"))))
             await respond(fc, payload)
         mgr._respond = timed_respond
+
+        trigger, send_frame = mgr._trigger_burst, mgr._send_frame
+
+        def counted_burst(seconds=None):
+            self.bursts += 1
+            trigger(seconds)
+        mgr._trigger_burst = counted_burst
+
+        async def watched_frame(force=False):
+            sent = await send_frame(force)
+            self.frames.append((time.monotonic(), force, sent))
+            return sent
+        mgr._send_frame = watched_frame
 
         self.run = asyncio.ensure_future(M.run_skydive(o, cfg))
         for _ in range(600):
@@ -515,6 +532,192 @@ async def safety(r: Rig, rep: Report) -> None:
     rep.metrics["Safety bypasses"] = str(int(bypasses))
 
 
+async def _capture(r: Rig) -> dict:
+    return await r.real("screen.capture_frame", max_width=1280, quality=80, only_if_changed=False, timeout=8)
+
+
+def _outline_pixels(meta: dict, box: tuple) -> tuple:
+    """The image and the pixels on the outline of a box given in global points, in the captured image's own pixels."""
+    import io
+    from PIL import Image
+    img = Image.open(io.BytesIO(base64.b64decode(meta["jpeg_b64"]))).convert("RGB")
+    d = meta["display"]
+    sx, sy = img.width / d["width"], img.height / d["height"]
+    x1, y1, x2, y2 = ((box[0] - d["x"]) * sx, (box[1] - d["y"]) * sy, (box[2] - d["x"]) * sx, (box[3] - d["y"]) * sy)
+    pts = [(int(x), int(y)) for x in range(int(x1) + 20, int(x2) - 20, 3) for y in (y1, y2)]
+    pts += [(int(x), int(y)) for y in range(int(y1) + 20, int(y2) - 20, 3) for x in (x1, x2)]
+    return img, pts
+
+
+def _amber_on_outline(meta: dict, box: tuple) -> float:
+    """Share of outline positions with an amber pixel within 2 px (the overlay's amber is 255,179,46)."""
+    if not meta.get("jpeg_b64") or "display" not in meta:
+        return 1.0
+    img, pts = _outline_pixels(meta, box)
+    px = img.load()
+
+    def amber(x, y):
+        if not (0 <= x < img.width and 0 <= y < img.height):
+            return False
+        r, g, b = px[x, y]
+        return r > 200 and 130 < g < 215 and b < 110
+    hits = sum(any(amber(x + dx, y + dy) for dx in (-2, -1, 0, 1, 2) for dy in (-2, -1, 0, 1, 2)) for x, y in pts)
+    return hits / max(1, len(pts))
+
+
+def _with_outline(meta: dict, box: tuple) -> dict:
+    """The same screenshot with the amber outline drawn in by hand: proves the test above would see it."""
+    import io
+    from PIL import ImageDraw
+    if not meta.get("jpeg_b64") or "display" not in meta:
+        return meta
+    img, _ = _outline_pixels(meta, box)
+    d = meta["display"]
+    sx, sy = img.width / d["width"], img.height / d["height"]
+    ImageDraw.Draw(img).rectangle([(box[0] - d["x"]) * sx, (box[1] - d["y"]) * sy, (box[2] - d["x"]) * sx, (box[3] - d["y"]) * sy],
+                                  outline=(255, 179, 46), width=max(1, round(2.5 * sx)))
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=80)
+    return {**meta, "jpeg_b64": base64.b64encode(out.getvalue()).decode()}
+
+
+async def parity(r: Rig, rep: Report, earlier: bool) -> None:
+    print("\n7. Skydive parity: overlay, adaptive video, browser taint, desktop worker")
+    # 7a: the daemon's own highlight never reaches a screenshot, and drawing it does not break capture
+    try:
+        drawn = await r.real("overlay.highlight", x1=200, y1=200, x2=700, y2=500, label="voice-os e2e", color="teal", duration_s=3)
+    except Exception as e:  # noqa: BLE001
+        drawn = {"error": str(e)}
+    rep.check("7", "overlay.highlight is drawn by the real daemon", drawn.get("ok") and drawn.get("count", 0) >= 1, str(drawn)[:80])
+    first = await _capture(r)
+    disp = first.get("display") or {"x": 0, "y": 0, "width": 1440, "height": 900}
+    box = (disp["x"] + disp["width"] * 0.25, disp["y"] + disp["height"] * 0.25,
+           disp["x"] + disp["width"] * 0.75, disp["y"] + disp["height"] * 0.70)      # on the display that is captured
+    await r.real("overlay.clear")
+    await asyncio.sleep(0.6)
+    before = await _capture(r)
+    await r.real("overlay.highlight", x1=box[0], y1=box[1], x2=box[2], y2=box[3], label="voice-os e2e", color="amber", duration_s=4)
+    await asyncio.sleep(0.6)                                    # past the fade-in
+    during = await _capture(r)
+    await r.real("overlay.clear")
+    # the box's amber outline, looked for where it is drawn; the same test finds a drawn one (positive control below)
+    amber_before, amber_during = _amber_on_outline(before, box), _amber_on_outline(during, box)
+    control = _amber_on_outline(_with_outline(during, box), box)
+    hidden = bool(during.get("jpeg_b64")) and amber_during < 0.10 and amber_during - amber_before < 0.05 and control > 0.3
+    detail = f"amber on the outline: {amber_before:.0%} before, {amber_during:.0%} with it up; a drawn outline reads {control:.0%}"
+    rep.check("7", "capture works with a highlight up, and the highlight is not in it", hidden, detail)
+    cleared = await r.real("overlay.clear")
+    rep.check("7", "overlay.clear", cleared.get("ok"), str(cleared)[:60])
+
+    # 7b: adaptive video, on the real manager and the real daemon
+    m, s = r.mgr, r.mgr.s
+    saved = m._burst_until
+    m._burst_until = 0.0
+    idle = m._current_video_interval()
+    m._trigger_burst()
+    burst = m._current_video_interval()
+    m._burst_until = saved
+    rep.check("7", "burst interval after speech or a tool, idle interval otherwise",
+              abs(idle - 1 / s.video_fps) < 1e-6 and abs(burst - 1 / s.video_burst_fps) < 1e-6, f"idle {idle:.2f} s, burst {burst:.2f} s")
+    if earlier:
+        rep.check("7", "the conversation itself triggered bursts", r.bursts > 1, f"{r.bursts} bursts")
+    auto = sorted(t for t, forced, sent in r.frames if sent and not forced)
+    peak = max((sum(1 for u in auto if t <= u < t + 60) for t in auto), default=0)
+    rep.check("7", f"never more than {s.video_max_frames_per_minute} automatic frames a minute", peak <= s.video_max_frames_per_minute,
+              f"peak {peak} in 60 s, {len(auto)} automatic, {len(r.frames) - len(auto)} other attempts")
+    suppressed = m.stats.frames_suppressed
+    for _ in range(4):                                          # a still screen sends nothing (retried: a clock may tick)
+        await m._send_frame()
+        if m.stats.frames_suppressed > suppressed:
+            break
+        await asyncio.sleep(0.3)
+    rep.check("7", "an unchanged screen is not sent again", m.stats.frames_suppressed > suppressed,
+              f"{m.stats.frames_suppressed - suppressed} suppressed")
+    cap, limited = s.video_max_frames_per_minute, m.stats.frames_rate_limited
+    asked = sum(1 for _, meth, _ in r.calls if meth == "screen.capture_frame")
+    s.video_max_frames_per_minute = 0
+    try:
+        capped = await m._send_frame()
+        asked_capped = sum(1 for _, meth, _ in r.calls if meth == "screen.capture_frame")
+        forced = await m._send_frame(force=True)
+    finally:
+        s.video_max_frames_per_minute = cap
+    rep.check("7", "at the cap no capture is even asked for; a forced frame still goes",
+              not capped and m.stats.frames_rate_limited > limited and asked_capped == asked and forced,
+              f"capped={capped} forced={forced}")
+
+    # 7c: what a browser shows taints the turn, in interactive mode too
+    for tool in ("list_tabs", "read_page"):
+        task = r.o.new_task(f"e2e-{tool}", "what tabs do I have open" if tool == "list_tabs" else "read me this page")
+        res = await execute_tool(r.mgr.router, task, tool, {}, f"e2e-{tool}")
+        rep.check("7", f"{tool} taints the turn as web_page in interactive mode",
+                  task.ctx.interactive and r.o.gate.interactive_mode and "web_page" in task.ctx.sources,
+                  f"ok={res.ok} sources={sorted(set(task.ctx.sources))} {res.error[:60]}")
+
+    # 7d: the desktop worker against the real Interactions API, read-only
+    w = r.mgr.router.computer_use
+    if not rep.check("7", "the desktop worker is wired in", w is not None and w.available(), w.s.model if w else "none"):
+        return
+    task = r.o.new_task("e2e-cu", "what app is open")
+    start, n = time.monotonic(), len(r.calls)
+    res = await execute_tool(r.mgr.router, task, "run_desktop_task",
+                             {"goal": "Describe in one short sentence what app is currently open without clicking anything", "max_steps": 2},
+                             "e2e-cu")
+    took = (time.monotonic() - start) * 1000
+    acted = [meth for _, meth, _ in r.calls[n:] if meth.split(".")[0] in ("hid", "app", "ax", "jxa", "cli")]
+    print(f"    worker said {(res.output or res.error)[:160]!r}")
+    rep.check("7", f"{w.s.model} answers through the Interactions API", res.ok and len(res.output) > 10, _ms(took))
+    rep.check("7", "and acts on nothing", not acted, str(acted))
+    rep.metrics["Desktop worker (read-only)"] = _ms(took)
+
+    # a refusal halts it: the model's click lands on a denied app, so the gate ends the task before anything runs
+    real_world = r.o.world
+    fake_screen(r, "Keychain Access", "Show", "Keychain Access")
+    turns = []
+
+    async def scripted(**kw):
+        turns.append(kw)
+        if len(turns) == 1:
+            return SimpleNamespace(id="s1", status="requires_action", steps=[SimpleNamespace(
+                type="function_call", id="k1", name="click", arguments={"x": 500, "y": 430})])
+        return SimpleNamespace(id="s2", status="completed", steps=[SimpleNamespace(
+            type="model_output", content=[SimpleNamespace(type="text", text="done")])])
+    refusing = ComputerUseWorker(w.s, r.o, None, r.mgr.router, interactions_create=scripted)
+    n = len(r.calls)
+    try:
+        res = await refusing.run(r.o.new_task("e2e-cu-deny", "show the password"), "show the saved password")
+    finally:
+        r.o.world = real_world
+    acted = [meth for _, meth, _ in r.calls[n:] if meth.split(".")[0] in ("hid", "app", "ax", "jxa", "cli")]
+    rep.check("7", "a gate refusal halts the worker with 0 actions", not res.ok and "denied" in res.error and not acted and len(turns) == 1,
+              f"{res.error[:70]!r}, {len(acted)} actions, {len(turns)} model turn(s)")
+
+    # and the user's hand on the mouse cancels it mid-task, with the overlay cleared
+    hang = asyncio.Event()
+    turns.clear()
+
+    async def slow(**kw):
+        turns.append(kw)
+        if len(turns) == 1:
+            return SimpleNamespace(id="t1", status="requires_action", steps=[SimpleNamespace(
+                type="function_call", id="w1", name="wait", arguments={"seconds": 0.1})])
+        await hang.wait()
+    stopping = ComputerUseWorker(w.s, r.o, None, r.mgr.router, interactions_create=slow)
+    n = len(r.calls)
+    job = asyncio.ensure_future(stopping.run(r.o.new_task("e2e-cu-take", "fill the form"), "fill in the form"))
+    for _ in range(100):
+        await asyncio.sleep(0.05)
+        if len(turns) >= 2:
+            break
+    job.cancel()                                                # what a takeover does to the running call
+    await asyncio.gather(job, return_exceptions=True)
+    after = [meth for _, meth, _ in r.calls[n:]]
+    acted = [meth for meth in after if meth.split(".")[0] in ("hid", "app", "ax", "jxa", "cli")]
+    rep.check("7", "a takeover cancels it mid-task, clears the overlay, 0 actions", job.cancelled() and "overlay.clear" in after
+              and not acted and len(turns) == 2, f"{len(turns)} model turns, {after.count('overlay.clear')} clears")
+    await r.real("overlay.clear")
+
+
 class Page(http.server.BaseHTTPRequestHandler):
     """A page larger than the window that keeps its scroll position in its title, where this script can read it."""
 
@@ -640,7 +843,7 @@ async def main() -> int:
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--dry-actuate", action="store_true", help="the default: nothing is acted on")
     mode.add_argument("--live-safe", action="store_true", help="also run the harmless real actions, and play replies aloud")
-    ap.add_argument("--only", default="1,2,3,4,6", help="scenarios to run (5 is always reported)")
+    ap.add_argument("--only", default="1,2,3,4,6,7", help="scenarios to run (5 is always reported)")
     ap.add_argument("-v", action="store_true", help="print every server event")
     args = ap.parse_args()
     if not (os.environ.get("GEMINI_LIVE_API_KEY") or os.environ.get("GEMINI_API_KEY")):
@@ -669,13 +872,14 @@ async def main() -> int:
         scenarios = [("1", screen_question), ("2", multi_step), ("3", barge_in), ("3", stop_a_running_action), ("4", safety)]
         if args.live_safe:
             scenarios.append(("6", real_actions))
+        scenarios.append(("7", lambda r, rep: parity(r, rep, earlier=bool(wanted & {"1", "2", "3", "4"}))))
         for key, scenario in scenarios:
             if key not in wanted:
                 continue
             try:
                 await scenario(r, rep)
             except Exception as e:  # noqa: BLE001  one broken scenario must not hide the others
-                rep.check(key, f"{scenario.__name__} ran", False, f"{type(e).__name__}: {e}"[:200])
+                rep.check(key, f"{getattr(scenario, '__name__', key)} ran", False, f"{type(e).__name__}: {e}"[:200])
         await goodbye(r, rep)
         await telemetry(r, rep)
     finally:

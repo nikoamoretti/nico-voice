@@ -18,7 +18,7 @@ from voice_os.drivers import tabs
 
 NYT = ("The New York Times: Digital Subscriptions", "https://www.nytimes.com/subscription")
 TABS = [[("Inbox (3) - Gmail", "https://mail.google.com/mail/u/0/"), ("new york times - Google Search", "https://www.google.com/search?q=new+york+times"), NYT],
-        [("nico/voice-os", "https://github.com/nico/voice-os"), ("Issues", "https://github.com/issues"), ("Acme plan - Notion", "https://www.notion.so/x")]]
+        [("example/voice-os", "https://github.com/example/voice-os"), ("Issues", "https://github.com/issues"), ("Acme plan - Notion", "https://www.notion.so/x")]]
 
 
 class Chrome(FakeDaemon):
@@ -50,7 +50,7 @@ class Chrome(FakeDaemon):
     ("nytimes.com", "Claude", NYT[0]),
     ("Gmail", "Claude", "Inbox (3) - Gmail"),
     ("Acme plan", "Claude", "Acme plan - Notion"),
-    ("GitHub", "Claude", "nico/voice-os"),                       # two match: the visible one
+    ("GitHub", "Claude", "example/voice-os"),                       # two match: the visible one
     ("", "Google Chrome", "Inbox (3) - Gmail"),
     ("this tab", "Google Chrome", "Inbox (3) - Gmail"),
 ])
