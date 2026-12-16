@@ -305,3 +305,37 @@ async def test_live_session_system_instruction_includes_app_synonyms(rig):
     assert "claude code -> Claude" in sys_inst
     assert "open_app FIRST" in sys_inst
     await r.mgr.stop_session()
+
+
+def test_camelcase_and_dock_apps_resolve_cleanly(tmp_path):
+    import plistlib
+    from voice_os.brain.phonetic import PhoneticAppIndex, dock_apps
+
+    fake_app = tmp_path / "AlphaBetaPrivate.app"
+    fake_app.mkdir()
+    plist = tmp_path / "dock.plist"
+    plist.write_bytes(plistlib.dumps({
+        "persistent-apps": [{"tile-data": {"file-data": {"_CFURLString": fake_app.as_uri() + "/"}}}],
+    }))
+    found = dock_apps(str(plist))
+    assert found == ["AlphaBetaPrivate"]
+    idx = PhoneticAppIndex(found + ["Google Chrome", "Screen Sharing"])
+    for spoken in ("AlphaBeta", "Alpha Beta", "AlphaBetaPrivate"):
+        hit = idx.resolve(spoken)
+        assert hit is not None and hit.app == "AlphaBetaPrivate", spoken
+    assert "Screen Sharing" not in idx.suggest("AlphaBeta")
+
+
+async def test_mouse_move_during_reply_does_not_silence_or_fail_completed_action(rig):
+    from live_fakes import server
+    r, s = await live(rig)
+    s.push(server(input_text="open notes", status="IN_PROGRESS"))
+    s.push(tool_call("open_app", {"app_name": "Notes"}, id="n1")); await spin(150)
+    s.push(server(output_text="Opening Notes now.", status="IN_PROGRESS")); await spin()
+    assert of(r.daemon, "takeover.arm")[-1] == {"on": False}
+    r.orch.on_user_takeover({"reason": "mouse-move"}); await spin()
+    assert "live_audio.clear_playback" not in r.daemon.names()
+    assert r.mgr._last_error == ""
+    s.push(server(turn_complete=True, status="IDLE")); await spin()
+    assert r.daemon.huds[-1][1] == "done"
+    await r.mgr.stop_session()

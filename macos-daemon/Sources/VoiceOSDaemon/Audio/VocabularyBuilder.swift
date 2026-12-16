@@ -10,11 +10,31 @@ enum VocabularyBuilder {
     static let pinned = ["Chrome", "Google Chrome", "Cursor", "Terminal", "Finder", "Slack", "VS Code", "Visual Studio Code",
                          "confirm", "undo last", "Safari", "Notes", "Calendar", "Xcode", "iTerm", "Spotify", "Obsidian"]
 
+    static func dockAppURLs() -> [URL] {
+        let plist = NSHomeDirectory() + "/Library/Preferences/com.apple.dock.plist"
+        guard let data = FileManager.default.contents(atPath: plist),
+              let root = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let items = root["persistent-apps"] as? [[String: Any]] else { return [] }
+        var urls: [URL] = []
+        for item in items {
+            guard let tile = item["tile-data"] as? [String: Any],
+                  let file = tile["file-data"] as? [String: Any],
+                  let raw = file["_CFURLString"] as? String,
+                  let url = URL(string: raw), url.isFileURL, url.pathExtension.lowercased() == "app",
+                  FileManager.default.fileExists(atPath: url.path) else { continue }
+            urls.append(url)
+        }
+        return urls
+    }
+
     static func installedApps() -> [String] {
         var out: [String] = []
         for d in appDirs {
             guard let items = try? FileManager.default.contentsOfDirectory(atPath: d) else { continue }
             for i in items where i.hasSuffix(".app") { out.append(String(i.dropLast(4))) }
+        }
+        for url in dockAppURLs() {
+            out.append(url.deletingPathExtension().lastPathComponent)
         }
         return Array(Set(out)).sorted()
     }

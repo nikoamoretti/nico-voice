@@ -7,9 +7,11 @@ guarded by a margin so near-ties are *not* guessed, recovers them deterministica
 from __future__ import annotations
 
 import os
+import plistlib
 import re
 from dataclasses import dataclass
 from functools import lru_cache
+from urllib.parse import unquote, urlparse
 
 from metaphone import doublemetaphone
 from rapidfuzz import fuzz
@@ -18,6 +20,25 @@ APP_DIRS = ("/Applications", "/Applications/Utilities", "/System/Applications", 
             "/System/Library/CoreServices", os.path.expanduser("~/Applications"))
 OPEN_VERBS = {"open", "launch", "start", "switch", "go", "show", "focus", "activate", "run", "bring", "get"}
 _STOP = {"the", "app", "application", "please", "to", "up", "my", "a", "me", "it"}
+
+
+def dock_apps(plist_path: str | None = None) -> list[str]:
+    """Pinned apps on the macOS Dock (catches local dev builds outside /Applications)."""
+    path = plist_path or os.path.expanduser("~/Library/Preferences/com.apple.dock.plist")
+    try:
+        with open(path, "rb") as f:
+            data = plistlib.load(f)
+    except Exception:  # noqa: BLE001
+        return []
+    out: list[str] = []
+    for item in data.get("persistent-apps") or []:
+        raw = (((item or {}).get("tile-data") or {}).get("file-data") or {}).get("_CFURLString") or ""
+        if not raw:
+            continue
+        p = unquote(urlparse(raw).path).rstrip("/")
+        if p.endswith(".app") and os.path.exists(p):
+            out.append(os.path.basename(p)[:-4])
+    return out
 
 
 def installed_apps(dirs: tuple[str, ...] = APP_DIRS) -> list[str]:
@@ -29,11 +50,17 @@ def installed_apps(dirs: tuple[str, ...] = APP_DIRS) -> list[str]:
                     out.add(n[:-4])
         except OSError:
             continue
+    if dirs == APP_DIRS:
+        out.update(dock_apps())
     return sorted(out)
 
 
+def _split_camel(s: str) -> str:
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", s)
+
+
 def _clean(s: str) -> str:
-    return re.sub(r"[^a-z0-9 ]+", " ", s.lower()).strip()
+    return re.sub(r"[^a-z0-9 ]+", " ", _split_camel(s).lower()).strip()
 
 
 @lru_cache(maxsize=4096)
@@ -95,6 +122,9 @@ class PhoneticAppIndex:
             words = [w for w in full.split() if len(w) >= 3 and w not in _STOP]
             if len(words) > 1:
                 self.variants.extend((w, a) for w in words)
+                # Leading 2-word prefix (e.g. "SuperNicoPrivate" -> "super nico")
+                if len(words) >= 3:
+                    self.variants.append((" ".join(words[:2]), a))
         self.synonyms = {_clean(k): v for k, v in (synonyms or {}).items()}
         self.confusions = {_clean(k): v for k, v in (confusions or {}).items()}
 
@@ -142,5 +172,5 @@ class PhoneticAppIndex:
                 sc = max(sc, 0.7)
             if sc > best.get(app, 0.0):
                 best[app] = sc
-        ranked = [a for a, sc in sorted(best.items(), key=lambda kv: (-kv[1], len(kv[0]))) if sc >= 0.48]
+        ranked = [a for a, sc in sorted(best.items(), key=lambda kv: (-kv[1], len(kv[0]))) if sc >= 0.58]
         return ranked[:limit]

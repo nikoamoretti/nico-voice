@@ -675,6 +675,8 @@ class LiveSessionManager:
         if said:
             self._reply.append(said)
             self._answered, self._last_words = True, self.clock()
+            if not self.inflight and self._calls.empty():
+                await self._arm(False)              # finished acting and now speaking: user moving the mouse must not cut speech off
             self._ui("".join(self._reply).strip()[:400], "", "running", "SPEAKING")
         for part in (sc.model_turn.parts or []) if sc.model_turn else []:
             blob = part.inline_data
@@ -929,17 +931,22 @@ class LiveSessionManager:
         if self._exec is not None and not self._exec.done():
             self._exec.cancel()
             dropped.insert(0, self._current)
-        busy = bool(dropped) or self.inflight > 0 or self.interaction == "busy"
+        actuating = bool(dropped) or self.inflight > 0
+        busy = actuating or self.interaction == "busy"
         if busy:
             self._halted, self._answered, self._halted_at = True, True, self.clock()
-            self._last_error = "you took the mouse"
+            if actuating:
+                self._last_error = "you took the mouse"
+                self._did.append("takeover")
         self._armed = False
-        self._flush_playback()
-        self._spawn(self._after_takeover(dropped, busy))
+        if actuating:
+            self._flush_playback()
+        self._spawn(self._after_takeover(dropped, busy, silence=actuating))
 
-    async def _after_takeover(self, dropped: list[Any], busy: bool) -> None:
+    async def _after_takeover(self, dropped: list[Any], busy: bool, *, silence: bool = True) -> None:
         self._spawn(self._rpc("overlay.clear"))                   # no highlight lingers under the user's hand
-        await self._silence()
+        if silence:
+            await self._silence()
         if not busy:
             return
         if not await self._send_note(TAKEOVER_NOTE):

@@ -11,6 +11,20 @@ enum AppLauncher {
                 return URL(fileURLWithPath: d).appendingPathComponent(hit)
             }
         }
+        // Also find apps pinned on the Dock (e.g. local dev builds outside /Applications) or currently running.
+        if let hit = VocabularyBuilder.dockAppURLs().first(where: {
+            $0.deletingPathExtension().lastPathComponent.caseInsensitiveCompare(name) == .orderedSame
+        }) {
+            return hit
+        }
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+            guard let url = app.bundleURL, url.pathExtension.lowercased() == "app" else { continue }
+            let bundleName = url.deletingPathExtension().lastPathComponent
+            if bundleName.caseInsensitiveCompare(name) == .orderedSame
+                || (app.localizedName?.caseInsensitiveCompare(name) == .orderedSame) {
+                return url
+            }
+        }
         return nil
     }
 
