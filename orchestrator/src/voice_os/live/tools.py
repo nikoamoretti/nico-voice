@@ -24,7 +24,8 @@ APP_NAME = re.compile(r"^[\w .&+'\-]{1,60}$")
 ELEMENT_ID = re.compile(r"^e\d{1,4}$")
 
 # Tools that change what is on screen: a fresh frame follows them (if the pixels really changed).
-UI_MUTATING = {"open_app", "open_url", "close_tab", "switch_tab", "browser_nav", "ax_action", "click_text", "click_xy", "drag_xy", "scroll_xy", "type_text", "press_hotkey", "jxa_run"}
+UI_MUTATING = {"open_app", "open_url", "close_tab", "switch_tab", "browser_nav", "ax_action", "click_text", "click_xy", "drag_xy", "scroll_xy", "type_text", "press_hotkey", "jxa_run",
+               "run_desktop_task"}
 MAX_CONTROLS = 60
 LONG_OUTPUT = {"list_tabs": 4000, "read_page": 4000}      # web text the model asked to read: let it have all of it
 BROWSER_NAMES = ["chrome", "safari", "brave", "arc"]
@@ -94,6 +95,12 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     "label": {"type": "string"}, "color": {"type": "string", "enum": list(HIGHLIGHT_COLORS)},
                     "duration_s": {"type": "number"}},
      "required": ["x1", "y1", "x2", "y2"]},
+    {"name": "run_desktop_task", "description": "Delegate a complex multi-step UI workflow (3+ steps across forms, nested menus, filters, "
+     "settings, or dragging) to a dedicated desktop Computer Use agent that sees the screen and works step by step until done. "
+     "Do NOT use for simple 1-step open/click/scroll/tab actions.",
+     "properties": {"goal": {"type": "string", "description": "the whole task in the user's own words, with any values to enter"},
+                    "max_steps": {"type": "integer", "description": "most actions to take (default 12)"}},
+     "required": ["goal"]},
     {"name": "end_session", "description": "End this voice conversation. Call it when the user says goodbye, go to sleep or stop listening.",
      "properties": {}, "required": []},
 ]
@@ -138,6 +145,7 @@ class LiveToolRouter:
     geometry: DisplayGeometry | None = None
     phonetic: PhoneticAppIndex | None = None
     sleep: Any = asyncio.sleep
+    computer_use: Any = None                    # ComputerUseWorker for run_desktop_task (None: not offered)
 
     def set_geometry(self, g: DisplayGeometry | None) -> None:
         if g:
@@ -373,6 +381,16 @@ async def execute_tool(router: LiveToolRouter, task: Any, name: str, args: dict[
         return await router.list_controls(task)
     if name == "highlight_screen":
         return await router.highlight(args)
+    if name == "run_desktop_task":
+        if router.computer_use is None:
+            return ToolResult(False, error="desktop tasks are not available here")
+        try:
+            return await router.computer_use.run(task, args.get("goal"), args.get("max_steps"),
+                                                 should_stop=getattr(task, "should_stop", None))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001  the worker reports its own failures; this is the last guard
+            return ToolResult(False, error=f"{type(e).__name__}: {e}"[:300], mutated=True)
     if name == "wait_ms":
         try:
             ms = int(float(args.get("ms", WAIT_DEFAULT_MS)))

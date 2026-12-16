@@ -625,6 +625,10 @@ class LiveSessionManager:
             if (not self.model_hears_answers and self._exec is not None and self._current is not None
                     and self._current.id in self._cancelled and self._asking()):
                 self._exec.cancel()
+            # a desktop task talked over stops now, not after its next action (the question rule above still holds)
+            elif (self._exec is not None and self._current is not None and self._current.id in self._cancelled
+                    and self._current.name == "run_desktop_task" and not self._asking()):
+                self._exec.cancel()
         sc = getattr(msg, "server_content", None)
         if sc is not None:
             await self._on_content(sc)
@@ -871,6 +875,9 @@ class LiveSessionManager:
             self._absorb(self.task)
             self._inherit(task)                             # an earlier call may have read something since it was queued
             task.dropped = lambda: fc.id in self._cancelled
+            # a long call (run_desktop_task) looks at this before every model turn and every action
+            task.should_stop = lambda: bool(self._halted or self.orch.paused or fc.id in self._cancelled
+                                            or (task.source != "typed" and not self.active))
             self._exec = asyncio.ensure_future(execute_tool(self.router, task, fc.name, dict(fc.args or {}), fc.id or fc.name))
             try:
                 await asyncio.wait({self._exec})

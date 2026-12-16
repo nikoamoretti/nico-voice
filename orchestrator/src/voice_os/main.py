@@ -717,6 +717,7 @@ class TaskRun:
     confirmations: int = 0
     source: str = "voice"
     dropped: Callable[[], bool] | None = None      # true once the user has talked over the call being run
+    should_stop: Callable[[], bool] | None = None  # true once a long call (run_desktop_task) must stop: takeover, pause, end
 
     def __post_init__(self) -> None:
         self.ctx = TaskContext(self.id, self.utterance)
@@ -748,11 +749,15 @@ def build_live(orch: Orchestrator, cfg: Config, connector: Any = None, **manager
     from .brain.phonetic import installed_apps
     from .live.gemini_live_client import GeminiLiveClient, LiveSettings
     from .live.session_manager import LiveSessionManager
+    from .live.computer_use_worker import ComputerUseSettings, ComputerUseWorker
     from .live.tools import LiveToolRouter
     settings = LiveSettings.from_config(cfg.models)
     client = GeminiLiveClient(settings, connector=connector, offline=cfg.offline_only)
     apps = installed_apps()
     router = LiveToolRouter(orch, apps=apps, phonetic=orch.tier0.phonetic)
+    cu = ComputerUseSettings.from_config(cfg.models)
+    if cu.enabled and not cfg.offline_only:
+        router.computer_use = ComputerUseWorker(cu, orch, orch.daemon, router)
     # the recogniser takes a limited word list: the apps people actually say first, then user-installed, then system ones
     user_apps = installed_apps(("/Applications", os.path.expanduser("~/Applications")))
     vocab = list(dict.fromkeys([*cfg.allowed_apps, *user_apps, *(s.title() for s in orch.tier0.sites), *apps]))

@@ -86,6 +86,19 @@ live:
   api_version: "v1beta"             # verified 2026-12-15: v1 (SDK default) gives HTTP 404 for Live; v1beta connects
   key_envs: ["GEMINI_LIVE_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"]
 
+computer_use:
+  # run_desktop_task: a multi-step desktop worker (Gemini Computer Use, Interactions API). Every action it emits is a gated
+  # Step through Orchestrator.run_step: PolicyGate, Confirmer, takeover and kill switch, exactly like a live tool call.
+  enabled: true
+  model: "gemini-4-hydrogen"        # override with VOICE_OS_CU_MODEL
+  api_version: null                 # null = SDK default; set "v1beta" if required by account
+  default_max_steps: 12
+  hard_max_steps: 20
+  timeout_seconds: 90
+  frame_max_width: 1280
+  jpeg_quality: 75
+  post_step_settle_ms: 450
+
 memory_budget_mb:
   total_active: 1536
   total_peak: 2048

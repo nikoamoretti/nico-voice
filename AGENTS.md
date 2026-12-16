@@ -96,4 +96,11 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - "Done" needs proof: the step the user asked for must have worked, not just the last call. A tool call the user talked over (barge-in, cancellation, takeover) never starts. A request with a refusal or failure in it is never shown as done.
 - An unlabelled click asks first when the user's own words are a delete/send/pay kind of sentence.
 - `evals/live_e2e.py close` replays closing tabs with a pretend Chrome.
+- `run_desktop_task` (`live/computer_use_worker.py`) hands a multi-step goal to Gemini Computer Use (`computer_use.model`,
+  Interactions API). Each action it returns becomes a hid Step with the host's own front app, window title, label under the
+  point and focused button, and runs through `Orchestrator.run_step`; the worker never calls `hid.*` itself. The model's
+  `safety_decision` only adds checks ("blocked" ends the task; "require_confirmation" asks once, the gate's question when it
+  would ask anyway). A denial, decline, takeover, pause or talk-over ends the whole task: the model never retries around it.
+  Function results must carry PNG (the API refuses JPEG there; the first screenshot may be JPEG). Measured 16 Dec 2026:
+  gemini-4-hydrogen filled a two-field form and pressed Subscribe in 5 actions, and the gate asked before Subscribe.
 - `key run GEMINI_LIVE_API_KEY -- uv run python ../evals/skydive_e2e.py` (real model, real daemon, real screen; dry by default, `--live-safe` for harmless real actions) must pass after any change to the conversation, the tools or the gate.
