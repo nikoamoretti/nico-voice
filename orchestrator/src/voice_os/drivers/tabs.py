@@ -18,11 +18,17 @@ from ..safety.spoken_site import ARTICLES, names_host, words_of
 SAID_AS = {"chrome": "Google Chrome", "safari": "Safari", "brave": "Brave Browser", "arc": "Arc"}
 # Application() throws for a browser that is not installed; running() first, so a closed one is never launched
 HEAD_JS = '(function(){var c;try{c=Application("%s")}catch(e){return "null"}if(!c.running())return "null";'
-CHROMIUM_JS = ('return JSON.stringify(c.windows().map(function(w){var a=w.activeTab.id();'
-               'return w.tabs().map(function(t){return {w:w.id(),t:t.id(),title:t.title(),url:t.url(),active:t.id()===a}})}))})()')
-SAFARI_JS = ('return JSON.stringify(c.windows().map(function(w){try{var a=w.currentTab().index();'       # its settings window has no tabs
-             'return w.tabs().map(function(t){return {w:w.id(),t:t.index(),title:t.name(),url:t.url()||"",active:t.index()===a}})}'
-             'catch(e){return []}}))})()')
+# One request per window and column: asking tab by tab took 3.3 s for 73 tabs, and closing reads them twice. A tab closed
+# or dragged between two columns would put a title beside another tab's id, so the first column is read again to see.
+CHROMIUM_JS = ('return JSON.stringify(c.windows().map(function(w){var a=w.activeTab.id(),i=w.id(),d,n,u;'
+               'for(var r=0;;r++){d=w.tabs.id();n=w.tabs.title();u=w.tabs.url();'
+               'if(JSON.stringify(d)===JSON.stringify(w.tabs.id()))break;if(r===2)throw new Error("the tabs kept moving")}'
+               'return d.map(function(t,k){return {w:i,t:t,title:n[k],url:u[k],active:t===a}})}))})()')
+SAFARI_JS = ('return JSON.stringify(c.windows().map(function(w){var a,i,n,u;'
+             'try{a=w.currentTab().index();i=w.id()}catch(e){return []}'            # its settings window has no tabs
+             'for(var r=0;;r++){u=w.tabs.url();n=w.tabs.name();'
+             'if(JSON.stringify(u)===JSON.stringify(w.tabs.url()))break;if(r===2)throw new Error("the tabs kept moving")}'
+             'return u.map(function(x,k){return {w:i,t:k+1,title:n[k],url:x||"",active:k+1===a}})}))})()')
 NOT_NAMES = {"tab", "tabs", "page", "website", "site", "window", "this", "that", "it", "current", "one", "please", "chrome", "browser"}
 
 

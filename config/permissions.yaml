@@ -38,9 +38,9 @@ feature_flags:
   enable_deepgram: true              # Only used when DEEPGRAM_API_KEY is set.
   speculative_prefetch: true         # Pre-EOU prefetch, read-only Tier-0 calls only.
   offline_only: false                # true = never touch the network.
-  enable_live_tier: true             # on-demand gemini-4-live visual fallback (push-to-talk). Needs GEMINI_API_KEY; connects lazily.
-  enable_hid_actuation: true         # CGEvent click/drag/scroll/type from the visual tier; every call is gated and app-checked.
-  enable_screen_capture: true        # single-frame ScreenCaptureKit grabs (1280 px, JPEG) for the visual tier only.
+  enable_live_tier: true             # the gemini-4-live conversation (Skydive). false: the offline loop. Connects only when started.
+  enable_hid_actuation: true         # CGEvent click/drag/scroll/type from the conversation; every call is gated and app-checked.
+  enable_screen_capture: true        # single-frame ScreenCaptureKit grabs (1280 px, JPEG), sent only in a conversation.
 
 allowed_apps:
   - Finder

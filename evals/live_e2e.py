@@ -78,6 +78,8 @@ class Rig:
 
         async def call(method, timeout=10.0, **kw):
             if method == "speech.start": kw["mic"] = False
+            if method == "system.status":           # nothing here looks at the screen: a locked Mac is no reason to stop
+                return {**await real(method, timeout=timeout, **kw), "screen_locked": False}
             if method == "screen.capture_frame":
                 f = browser_frame() if SCENE["front"] == "Google Chrome" else dict(frame)
                 if kw.get("only_if_changed") and f["frame_hash"] == seen[0]:
@@ -226,8 +228,9 @@ async def conversation(r: Rig, lines):
         sc = m.server_content
         if sc and sc.output_transcription and sc.output_transcription.text:
             replies.append(sc.output_transcription.text)
-        if sc and str(getattr(sc.interaction_status, "name", "")) == "IDLE":
-            ends.append(time.time())
+        status = str(getattr(sc.interaction_status, "name", "") or "") if sc else ""
+        if sc and (status == "IDLE" or (not status.strip("_") or status.endswith("UNSPECIFIED")) and sc.turn_complete):
+            ends.append(time.time())                # MINIMAL thinking sends no status: turn_complete ends the request
         if "-v" in sys.argv and (m.tool_call or m.go_away or m.tool_call_cancellation or (sc and (sc.input_transcription or sc.turn_complete or sc.interrupted))):
             print("      <-", "TOOL " + str([(f.name, f.args) for f in m.tool_call.function_calls]) if m.tool_call else "",
                   f"in={sc.input_transcription.text!r}" if sc and sc.input_transcription else "", "INTERRUPTED" if sc and sc.interrupted else "",

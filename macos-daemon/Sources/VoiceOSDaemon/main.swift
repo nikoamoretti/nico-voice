@@ -482,6 +482,7 @@ final class Daemon {
                 "paused": gate.paused, "pending_actions": executor.pending,
                 "kill_switch_installed": kill.isInstalled, "ax_trusted": AXTreeBridge.isTrusted(),
                 "display_awake": ScreenCapture.displayAwake, "screen_recording": CGPreflightScreenCaptureAccess(), "mic": AudioPipeline.micStatus(),
+                "screen_locked": (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false,
                 "audio_running": audio.isRunning, "hud_visible": hud.visible, "hud_badge": hud.badge,
                 "ptt_installed": ptt.isInstalled, "ptt_hotkey": ptt.keyName, "speech_running": await speech?.isRunning ?? false,
                 "private_skylight": perms.privateSkylight,

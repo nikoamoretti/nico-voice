@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import re
 import time
 import uuid
 from collections import deque
@@ -43,8 +44,18 @@ ANSWER_SILENCE_S = 1.2                  # and it is judged only once nothing mor
 WAITING = "not run: waiting for the user's answer to the confirmation on screen; do not call anything until they answer"
 GOODBYES = {" ".join(normalize(p)) for p in ("goodbye", "good bye", "bye bye", "goodbye skydive", "goodbye gemini",
                                              "go to sleep", "stop listening")}
+STOPPED = "not run: the user said stop; do nothing more until they ask for something else"
+STOP_CLAUSES = {" ".join(normalize(p)) for p in ("stop", "stop it", "stop that", "stop everything", "stop stop", "cancel", "cancel it",
+                                                 "cancel that", "never mind", "nevermind", "don't do that", "don't do it")}
+SOFTENERS = {" ".join(normalize(p)) for p in ("no", "nope", "wait", "hold on", "okay", "ok")}
+
+
+def bare_stop(said: str) -> bool:
+    """"No, stop, don't delete anything" asks for nothing. "No, open Notes instead" and "stop the music" do."""
+    clauses = [c for c in (" ".join(normalize(x)) for x in re.split(r"[.,;!?]+", said)) if c]
+    return any(c in STOP_CLAUSES for c in clauses) and all(c in STOP_CLAUSES or c in SOFTENERS or c.split()[0] == "dont" for c in clauses)
 ENDED = {"quiet": "nothing said for a while", "inactive": "no microphone audio", "max_age": "it had been open for a long time",
-         "connection_lost": "lost the connection to Gemini"}
+         "locked": "the screen was locked", "connection_lost": "lost the connection to Gemini"}
 
 
 @dataclass
@@ -123,6 +134,10 @@ class LiveSessionManager:
         # True only when no recogniser on this Mac can hear the answer to a question: then the conversation's transcript may
         self.model_hears_answers = False
         self._answer, self._answer_at, self._answer_to, self._answering = "", 0.0, 0, False
+        self._unspent = False                   # words the model has neither answered nor acted on
+        self._cut_short = False                 # those words interrupted it: the end of that turn is not the end of theirs
+        self._cut_off = self._cut_heard = False         # speech cancelled pending actions; the words have arrived
+        self._stopped = False                   # and they only said stop: nothing more runs for them
         if getattr(orch, "confirmer", None) is not None:
             orch.confirmer.clock = clock
         self._reset_turn()
@@ -355,6 +370,8 @@ class LiveSessionManager:
         self.gate.reset()
         self.task, self.interaction, self._halted, self._finish_due = None, "idle", False, False
         self._words_closed, self._ledger, self._unsent, self._unsent_note = False, None, [], False
+        self._unspent = self._cut_short = False
+        self._cut_off = self._cut_heard = self._stopped = False
         self._reset_turn()
         previous = self._teardown
         done = self._teardown = asyncio.get_running_loop().create_future()
@@ -397,8 +414,17 @@ class LiveSessionManager:
     async def close(self, reason: str = "manual") -> None:
         await self.stop_session(reason, quiet=True)
 
+    async def _screen_locked(self) -> bool:
+        try:
+            return bool((await self.daemon.call("system.status", timeout=3)).get("screen_locked"))
+        except Exception:  # noqa: BLE001  unknown is not locked: the other limits still apply
+            return False
+
     async def tick(self) -> None:
-        """One watchdog look: a session nobody is using costs money and keeps the microphone open."""
+        """One watchdog look: a session behind a locked screen or with nobody using it is not left listening."""
+        if self.active and self.daemon and await self._screen_locked():
+            await self.stop_session("locked")
+            return
         if not self.active or self.inflight or self._asking():
             return
         now = self.clock()
@@ -548,9 +574,14 @@ class LiveSessionManager:
         cancelled = getattr(msg, "tool_call_cancellation", None)
         if cancelled is not None and cancelled.ids:
             self._cancelled.update(cancelled.ids)
-            for item in self._drain(self._calls):
+            queued = self._drain(self._calls)
+            for item in queued:
                 if item[0].id not in self._cancelled:
                     self._calls.put_nowait(item)
+            if any(item[0].id in self._cancelled for item in queued) or (self._current is not None and self._current.id in self._cancelled):
+                self._cut_off, self._cut_heard = True, False
+                if self._unspent and self.task is not None and bare_stop(self.task.utterance):    # the words came first
+                    self._cut_heard = self._stopped = True
             # still waiting for a "confirm" means it has not happened: take the question down with it
             # (when the server is also the only ear, the speech that answers is what made it cancel: the question stays)
             if (not self.model_hears_answers and self._exec is not None and self._current is not None
@@ -563,6 +594,7 @@ class LiveSessionManager:
         if tc is not None and tc.function_calls:
             if self.task is None or self._words_closed:     # its own words, if any, are still on the way
                 self._new_task()
+            self._unspent = self._cut_short = False
             self.interaction, self._answered, self._last_words = "busy", True, self.clock()
             waiting = self._asking()                        # the model must not pile up retries behind the question
             for fc in tc.function_calls:
@@ -570,6 +602,8 @@ class LiveSessionManager:
                 self._turn_calls += 1
                 if waiting:
                     self._spawn(self._respond(fc, {"ok": False, "error": WAITING}))
+                elif self._stopped and fc.name != "end_session":
+                    self._spawn(self._respond(fc, {"ok": False, "error": STOPPED}))
                 else:
                     self._calls.put_nowait((fc, self.task))
 
@@ -577,7 +611,11 @@ class LiveSessionManager:
         if getattr(sc, "interrupted", None):    # the user talked over it: quiet now, and what had not started never does
             self._drain(self._calls)
             await self._silence()
-            self._reply, self._answered, self._words_closed = [], True, True
+            self._reply = []
+            if self._unspent:                   # the words that cut it off are a request still to be acted on
+                self._cut_short = True
+            else:
+                self._answered = self._words_closed = True
             self._ui("Listening…", "", "info")
         heard = sc.input_transcription.text if sc.input_transcription else None
         if heard:
@@ -585,6 +623,8 @@ class LiveSessionManager:
         said = sc.output_transcription.text if sc.output_transcription else None
         if said or (sc.model_turn and sc.model_turn.parts):
             self.interaction = "busy"       # the status only comes with turn_complete, well after the first words
+            if not sc.interrupted:
+                self._unspent = self._cut_short = False
         if said:
             self._reply.append(said)
             self._answered, self._last_words = True, self.clock()
@@ -603,6 +643,11 @@ class LiveSessionManager:
         if name in ("IN_PROGRESS", "REQUIRES_ACTION"):
             self.interaction = "busy"
         elif name == "IDLE" or (not name.strip("_") or name.endswith("UNSPECIFIED")) and sc.turn_complete:
+            if self._cut_short and sc.turn_complete:        # the end of the reply that was talked over
+                self._cut_short, self.interaction = False, "idle"
+                if not self.inflight:
+                    await self._arm(False)
+                return
             await self._idle()
 
     def _heard_answer(self, text: str) -> None:
@@ -643,7 +688,9 @@ class LiveSessionManager:
         said = "".join(self._utter).strip()
         self.task.utterance = self.task.ctx.utterance = said    # the user's own words: what the gate treats as trusted
         self._heard_at = self._last_words = now
-        self._words_closed = False
+        self._words_closed, self._unspent = False, True
+        self._stopped = self._cut_off and bare_stop(said)
+        self._cut_heard = self._cut_heard or self._cut_off
         if not stale:
             self._answered, self._halted = False, False
         self._ui(f"“{said[:60]}”", "", "running")
@@ -680,6 +727,9 @@ class LiveSessionManager:
 
     async def _idle(self) -> None:
         self.interaction, self._answered, self._words_closed = "idle", True, True
+        self._unspent = False
+        if self._cut_heard:                             # the turn that answered those words is over
+            self._cut_off = self._cut_heard = self._stopped = False
         if self.active and self.task is not None and " ".join(normalize(self.task.utterance)) in GOODBYES:
             self._spawn(self.stop_session("goodbye"))       # spawned: stopping cancels the loop that is running this
             return
@@ -780,6 +830,7 @@ class LiveSessionManager:
             self._ui(fc.name.replace("_", " "), "", "running", "ACTING")
             self._absorb(self.task)
             self._inherit(task)                             # an earlier call may have read something since it was queued
+            task.dropped = lambda: fc.id in self._cancelled
             self._exec = asyncio.ensure_future(execute_tool(self.router, task, fc.name, dict(fc.args or {}), fc.id or fc.name))
             try:
                 await asyncio.wait({self._exec})
@@ -790,6 +841,8 @@ class LiveSessionManager:
             if self._exec.cancelled():                  # the user took the mouse; that handler has answered
                 return
             res = self._exec.result()
+            if not res.ok and fc.id in self._cancelled:
+                return                                      # talked over before it started: not a failure of anything
             self._absorb(task)
             self._inherit(self.task)
             line = f"{fc.name}({_brief(fc.args)})"

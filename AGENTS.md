@@ -1,7 +1,8 @@
 # voice-os: architecture and operating spec
 
-A local-first, voice-driven Hybrid OS Orchestrator for macOS on Apple Silicon (M2, 16 GB).
-It compiles spoken intent into a few deterministic calls. It is not a screenshot-and-click loop.
+A voice assistant for macOS on Apple Silicon (M2, 16 GB). The default mode, Skydive, is one `gemini-4-live` conversation that
+hears, talks, watches the screen and works the Mac through gated tools. The offline mode compiles spoken commands on the device
+into a few deterministic calls. The sections on tiers and speed below describe that offline and typed pipeline.
 
 ## Why it is fast
 1. **Abstraction compression**: 15 to 100 GUI clicks become 1 to 4 CLI, API, JXA, LSP, Accessibility (DMI) or extension-free CDP calls.
@@ -15,7 +16,7 @@ It compiles spoken intent into a few deterministic calls. It is not a screenshot
 | VAD (Silero ONNX) + EOU | 140 MB |
 | Streaming ASR (sherpa-onnx offline, or Deepgram Nova-3 when `DEEPGRAM_API_KEY` is set) | 260 MB |
 | Tier-1 `llama-server` (Qwen3-0.6B or 1.7B, Q4_K_M, Metal) | 1.1 GB |
-Never load a 4B+ model or a local VLM. Tier-1 prompts are capped at 2,048 tokens: a locked static prefix (KV reuse) plus an active-window AX delta of at most 150 elements. If unplugged and battery is under 10%, Tier-1 skips Metal and goes to Tier-0 rules or the regional cloud API.
+Skydive runs only the daemon and the orchestrator: about 100 to 120 MB resident together when last measured (16 Dec 2026) by `evals/skydive_e2e.py` in its dry mode, so without the audio engine (under 400 MB is the check). Never load a 4B+ model or a local VLM. Tier-1 prompts are capped at 2,048 tokens: a locked static prefix (KV reuse) plus an active-window AX delta of at most 150 elements. If unplugged and battery is under 10%, Tier-1 skips Metal and goes to Tier-0 rules or the regional cloud API.
 
 ## Tiers
 - **Tier 0**: `config/aliases.yaml`, trie plus fuzzy match, compiled DAGs.
@@ -30,7 +31,7 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 1. Sign `macos-daemon` with the persistent `VoiceOSDevCert`, never ad-hoc (`--sign -`), so TCC grants survive rebuilds.
 2. Chromium and Electron: set `AXManualAccessibility = true` per PID, re-applied when the PID changes. Never touch `AXEnhancedUserInterface`.
 3. OCR uses the macOS 15+ `RecognizeTextRequest`, not `VNRecognizeTextRequest`.
-4. Silent by default. Earcons (`ack`, `exec`, `done`, `error`, `confirm`) plus the HUD. TTS only for disambiguation or Tier-2 confirmation, ducked on VAD speech onset.
+4. Silent outside a conversation. Earcons (`ack`, `exec`, `done`, `error`, `confirm`) plus the HUD; a Skydive conversation talks. TTS in the offline pipeline is only for disambiguation or confirmation, ducked on VAD speech onset.
 5. Pre-EOU speculation is read-only Tier-0 prefetch. A mutating call never runs before confirmed end of utterance.
 
 ## Security (enforced in host code, outside any LLM)
@@ -56,7 +57,19 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - While it runs the local recogniser gives up the mic. While a question is on screen the model is muted and the mic goes to the local recogniser (when one is running) only, so a model can never answer its own confirmation. Keep both.
 - `session.toggle` (double-tap Right Option, or ⌃⌥Space, which is only taken over while something subscribes) is sent to the orchestrator; hold-to-talk stays on until `speech.configure {hold_to_talk: false}`, which both run modes send.
 - `live/session_manager.py` owns the conversation: `session.toggle` starts and stops it, mic chunks are queued for at most one second, playback and HUD never block the receive loop, and nothing is drawn while a question is on screen (any other HUD update disarms it).
-- gemini-4-live, as measured (15 Dec 2026): `interaction_status` arrives only with `turn_complete`; speech over a pending tool sends `tool_call_cancellation` without `interrupted`; a `realtime_input` text makes it speak, `send_client_content(turn_complete=False)` does not; its call ids are longer than a step id may be.
+- `thinking_level: MINIMAL` (16 Dec 2026): at LOW the first tool call came about 3 s after the user stopped talking, at MINIMAL
+  about 0.8 s, with the same commands understood. Tools are then BLOCKING: no `interaction_status` is ever sent (a
+  `turn_complete` without one ends the request, once, after all its calls), and speech over a running tool brings
+  `tool_call_cancellation` and `interrupted`, so only the call already in flight completes.
+- Speech arrives at about the speed it is played, so there is little buffered to cut off; `interrupted` follows the user's
+  first words by about 0.2 s.
+- Words that have neither been answered nor acted on survive an `interrupted`, and a call talked over while it is being
+  prepared never starts. Measured order: cancellation and `interrupted` first, the transcript after the user stops.
+- When speech cancels pending actions and the words are only "stop" or "never mind", no tool call runs for that turn (host
+  code, `bare_stop`): told to stop, the model sometimes called all the cancelled ones again.
+- A locked screen ends the conversation (`system.status.screen_locked`, looked at once a second): an open microphone behind the
+  lock would still run commands and open addresses.
+- gemini-4-live, as measured at LOW (15 Dec 2026): `interaction_status` arrives only with `turn_complete`; speech over a pending tool sends `tool_call_cancellation` without `interrupted`; a `realtime_input` text makes it speak, `send_client_content(turn_complete=False)` does not; its call ids are longer than a step id may be.
 - Keep these (each was a real defect in review): taint from pages and files lasts the whole conversation; the kill switch calls `live.halt()` before anything that yields; no code path draws on the HUD while `confirmer.pending`; a new session waits for the old one's teardown; a tool call after IDLE or a barge-in never borrows the previous sentence's words.
 - Echo cancellation holds (none of a played clip came back through the mic); speech or TV in the room does come through and is acted on.
 
@@ -78,7 +91,8 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - A web site the user names out loud opens without a question (`safety/spoken_site.py` compares the address with the transcript, in host code). In strict mode a plain home page nobody named is asked and an address that could carry screen data is refused; in interactive mode any http(s) address opens. `allowed_domains` is for the background browser and searches, not for this.
 - While a question is on screen, only "confirm"/Return accepts and only "cancel"/"no"/"stop" drops it. Talk in the room does neither.
 - A conversation does not hold tools back for the transcript. In real runs the words arrive first; when they do not, the check that asks before an unlabelled delete/send/pay click has nothing to read.
-- Tabs are closed by `drivers/tabs.py` (Chrome scripting): by name in any window, then checked. Pressing a tab only selects it. Titles and addresses are not given to a model or logged.
+- Tabs are closed by `drivers/tabs.py` (Chrome scripting): by name in any window, then checked. Pressing a tab only selects it. Titles and addresses are not given to a model or logged. Read them per window in bulk, never tab by tab (3.3 s for 73 tabs, against 0.3 s).
 - "Done" needs proof: the step the user asked for must have worked, not just the last call. A tool call the user talked over (barge-in, cancellation, takeover) never starts. A request with a refusal or failure in it is never shown as done.
 - An unlabelled click asks first when the user's own words are a delete/send/pay kind of sentence.
 - `evals/live_e2e.py close` replays closing tabs with a pretend Chrome.
+- `key run GEMINI_LIVE_API_KEY -- uv run python ../evals/skydive_e2e.py` (real model, real daemon, real screen; dry by default, `--live-safe` for harmless real actions) must pass after any change to the conversation, the tools or the gate.

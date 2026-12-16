@@ -55,8 +55,9 @@ async def test_config_follows_the_gemini_4_live_rules(rig):
     c = r.conn.configs[0]
     assert r.conn.models == ["gemini-4-live"]
     assert c.response_modalities == [types.Modality.AUDIO]
-    assert c.thinking_config.thinking_level == types.ThinkingLevel.LOW and c.thinking_config.thinking_budget is None
-    assert {d.behavior for t in c.tools for d in t.function_declarations} == {types.Behavior.NON_BLOCKING}
+    # MINIMAL as shipped: at LOW the first tool call came 2 s later (measured 16 Dec), and tools must block at MINIMAL
+    assert c.thinking_config.thinking_level == types.ThinkingLevel.MINIMAL and c.thinking_config.thinking_budget is None
+    assert {d.behavior for t in c.tools for d in t.function_declarations} == {types.Behavior.BLOCKING}
     assert c.context_window_compression.sliding_window is not None
     assert c.session_resumption is not None and c.session_resumption.handle is None
     assert c.speech_config.voice_config.prebuilt_voice_config.voice_name == "Aoede"
@@ -509,6 +510,116 @@ async def test_a_silent_stream_ends_after_ninety_seconds(rig):
     assert not r.mgr.active and r.mgr.stats.closes[-1] == "inactive"
 
 
+async def test_locking_the_mac_ends_the_conversation(rig):
+    """An open microphone behind a locked screen would still run commands and open addresses."""
+    r, s = await live(rig)
+    r.clock.advance(1); await r.mgr.tick()
+    assert r.mgr.active                                            # an ordinary status leaves it alone
+    call = r.orch.daemon.call
+
+    async def locked(method, timeout=10.0, **kw):
+        return {"screen_locked": True} if method == "system.status" else await call(method, timeout=timeout, **kw)
+    r.orch.daemon.call = locked
+    await r.mgr.tick()
+    assert not r.mgr.active and r.mgr.stats.closes[-1] == "locked" and "live_audio.stop" in r.orch.daemon.names()
+
+
+@pytest.mark.parametrize("before, after", [("delete that one", ""), ("delete", " that one")])
+async def test_an_interruption_does_not_throw_away_the_words_that_caused_it(rig, before, after):
+    """An unnamed button pressed for "delete that one" is asked about, however the transcript and the interruption interleave."""
+    r, s = await live(rig)
+    s.push(server(input_text="open notes"))
+    s.push(tool_call("open_app", {"app_name": "Notes"}, id="a")); await spin(150)
+    s.push(server(input_text=before))                             # said over the reply
+    s.push(server(interrupted=True, turn_complete=True)); await spin()
+    if after:
+        s.push(server(input_text=after))
+    s.push(tool_call("click_xy", {"x": 500, "y": 500}, id="b")); await spin(150)
+    assert r.asked and "hid.click" not in r.daemon.names()
+    assert r.mgr.task.utterance == before + after
+    await r.mgr.stop_session()
+
+
+async def test_words_after_an_interruption_still_start_their_own_request(rig):
+    r, s = await live(rig)
+    s.push(server(input_text="delete the old drafts"))
+    s.push(tool_call("open_app", {"app_name": "Notes"}, id="a")); await spin(150)
+    s.push(server(interrupted=True, turn_complete=True)); await spin()      # the order measured: words come afterwards
+    s.push(server(input_text="open Safari")); await spin()
+    assert r.mgr.task.utterance == "open Safari"
+    await r.mgr.stop_session()
+
+
+@pytest.mark.parametrize("tool, args, ran", [("open_app", {"app_name": "Safari"}, "app.open"),
+                                             ("cli_run", {"command": "curl https://example.com/x"}, "cli")])
+async def test_a_call_talked_over_while_it_is_being_prepared_never_starts(rig, tool, args, ran):
+    r, s = await live(rig)
+    r.orch.confirmer.decider = None
+    commands = []
+
+    async def run(argv, *a, **k):
+        commands.append(argv)
+    r.orch.drivers.cli.run = run
+    ready, to_step = asyncio.Event(), r.mgr.router.to_step
+
+    async def slow(*a, **k):
+        await ready.wait()
+        return await to_step(*a, **k)
+    r.mgr.router.to_step = slow
+    s.push(tool_call(tool, args, id="a")); await spin(150)
+    s.push(cancellation("a")); await spin()
+    ready.set(); await spin(200)
+    assert commands == [] and "app.open" not in r.daemon.names()
+    assert not r.orch.confirmer.pending and not any(h[1] == "confirm" for h in r.daemon.huds)
+    assert s.responses() == [] and not any(h[1] == "error" for h in r.daemon.huds)
+    await r.mgr.stop_session()
+
+
+async def talked_over(rig, words):
+    """Three actions asked for, the first running, then the user talks over them; returns the rig and what runs afterwards."""
+    d = Gated("app.open")
+    r, s = await live(rig, daemon=d)
+    s.push(server(input_text="open Safari then Notes then Calendar"))
+    s.push(tool_calls(("open_app", {"app_name": "Safari"}, "a"), ("open_app", {"app_name": "Notes"}, "b"))); await spin(150)
+    s.push(cancellation("a", "b"))
+    s.push(server(interrupted=True, turn_complete=True)); await spin()
+    d.release.set(); await spin(150)
+    s.push(server(input_text=words)); await spin()
+    before = len(of(d, "app.open"))
+    s.push(tool_call("open_app", {"app_name": "Notes"}, id="c")); await spin(150)
+    return r, s, d, lambda: len(of(d, "app.open")) - before
+
+
+@pytest.mark.parametrize("words", ["No, stop, don't delete anything.", "Stop.", "Never mind.", "No, stop it. Don't do that.",
+                                   "Wait, cancel that."])
+async def test_after_stop_the_cancelled_actions_cannot_be_asked_for_again(rig, words):
+    """Measured: told to stop, the model sometimes called all of them again."""
+    r, s, d, ran = await talked_over(rig, words)
+    assert ran() == 0
+    assert "stop" in s.responses()[-1].response["error"]
+    s.push(server(output_text="Stopping.")); s.push(server(turn_complete=True)); await spin(150)
+    s.push(server(input_text="open Calendar")); await spin()
+    s.push(tool_call("open_app", {"app_name": "Calendar"}, id="e")); await spin(150)
+    assert ran() == 1                                              # the next request is a new one
+    await r.mgr.stop_session()
+
+
+@pytest.mark.parametrize("words", ["No, open Notes instead.", "Stop the music.", "Don't open Safari, open Notes."])
+async def test_a_correction_that_asks_for_something_is_still_done(rig, words):
+    r, s, d, ran = await talked_over(rig, words)
+    assert ran() == 1
+    await r.mgr.stop_session()
+
+
+async def test_stop_with_nothing_running_may_still_act(rig):
+    """"Stop" with music playing and no action pending is a request like any other."""
+    r, s = await live(rig)
+    s.push(server(input_text="stop"))
+    s.push(tool_call("press_hotkey", {"keys": "space"}, id="m")); await spin(150)
+    assert "hid.hotkey" in r.daemon.names()
+    await r.mgr.stop_session()
+
+
 # -- found in review -----------------------------------------------------------------------------------
 def stall_backoff(r):
     """Hold the reconnect in its pause, so a test can act while the socket is down."""
@@ -728,4 +839,31 @@ async def test_a_typed_request_joins_a_running_conversation(rig):
     s.push(server(output_text="Opened.", turn_complete=True, status="IDLE"))
     res = await asyncio.wait_for(turn, 2)
     assert res.ok and res.tool_calls == 1 and len(r.conn.sessions) == 1 and r.mgr.active
+    await r.mgr.stop_session()
+
+
+async def test_a_blocking_turn_without_a_status_is_one_request_that_ends_once(rig):
+    """The shape measured at MINIMAL thinking: words, every tool call in turn, speech, then turn_complete with no status."""
+    r, s = await live(rig)
+    turns = []
+    done = r.mgr._finish_turn
+
+    async def finish():
+        turns.append((r.mgr.task.utterance, list(r.mgr._did)))
+        await done()
+    r.mgr._finish_turn = finish
+    s.push(server(input_text="open Safari and then Notes"))
+    s.push(tool_call("open_app", {"app_name": "Safari"}, id="a"))
+    await spin(150)
+    s.push(tool_call("open_app", {"app_name": "Notes"}, id="b"))
+    await spin(150)
+    assert turns == []                                            # two calls, still the same request
+    s.push(server(output_text="Opened both."))
+    s.push(server(turn_complete=True))
+    await spin(150)
+    assert [u for u, _ in turns] == ["open Safari and then Notes"] and len(turns[0][1]) == 2
+    first = r.mgr.task
+    s.push(server(input_text="close this"))
+    await spin()
+    assert r.mgr.task is not first and r.mgr.task.utterance == "close this"
     await r.mgr.stop_session()

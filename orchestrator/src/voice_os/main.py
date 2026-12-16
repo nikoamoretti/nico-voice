@@ -280,7 +280,9 @@ class Orchestrator:
                 self.snapshots.snapshot(task.id, paths)
             except SnapshotTooLarge as e:
                 decision = Decision(Verdict.CONFIRM, 2, decision.reasons + [str(e)], diff=decision.diff or self.gate.describe(action))
+        confirmed = False
         if decision.verdict == Verdict.CONFIRM:
+            self._still_wanted(task)                    # no question for something already talked over
             approved_snapshot = sorted(set(decision.snapshot_paths))
             task.confirmations += 1
             if not await self.confirmer.ask(decision.diff + "\n" + "\n".join("- " + r for r in decision.reasons), plain_action(action)):
@@ -288,6 +290,7 @@ class Orchestrator:
                 task.declined = True
                 raise Declined("declined by user: " + "; ".join(decision.reasons)[:200])
             self.metrics["confirmed"] += 1
+            confirmed = True
             if approved_snapshot:
                 try:
                     self.snapshots.snapshot(task.id, approved_snapshot)
@@ -298,6 +301,8 @@ class Orchestrator:
 
         if decision.tier > 0:
             asyncio.ensure_future(self._ui(f"{step.driver} {step.op or ''}".strip(), " ".join(action.cmd or [])[:80], "running"))
+        if not confirmed:                               # their yes is newer than anything said before it
+            self._still_wanted(task)
         result = await self._dispatch(action, step, decision)
         self.gate.after_run(action, decision, result.get("output"), task.ctx)
         if step.taints and not decision.taint_source:
@@ -306,6 +311,11 @@ class Orchestrator:
         if not result.get("ok", True):
             raise StepError(str(result.get("error") or result.get("stderr") or result.get("output") or "step failed")[:300])
         return result
+
+    @staticmethod
+    def _still_wanted(task: "TaskRun") -> None:
+        if task.dropped and task.dropped():
+            raise StepError("cancelled: the user talked over it")
 
     async def _dispatch(self, a: Action, step: Step, d: Decision) -> dict[str, Any]:
         k = a.kind
@@ -695,6 +705,7 @@ class TaskRun:
     declined: bool = False
     confirmations: int = 0
     source: str = "voice"
+    dropped: Callable[[], bool] | None = None      # true once the user has talked over the call being run
 
     def __post_init__(self) -> None:
         self.ctx = TaskContext(self.id, self.utterance)

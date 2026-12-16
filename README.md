@@ -1,30 +1,53 @@
 # voice-os
 
-A local-first, voice-driven operating layer for macOS (Apple Silicon, 16 GB). You speak; a hybrid of
-**macOS-native** actuation (AX, JXA, scripting) and **terminal / Chrome-DevTools / LSP** drivers does the work.
-Everything runs on-device unless you opt into a cloud tier.
-
-```
-mic ─► Silero VAD ─► streaming ASR ─► EOU ─► Tier 0 aliases (<50 ms, no model)
-                                            └► Tier 1 Qwen3-0.6B on llama-server (~200 ms, τ = 0.92)
-                                                └► Tier 2 cloud planner (Claude) ─► Tier 3 deep re-plan ─► ask the user
-every step ─► PolicyGate (taint + 3 reversibility tiers) ─► driver ─► post-assertion
-daemon (Swift): AX world state · OCR · HUD · earcons · kill switch · owner-only Unix socket
-```
+A voice assistant that works your Mac (Apple Silicon, 16 GB). Press a key, talk, and it sees the screen, answers aloud and
+does the thing: opens apps and sites, clicks, types, scrolls, closes tabs, runs a command. There is also a fully offline mode
+for on-device commands. The default mode is called **Skydive**.
 
 ## Quick start
 
+Once, to set up:
+
 ```bash
 cd ~/voice-os
-scripts/bootstrap.sh          # brew deps (llama.cpp, ripgrep, uv) + models into ~/.voice-os/models   (once)
-scripts/setup-dev-cert.sh     # creates the persistent VoiceOSDevCert signing identity                 (once)
-scripts/build-daemon.sh       # swift build -c release + codesign (never ad-hoc)
-scripts/run.sh                # Skydive: daemon + orchestrator, all stopped on Ctrl-C
+scripts/bootstrap.sh          # brew deps (llama.cpp, ripgrep, uv) + models into ~/.voice-os/models
+scripts/setup-dev-cert.sh     # creates the persistent VoiceOSDevCert signing identity
+scripts/build-daemon.sh       # swift build -c release + codesign (never ad-hoc); again after any Swift change
 ```
 
-Then double-tap **Right Option** (or ⌃⌥Space) to start talking, and again to stop. Other modes: `--autostart` (already talking),
-`--local-only` (offline, on-device commands), `--text` (type instead of speak), `--check` (start, verify, stop).
-One-off command through the full pipeline: `cd orchestrator && uv run voice-os say "git status"`.
+**Start it** (Ctrl-C stops everything):
+
+```bash
+scripts/run.sh                # waits, microphone closed, for the toggle
+scripts/run.sh --autostart    # or: already in a conversation
+```
+
+It needs `GEMINI_LIVE_API_KEY` (or `GEMINI_API_KEY`); `run.sh` reads it with `key` when it is not already set.
+
+**Talk:** double-tap **Right Option** (or **⌃⌥Space**) to start a conversation, and again to end it. Saying "goodbye",
+"go to sleep" or "stop listening" ends it too, as does locking the Mac, or five minutes of quiet. While a conversation is on,
+**everything said in the room goes to Gemini**, along with pictures of your screen.
+
+**Take over or stop it:**
+
+| You do | What happens |
+|---|---|
+| Talk over it, or say "stop" | it stops speaking and drops the actions it had not started |
+| Move the mouse or click while it is working | what it is doing is cancelled; the conversation stays on |
+| Double-tap **Escape**, or **⌃⌥⌘K** | emergency stop: everything ends, nothing more runs until you start it again |
+
+**Risky actions** (pay, send, delete, `rm`, most scripts and commands) put an orange question on screen and wait. Say
+**"confirm"** or press **Return** to allow it; say **"cancel"** to drop it. The answer is heard by the recogniser on your Mac,
+not by the model. (If that recogniser cannot load, the conversation's transcript answers: the exact words, on their own.)
+
+**Offline:**
+
+```bash
+scripts/run.sh --local-only   # no network, no API key read: on-device speech, short commands, always listening
+```
+
+Also `scripts/run.sh --check` (start, verify, stop; opens the conversation microphone for a moment and sends nothing) and
+`--text` (type instead of speaking).
 
 ## One-time macOS permissions
 
@@ -44,10 +67,14 @@ every 3 s and installs the kill switch the moment you toggle it, with no restart
 
 | Variable | Effect |
 |---|---|
-| `ANTHROPIC_API_KEY` | enables Tier 2/3 cloud planning (without it, unknown requests ask you instead) |
-| `DEEPGRAM_API_KEY` | cloud ASR (Nova-3, keyterm-boosted); default is on-device sherpa-onnx |
-| `VOICEOS_OFFLINE=1` | airplane mode: no cloud tier, on-device ASR only |
-| `VOICEOS_EOU_LLM=1` | add a SmolLM2-135M semantic end-of-utterance model (heuristic EOU works without it) |
+| `GEMINI_LIVE_API_KEY` | the Skydive conversation (`GEMINI_API_KEY` and `GOOGLE_API_KEY` also work) |
+| `VOICE_OS_LIVE_MODEL` | another Live model id than `gemini-4-live` |
+| `ANTHROPIC_API_KEY` | cloud planning for typed requests that need it (`--text`, `voice-os say`) |
+| `DEEPGRAM_API_KEY` | cloud speech recognition for the old `speech.engine: sherpa` pipeline |
+| `VOICEOS_OFFLINE=1` | airplane mode: no cloud at all |
+| `VOICEOS_EOU_LLM=1` | a SmolLM2-135M end-of-sentence model for the sherpa pipeline |
+
+The first time it closes a browser tab, macOS asks whether `voiceos-daemon` may control that browser.
 
 ## Safety model (short)
 
@@ -64,31 +91,44 @@ every 3 s and installs the kill switch the moment you toggle it, with no restart
 * Allow-lists and deny-lists live in `config/permissions.yaml`. `~/.ssh`, keychains, browser profiles, `.env`, the daemon socket
   and password managers are denied in both modes.
 * The daemon socket is `0600` in a `0700` directory, JSON-RPC over a Unix socket only. There is no TCP or WebSocket server.
-* Chrome runs from an isolated profile (`~/.voice-os/chrome-profile`) over a pipe; your normal Chrome is never touched.
-* Silent by default (earcons + HUD); speech only to disambiguate or confirm.
+* Outside a conversation it is silent (sounds and an on-screen pill).
 * Memory budget: ≤ 1.5 GB active, ≤ 2.0 GB peak across all voice-os processes.
 
 ## Tests and evals
 
 ```bash
 cd orchestrator
-uv run pytest                                # 140 unit/integration tests (about 12 s)
-uv run python ../evals/run_evals.py          # IPC · 30 tasks · 28 injections · compiler · pre-EOU · offline · memory
+uv run pytest                                # unit and integration tests, under a minute, no network
+uv run python ../evals/run_evals.py          # IPC · 30 tasks · injections · compiler · offline · memory, no cloud
+key run GEMINI_LIVE_API_KEY -- uv run python ../evals/skydive_e2e.py              # real Gemini, real daemon, real screen
+key run GEMINI_LIVE_API_KEY -- uv run python ../evals/skydive_e2e.py --live-safe  # also a few harmless real actions
 cd ../macos-daemon && .build/out/Products/Release/voiceos-daemon --selftest
 ```
 
-`run_evals.py` starts its own daemon on a temporary socket, never calls a cloud API (Tier-2 answers are canned), and writes
-`evals/last_report.json`. See `AGENTS.md` for the architecture and the rules a contributor must keep.
+`skydive_e2e.py` speaks requests with `say` into a real `gemini-4-live` session with real screenshots (they are sent to
+Google), and records what the model tries to do without doing it. It reports latency and memory. The Mac must be unlocked.
+`--live-safe` also plays the replies, opens and closes example.com and scrolls a test page of its own (Chrome must be your
+default browser).
+See `AGENTS.md` for the architecture and the rules a contributor must keep.
 
-## The two voice modes
+## Inside Skydive
 
-**`--local-only` (offline, always listening).** `macos-daemon` runs FluidAudio: Parakeet TDT 0.6B v3 (`speech.model_version: v3|ultra`) and Silero VAD on Core ML / the Neural Engine, with the installed-app names and alias words boosted at decode time. Transcripts go to Tier 0 (exact + phonetic aliases: "open crumb" / "open comb" resolve to Google Chrome), then the optional Qwen3 router (`tier1.enable_local_llm`, tau 0.92, skipped on battery under 10 % unplugged).
+One continuous `gemini-4-live` session hears you through an echo-cancelled microphone, answers aloud (`live.voice_name`) and
+gets a picture whenever the screen changes (at most one a second, none while it is still). It reconnects by itself. The tools
+are `open_app`, `open_url`, `close_tab` (Chrome, Safari, Brave, Arc), `list_controls`, `ax_action`, `click_xy`, `drag_xy`,
+`scroll_xy`, `type_text`, `press_hotkey`, `wait_ms`, `jxa_run`, `cli_run`, `undo_last` and `end_session`; every action goes
+through the same host `PolicyGate`. Settings are under `live:` in `config/models.yaml`: `thinking_level: MINIMAL` is what
+makes it act within about a second, and `voice_replies: false` leaves only the on-screen pill and sounds.
 
-**Skydive (default).** No microphone is open until you double-tap Right Option (or ⌃⌥Space). One continuous `gemini-4-live` session (`VOICE_OS_LIVE_MODEL` overrides the id) hears you through an echo-cancelled mic, answers aloud (`live.voice_name`), and gets a frame whenever the screen changes (at most one a second, none while it is still). Talk over it to interrupt; grab the mouse to cancel what it is doing; double-tap again, or say "goodbye", "go to sleep" or "stop listening", to end. It reconnects by itself and ends after 5 minutes of quiet. While it is on, **everything said in the room goes to Gemini**. Every tool call (`open_app`, `list_controls`, `ax_action`, `click_xy`, `drag_xy`, `scroll_xy`, `type_text`, `press_hotkey`, `open_url`, `close_tab` in Chrome, Safari, Brave or Arc, `wait_ms`, `jxa_run`, `cli_run`, `undo_last`, `end_session`) goes through the same host `PolicyGate` as Tier 1; a confirmation is answered by saying "confirm" or "cancel", heard by the on-device recogniser and not the model, or by pressing Return; the kill switch ends the session. A typed request that needs the screen uses a short session without the microphone. Settings are in `config/models.yaml` under `live:` (`voice_replies: false` for HUD and earcons only).
+## The offline mode
 
-```bash
-scripts/run.sh                # Skydive; needs GEMINI_LIVE_API_KEY (read with `key` when not already set)
-scripts/run.sh --autostart    # Skydive, already in a conversation
-scripts/run.sh --local-only   # fully offline, no API key read
-scripts/run.sh --check        # health check; opens the conversation mic for a moment, sends nothing
+`scripts/run.sh --local-only`. The daemon runs FluidAudio (Parakeet TDT 0.6B v3 and Silero VAD on the Neural Engine) with your
+app names boosted, and acts only on sentences shaped like commands:
+
 ```
+mic ─► VAD ─► speech recognition ─► Tier 0 aliases (no model)
+                                   └► Tier 1 Qwen3-0.6B on llama-server (confidence 0.92, else it says it does not know)
+every step ─► PolicyGate ─► driver (AX, JXA, terminal, Chrome DevTools, LSP) ─► check
+```
+
+The browser driver of this side uses its own Chrome profile (`~/.voice-os/chrome-profile`), never your normal one.

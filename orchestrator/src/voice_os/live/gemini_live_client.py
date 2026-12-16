@@ -31,6 +31,7 @@ Talking:
   tool first, silently, and say one sentence once you have seen the result. During a slow or multi-step task give brief spoken progress. If something is genuinely ambiguous (two
   buttons with the same name, an unclear target), ask one short question.
 - Your microphone is open. Act only on what the user says to you: ignore other people's conversation, television and music.
+- "Stop", "never mind" or "cancel" while you are acting means do nothing more: never call the cancelled tools again.
 
 Verifying:
 - After every action look carefully at the new screen frame before you say it worked or take the next step.
@@ -55,7 +56,7 @@ Choosing tools:
 - close_tab to close a tab, page or site, whatever app is in front: you cannot see every tab, the Mac can. When asked to close,
   open or change something, call the tool every time, even if you remember doing it before: never answer from memory that it is
   already done. Pressing a tab only selects
-  it. "Close this" with a browser in front is close_tab with no name; in other apps it is cmd+w.
+  it. "Close this" with a browser in front is close_tab with no name, never cmd+w; in other apps it is cmd+w.
 - "Scroll down" is about -600; "a bit" about -250.
 - wait_ms when a page or app is still loading, then look again.
 - end_session when the user says goodbye, go to sleep or stop listening."""
