@@ -232,9 +232,9 @@ enum SelfTest {
             t.observe(at: CGPoint(x: x, y: y), click: click, synthetic: synthetic, armed: armed)
         }
         check("first position is only an anchor", move(100, 100) == nil, "")
-        check("small jitter is not a takeover", move(120, 100) == nil && move(100, 120) == nil && move(128, 100) == nil, "")
-        check("more than 28 points is", move(129, 100) == "mouse-move", "")
-        check("slow movement adds up", move(200, 200, armed: false) == nil && move(215, 200) == nil && move(231, 200) == "mouse-move", "")
+        check("small jitter is not a takeover", move(140, 100) == nil && move(100, 140) == nil && move(190, 100) == nil, "")
+        check("more than 90 points is", move(191, 100) == "mouse-move", "")
+        check("slow movement adds up", move(200, 200, armed: false) == nil && move(250, 200) == nil && move(295, 200) == "mouse-move", "")
         check("our own moves re-anchor", move(900, 900, synthetic: true) == nil && move(910, 905) == nil, "")
         check("our own clicks never count", move(910, 905, synthetic: true, click: true) == nil, "")
         check("a physical click counts", move(910, 905, click: true) == "mouse-click", "")

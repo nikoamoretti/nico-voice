@@ -68,7 +68,7 @@ live:
   # Skydive: a continuous voice conversation with the screen. Starts on the session toggle (double-tap Right Option), and
   # nothing connects before that except a typed request that needs the screen.
   model: "gemini-4-live"            # override with VOICE_OS_LIVE_MODEL
-  thinking_level: "LOW"             # MINIMAL | LOW | MEDIUM. LOW enables NON_BLOCKING tools & reasoning so multi-step checks don't stall on talk-only turns
+  thinking_level: "MINIMAL"         # MINIMAL | LOW | MEDIUM. MINIMAL acts ~2-3 s sooner than LOW with zero filler speech
   voice_name: "Aoede"
   voice_replies: true               # false: HUD and earcons only
   media_resolution: "HIGH"          # LOW | MEDIUM | HIGH (HIGH keeps small headlines and buttons readable)
@@ -81,8 +81,8 @@ live:
   inactivity_close_seconds: 90      # no microphone audio at all (the server gives up at 120)
   quiet_close_seconds: 300          # nobody has said or done anything: end the session, it costs money while open
   max_session_seconds: 3600
-  frame_max_width: 1280
-  jpeg_quality: 70
+  frame_max_width: 1440
+  jpeg_quality: 78
   api_version: "v1beta"             # verified 2026-12-15: v1 (SDK default) gives HTTP 404 for Live; v1beta connects
   key_envs: ["GEMINI_LIVE_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"]
 
@@ -95,8 +95,8 @@ computer_use:
   default_max_steps: 12
   hard_max_steps: 20
   timeout_seconds: 90
-  frame_max_width: 1280
-  jpeg_quality: 75
+  frame_max_width: 1440
+  jpeg_quality: 80
   post_step_settle_ms: 450
 
 memory_budget_mb:

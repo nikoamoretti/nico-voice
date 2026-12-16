@@ -95,9 +95,10 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     "label": {"type": "string"}, "color": {"type": "string", "enum": list(HIGHLIGHT_COLORS)},
                     "duration_s": {"type": "number"}},
      "required": ["x1", "y1", "x2", "y2"]},
-    {"name": "run_desktop_task", "description": "Delegate a complex multi-step UI workflow (3+ steps across forms, nested menus, filters, "
-     "settings, or dragging) to a dedicated desktop Computer Use agent that sees the screen and works step by step until done. "
-     "Do NOT use for simple 1-step open/click/scroll/tab actions.",
+    {"name": "run_desktop_task", "description": "Delegate any multi-step desktop UI workflow OR app navigation/inspection (switching tabs/views "
+     "inside an app, opening or scrolling a sidebar, clicking through threads/projects to check which are running, filling forms, nested "
+     "menus, filters, settings, or dragging) to a dedicated visual desktop agent that inspects the screen and works step by step until "
+     "done. Do NOT use for simple 1-step open/click/scroll/tab actions.",
      "properties": {"goal": {"type": "string", "description": "the whole task in the user's own words, with any values to enter"},
                     "max_steps": {"type": "integer", "description": "most actions to take (default 12)"}},
      "required": ["goal"]},

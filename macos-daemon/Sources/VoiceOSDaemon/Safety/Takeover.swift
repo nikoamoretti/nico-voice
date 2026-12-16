@@ -3,7 +3,7 @@ import CoreGraphics
 
 /// The person's own hand on the mouse outranks the agent. Pure rules here; KillSwitch feeds them from its event tap.
 struct TakeoverDetector {
-    static let threshold: CGFloat = 28          // logical points from where the pointer was last left
+    static let threshold: CGFloat = 90          // deliberate move (logical points), not a casual brush on the trackpad
     private var anchor: CGPoint?
 
     /// Returns why control goes back to the person, or nil. Our own events, and anything while disarmed, only move the anchor.
