@@ -55,9 +55,9 @@ async def test_config_follows_the_gemini_4_live_rules(rig):
     c = r.conn.configs[0]
     assert r.conn.models == ["gemini-4-live"]
     assert c.response_modalities == [types.Modality.AUDIO]
-    # MINIMAL as shipped: at LOW the first tool call came 2 s later (measured 16 Dec), and tools must block at MINIMAL
-    assert c.thinking_config.thinking_level == types.ThinkingLevel.MINIMAL and c.thinking_config.thinking_budget is None
-    assert {d.behavior for t in c.tools for d in t.function_declarations} == {types.Behavior.BLOCKING}
+    # LOW as shipped: enables NON_BLOCKING tools and reasoning so multi-step checks don't stall on talk-only turns
+    assert c.thinking_config.thinking_level == types.ThinkingLevel.LOW and c.thinking_config.thinking_budget is None
+    assert {d.behavior for t in c.tools for d in t.function_declarations} == {types.Behavior.NON_BLOCKING}
     assert c.context_window_compression.sliding_window is not None
     assert c.session_resumption is not None and c.session_resumption.handle is None
     assert c.speech_config.voice_config.prebuilt_voice_config.voice_name == "Aoede"

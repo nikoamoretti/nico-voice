@@ -68,7 +68,7 @@ live:
   # Skydive: a continuous voice conversation with the screen. Starts on the session toggle (double-tap Right Option), and
   # nothing connects before that except a typed request that needs the screen.
   model: "gemini-4-live"            # override with VOICE_OS_LIVE_MODEL
-  thinking_level: "MINIMAL"         # MINIMAL | LOW | MEDIUM. MINIMAL acts about 2 s sooner than LOW (measured 16 Dec 2026)
+  thinking_level: "LOW"             # MINIMAL | LOW | MEDIUM. LOW enables NON_BLOCKING tools & reasoning so multi-step checks don't stall on talk-only turns
   voice_name: "Aoede"
   voice_replies: true               # false: HUD and earcons only
   media_resolution: "HIGH"          # LOW | MEDIUM | HIGH (HIGH keeps small headlines and buttons readable)
