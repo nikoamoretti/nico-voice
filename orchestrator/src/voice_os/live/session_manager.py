@@ -315,6 +315,11 @@ class LiveSessionManager:
     # -- connection ----------------------------------------------------------------------------------------
     async def _connect(self, resume: str | None = None) -> tuple[Any, Any]:
         context = f"Working directory on this Mac: {self.cwd}."
+        aliases = getattr(getattr(self.orch, "cfg", None), "aliases", None)
+        syns = aliases.get("app_synonyms") if isinstance(aliases, dict) else None
+        if isinstance(syns, dict) and syns:
+            pairs = ", ".join(f"{k} -> {v}" for k, v in list(syns.items())[:20])
+            context += f"\nDesktop app aliases on this Mac (pass to open_app): {pairs}."
         cm = self.client.connect(self.client.build_config(context, self.apps, resume))
         return cm, await cm.__aenter__()
 
