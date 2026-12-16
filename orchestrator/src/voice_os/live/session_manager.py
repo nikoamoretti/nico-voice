@@ -76,6 +76,7 @@ class LiveStats:
     closes: list[str] = field(default_factory=list)
     frames_sent: int = 0
     frames_suppressed: int = 0
+    frames_rate_limited: int = 0        # automatic frames held back by the per-minute cap
     audio_chunks: int = 0               # microphone chunks sent
     audio_dropped: int = 0              # stale microphone chunks thrown away
     audio_played: int = 0
@@ -97,6 +98,9 @@ class LiveSessionManager:
         self.recent: deque[str] = deque(maxlen=3)
         self.active = False                     # the user's conversation is on (the socket may be reconnecting)
         self.session: Any = None
+        self._burst_until = 0.0                 # clock time until which the video loop polls at the burst rate
+        self._frame_times: deque[float] = deque()  # when each frame of the last 60 s was sent
+        self._last_frame_sent_at = 0.0
         self.interaction = "idle"               # "busy" from the model's IN_PROGRESS until it says IDLE
         self.task: Any = None                   # the user's current request: what the gate judges actions against
         self.inflight = 0
@@ -237,10 +241,35 @@ class LiveSessionManager:
         except Exception:  # noqa: BLE001
             return False
 
+    @property
+    def interaction(self) -> str:
+        return self._interaction
+
+    @interaction.setter
+    def interaction(self, value: str) -> None:
+        if value == "busy":                     # the model is answering or acting: the screen is about to move
+            self._trigger_burst()
+        self._interaction = value
+
+    # -- video pacing --------------------------------------------------------------------------------------
+    def _trigger_burst(self, seconds: float | None = None) -> None:
+        self._burst_until = max(self._burst_until, self.clock() + (seconds or self.s.video_burst_window_s))
+
+    def _current_video_interval(self) -> float:
+        if self.inflight > 0 or self.clock() < self._burst_until:
+            return 1.0 / max(self.s.video_burst_fps, self.s.video_fps, 0.1)
+        return 1.0 / max(self.s.video_fps, 0.1)
+
     async def _send_frame(self, force: bool = False) -> bool:
         async with self._frame_lock:            # one capture at a time, and a tool result waits for the frame ahead of it
             session = self.session
             if not self.daemon or session is None:
+                return False
+            horizon = self.clock() - 60.0
+            while self._frame_times and self._frame_times[0] <= horizon:
+                self._frame_times.popleft()
+            if not force and len(self._frame_times) >= self.s.video_max_frames_per_minute:
+                self.stats.frames_rate_limited += 1          # the cap: not even a capture is asked for
                 return False
             try:
                 meta = await self.daemon.call("screen.capture_frame", max_width=self.s.frame_max_width, quality=self.s.jpeg_quality,
@@ -259,6 +288,8 @@ class LiveSessionManager:
                     self.task.ctx.mark_tainted("", "screen_frame")
                 await session.send_realtime_input(video=types.Blob(data=base64.b64decode(meta["jpeg_b64"]), mime_type="image/jpeg"))
                 self.stats.frames_sent += 1
+                self._last_frame_sent_at = now = self.clock()
+                self._frame_times.append(now)
                 return True
             except Exception as e:  # noqa: BLE001  e.g. Screen Recording not granted: carry on with voice only
                 if not self._capture_failed:
@@ -272,10 +303,14 @@ class LiveSessionManager:
 
     async def _settle_frame(self) -> None:
         """App launches and page loads take a moment: look after a pause, and once more if nothing has moved yet."""
+        sent_before = self.stats.frames_sent
         await self._sleep(self.s.post_action_settle_ms / 1000.0)
-        if not await self._send_frame():
-            await self._sleep(self.s.settle_retry_ms / 1000.0)
-            await self._send_frame()
+        if await self._send_frame():
+            return
+        if self.stats.frames_sent > sent_before:        # the burst loop already showed the change: no second wait
+            return
+        await self._sleep(self.s.settle_retry_ms / 1000.0)
+        await self._send_frame()
 
     # -- connection ----------------------------------------------------------------------------------------
     async def _connect(self, resume: str | None = None) -> tuple[Any, Any]:
@@ -373,6 +408,8 @@ class LiveSessionManager:
         self._unspent = self._cut_short = False
         self._cut_off = self._cut_heard = self._stopped = False
         self._reset_turn()
+        self._burst_until = 0.0
+        self._frame_times.clear()
         previous = self._teardown
         done = self._teardown = asyncio.get_running_loop().create_future()
         self._spawn(self._rpc("overlay.clear"))                    # fire and forget: highlights go with the session
@@ -440,7 +477,7 @@ class LiveSessionManager:
     async def _video_loop(self) -> None:
         epoch = self._epoch
         while epoch == self._epoch:             # a loop that ended the session itself cannot be cancelled from inside it
-            await self._tick(1.0 / max(self.s.video_fps, 0.1))
+            await self._tick(self._current_video_interval())
             if epoch == self._epoch:
                 await self.tick_video()
 
@@ -675,6 +712,7 @@ class LiveSessionManager:
             confirmer.offer_transcript(said)        # only the exact words approve or decline
 
     def _heard(self, text: str) -> None:
+        self._trigger_burst()                       # someone is talking: what they point at may be about to change
         if self._asking():
             self._heard_answer(text)
             return
@@ -823,6 +861,7 @@ class LiveSessionManager:
             return
         self.inflight += 1
         self._current = fc
+        self._trigger_burst()
         try:
             await self._arm(True)
             if self._halted or fc.id in self._cancelled:
@@ -854,6 +893,7 @@ class LiveSessionManager:
             elif res.mutated or fc.name == self._failed_tool:   # it was done after all; a mere look around proves nothing
                 self._last_error = ""
             if res.mutated:
+                self._trigger_burst()
                 await self._settle_frame()
             elif res.refresh:
                 await self._send_frame(force=True)

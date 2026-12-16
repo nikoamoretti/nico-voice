@@ -73,6 +73,9 @@ live:
   voice_replies: true               # false: HUD and earcons only
   media_resolution: "HIGH"          # LOW | MEDIUM | HIGH (HIGH keeps small headlines and buttons readable)
   video_fps: 1.0                    # at most one frame a second, and none while the screen is still
+  video_burst_fps: 2.5              # faster polling while acting, right after a mutation, or while speaking (still 0 fps if unchanged)
+  video_burst_window_s: 3.0         # how long burst mode stays active after a UI action or user speech
+  video_max_frames_per_minute: 45   # hard sliding-window cap on automatic frames (force=True frames bypass this)
   post_action_settle_ms: 400        # look again this long after an action, and once more 350 ms later if nothing moved
   silence_duration_ms: 600          # the pause that ends your sentence
   inactivity_close_seconds: 90      # no microphone audio at all (the server gives up at 120)

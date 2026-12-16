@@ -65,6 +65,8 @@ Choosing tools:
 - end_session when the user says goodbye, go to sleep or stop listening."""
 
 
+MAX_BURST_FPS = 5.0                             # above this the frames would crowd the microphone's uplink
+
 @dataclass
 class LiveSettings:
     model: str = "gemini-4-live"
@@ -73,6 +75,9 @@ class LiveSettings:
     voice_replies: bool = True
     media_resolution: str = "HIGH"              # LOW | MEDIUM | HIGH
     video_fps: float = 1.0                      # at most; a still screen sends nothing
+    video_burst_fps: float = 2.5                # while acting, speaking or just after speech or an action (still 0 if unchanged)
+    video_burst_window_s: float = 3.0           # how long a burst lasts after its trigger
+    video_max_frames_per_minute: int = 45       # sliding 60 s cap on automatic frames; forced frames are not held back
     post_action_settle_ms: int = 400
     settle_retry_ms: int = 350                  # one more look when the screen had not changed yet
     silence_duration_ms: int = 600              # server VAD: how long a pause ends the user's turn
@@ -96,6 +101,10 @@ class LiveSettings:
                              "thinking_budget and XHIGH are unsupported on gemini-4-live")
         if s.media_resolution not in ("LOW", "MEDIUM", "HIGH"):
             raise ValueError(f"live.media_resolution must be LOW, MEDIUM or HIGH (got {s.media_resolution})")
+        s.video_fps = max(float(s.video_fps), 0.1)
+        s.video_burst_fps = min(max(float(s.video_burst_fps), s.video_fps), MAX_BURST_FPS)
+        s.video_burst_window_s = max(float(s.video_burst_window_s), 0.0)
+        s.video_max_frames_per_minute = max(int(s.video_max_frames_per_minute), 1)
         return s
 
 
