@@ -76,6 +76,7 @@ class LiveSettings:
     post_action_settle_ms: int = 400
     settle_retry_ms: int = 350                  # one more look when the screen had not changed yet
     silence_duration_ms: int = 600              # server VAD: how long a pause ends the user's turn
+    start_of_speech_sensitivity: str = "HIGH"   # HIGH | LOW | UNSPECIFIED (HIGH catches soft/whispered speech)
     inactivity_close_seconds: float = 90.0      # no microphone audio at all (under the server's 120 s)
     quiet_close_seconds: float = 300.0          # audio flows but nobody has said or done anything
     max_session_seconds: float = 3600.0
@@ -98,6 +99,8 @@ class LiveSettings:
             raise ValueError(f"live.media_resolution must be LOW, MEDIUM or HIGH (got {s.media_resolution})")
         if s.tool_profile not in ("skydive", "full"):
             raise ValueError(f"live.tool_profile must be skydive or full (got {s.tool_profile})")
+        if s.start_of_speech_sensitivity not in ("HIGH", "LOW", "UNSPECIFIED"):
+            raise ValueError(f"live.start_of_speech_sensitivity must be HIGH, LOW or UNSPECIFIED (got {s.start_of_speech_sensitivity})")
         s.video_fps = max(float(s.video_fps), 0.1)
         s.video_burst_fps = min(max(float(s.video_burst_fps), s.video_fps), MAX_BURST_FPS)
         s.video_burst_window_s = max(float(s.video_burst_window_s), 0.0)
@@ -138,7 +141,10 @@ class GeminiLiveClient:
             input_audio_transcription=types.AudioTranscriptionConfig(custom_vocabulary=vocab) if vocab else types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
             realtime_input_config=types.RealtimeInputConfig(
-                automatic_activity_detection=types.AutomaticActivityDetection(silence_duration_ms=self.s.silence_duration_ms)),
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    start_of_speech_sensitivity=getattr(types.StartSensitivity, f"START_SENSITIVITY_{self.s.start_of_speech_sensitivity}"),
+                    silence_duration_ms=self.s.silence_duration_ms,
+                )),
             context_window_compression=types.ContextWindowCompressionConfig(sliding_window=types.SlidingWindow()),
             session_resumption=types.SessionResumptionConfig(handle=resume_handle),
             media_resolution=getattr(types.MediaResolution, f"MEDIA_RESOLUTION_{self.s.media_resolution}"),

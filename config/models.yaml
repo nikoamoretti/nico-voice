@@ -79,6 +79,7 @@ live:
   video_max_frames_per_minute: 45   # hard sliding-window cap on automatic frames (force=True frames bypass this)
   post_action_settle_ms: 400        # look again this long after an action, and once more 350 ms later if nothing moved
   silence_duration_ms: 700          # the pause that ends your sentence (gives a brief breath mid-sentence)
+  start_of_speech_sensitivity: "HIGH" # HIGH | LOW | UNSPECIFIED (HIGH picks up quiet/whispered speech)
   inactivity_close_seconds: 90      # no microphone audio at all (the server gives up at 120)
   quiet_close_seconds: 300          # nobody has said or done anything: end the session, it costs money while open
   max_session_seconds: 3600
