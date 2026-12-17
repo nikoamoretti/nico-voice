@@ -746,7 +746,7 @@ def build(cfg: Config, daemon: DaemonClient | None, confirm_decider: Callable[[s
 
 def build_live(orch: Orchestrator, cfg: Config, connector: Any = None, **manager_kw: Any) -> Any:
     """Attach the gemini-4-live tier. Nothing connects until the session toggle or a typed request that needs the screen."""
-    from .brain.phonetic import installed_apps
+    from .brain.phonetic import dock_apps, installed_apps
     from .live.gemini_live_client import GeminiLiveClient, LiveSettings
     from .live.session_manager import LiveSessionManager
     from .live.computer_use_worker import ComputerUseSettings, ComputerUseWorker
@@ -758,9 +758,10 @@ def build_live(orch: Orchestrator, cfg: Config, connector: Any = None, **manager
     cu = ComputerUseSettings.from_config(cfg.models)
     if cu.enabled and not cfg.offline_only:
         router.computer_use = ComputerUseWorker(cu, orch, orch.daemon, router)
-    # the recogniser takes a limited word list: the apps people actually say first, then user-installed, then system ones
+    # the recogniser takes a limited word list: Dock & core UI terms first, then user-installed, then sites & system apps
+    core_terms = ["Claude Code", "thread", "threads", "sidebar", "tab", "tabs"]
     user_apps = installed_apps(("/Applications", os.path.expanduser("~/Applications")))
-    vocab = list(dict.fromkeys([*cfg.allowed_apps, *user_apps, *(s.title() for s in orch.tier0.sites), *apps]))
+    vocab = list(dict.fromkeys([*core_terms, *dock_apps(), *cfg.allowed_apps, *user_apps, *(s.title() for s in orch.tier0.sites), *apps]))
     mgr = LiveSessionManager(settings, client, orch, orch.daemon, router, cwd=orch.project_dir, apps=vocab, **manager_kw)
     orch.live = mgr
     return mgr
