@@ -318,8 +318,11 @@ class LiveSessionManager:
         aliases = getattr(getattr(self.orch, "cfg", None), "aliases", None)
         syns = aliases.get("app_synonyms") if isinstance(aliases, dict) else None
         if isinstance(syns, dict) and syns:
-            pairs = ", ".join(f"{k} -> {v}" for k, v in list(syns.items())[:20])
-            context += f"\nDesktop app aliases on this Mac (pass to open_app): {pairs}."
+            installed = getattr(getattr(self.router, "phonetic", None), "by_lower", None) or {}
+            items = [(k, v) for k, v in syns.items() if not installed or str(v).lower() in installed]
+            if items:
+                pairs = ", ".join(f"{k} -> {v}" for k, v in items[:20])
+                context += f"\nDesktop app aliases on this Mac (pass to open_app): {pairs}."
         cm = self.client.connect(self.client.build_config(context, self.apps, resume))
         return cm, await cm.__aenter__()
 

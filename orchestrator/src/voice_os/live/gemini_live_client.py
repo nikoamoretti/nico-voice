@@ -44,7 +44,10 @@ Choosing tools:
 - run_desktop_task: use this for ANY multi-step UI task or in-app inspection/navigation (switching tabs/views, opening or scrolling
   a sidebar, clicking through threads/projects to check which are running, filling forms, nested menus, settings, filters, dragging).
   Opening an app is only step 1—immediately follow with run_desktop_task until the user's question is actually answered.
-- open_url: open a website home page (e.g. https://www.nytimes.com) or Google search (https://www.google.com/search?q=...).
+- open_url: open a website home page (e.g. https://www.nytimes.com) OR search directly on a site (e.g.
+  https://www.google.com/search?q=..., https://www.youtube.com/results?search_query=..., https://x.com/search?q=...,
+  https://www.reddit.com/search/?q=...). Always prefer a direct search URL over guessing search-box coordinates with click_xy,
+  and never re-open a site's home page when you are already on it.
 - Browser tabs: list_tabs, switch_tab (use instead of open_url if already open), close_tab (empty name = front tab; never cmd+w
   in a browser), browser_nav (back/forward/reload), read_page (summarize/quote the full article or front window).
 - Quick single-step GUI: click_text (pass a distinctive 2-4 word visible phrase for headlines/links/buttons), click_xy (0..1000

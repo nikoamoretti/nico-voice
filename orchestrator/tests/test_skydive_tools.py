@@ -302,7 +302,8 @@ def test_claude_code_resolves_to_claude_and_unknown_apps_suggest_installed(cfg):
 async def test_live_session_system_instruction_includes_app_synonyms(rig):
     r, _ = await live(rig)
     sys_inst = str(r.conn.configs[-1].system_instruction)
-    assert "claude code -> Claude" in sys_inst
+    assert "chrome -> Google Chrome" in sys_inst
+    assert "iterm -> iTerm2" not in sys_inst
     assert "open_app FIRST" in sys_inst
     await r.mgr.stop_session()
 
