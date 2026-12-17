@@ -76,7 +76,7 @@ class LiveSettings:
     post_action_settle_ms: int = 400
     settle_retry_ms: int = 350                  # one more look when the screen had not changed yet
     silence_duration_ms: int = 600              # server VAD: how long a pause ends the user's turn
-    start_of_speech_sensitivity: str = "HIGH"   # HIGH | LOW | UNSPECIFIED (HIGH catches soft/whispered speech)
+    start_of_speech_sensitivity: str = "UNSPECIFIED"  # HIGH | LOW | UNSPECIFIED (default works best in real rooms)
     inactivity_close_seconds: float = 90.0      # no microphone audio at all (under the server's 120 s)
     quiet_close_seconds: float = 300.0          # audio flows but nobody has said or done anything
     max_session_seconds: float = 3600.0
@@ -142,8 +142,10 @@ class GeminiLiveClient:
             output_audio_transcription=types.AudioTranscriptionConfig(),
             realtime_input_config=types.RealtimeInputConfig(
                 automatic_activity_detection=types.AutomaticActivityDetection(
-                    start_of_speech_sensitivity=getattr(types.StartSensitivity, f"START_SENSITIVITY_{self.s.start_of_speech_sensitivity}"),
                     silence_duration_ms=self.s.silence_duration_ms,
+                    **({} if self.s.start_of_speech_sensitivity == "UNSPECIFIED" else {
+                        "start_of_speech_sensitivity": getattr(types.StartSensitivity, f"START_SENSITIVITY_{self.s.start_of_speech_sensitivity}")
+                    }),
                 )),
             context_window_compression=types.ContextWindowCompressionConfig(sliding_window=types.SlidingWindow()),
             session_resumption=types.SessionResumptionConfig(handle=resume_handle),

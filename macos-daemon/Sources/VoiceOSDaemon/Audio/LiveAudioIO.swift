@@ -128,11 +128,11 @@ final class LiveAudioIO: @unchecked Sendable {
 
     // MARK: engine (queue only)
 
-    static func isHeadphoneOutput() -> Bool {
+    static func isBluetoothInput() -> Bool {
         var dev = AudioDeviceID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
@@ -145,24 +145,13 @@ final class LiveAudioIO: @unchecked Sendable {
            transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE {
             return true
         }
-        var source: UInt32 = 0
-        size = UInt32(MemoryLayout<UInt32>.size)
-        addr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDataSource,
-            mScope: kAudioDevicePropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        if AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &source) == noErr,
-           source == 0x6864706E { // 'hdpn' (wired headphones)
-            return true
-        }
         return false
     }
 
     private func attach() throws {
         if wantsVoiceProcessing {
-            if Self.isHeadphoneOutput() {
-                log("headphones/Bluetooth output detected; skipping voice processing for faster start and whisper pickup")
+            if Self.isBluetoothInput() {
+                log("Bluetooth mic detected; skipping voice processing to avoid HFP startup stall")
                 try build(voiceProcessing: false)
                 return
             }
