@@ -69,6 +69,8 @@ final class Daemon {
     private var resumeSpeechMic = false
     private var resumePipelineMic = false
     private var listening = false       // the on-device recogniser was asked to hear the room (local-only mode)
+    private var voiceReplies = true     // true = spoken + HUD, false = text-only silent HUD
+    private var persistPrefs = false    // only persist ~/.voice-os/prefs.json for real user sessions (not temp-socket tests)
     var server: UnixSocketServer!
     private var audioSeq = 0
 
@@ -129,6 +131,7 @@ final class Daemon {
             Task { @MainActor in self.triggerToggle(source: "hotkey") }
         }
         menuBar.onToggle = { [self] in self.triggerToggle(source: "menubar") }
+        menuBar.onReplyMode = { [self] voice in self.setReplyMode(voice, source: "menubar") }
         menuBar.onAbort = { [self] in _ = self.abortAll(reason: "menubar") }
         menuBar.onResume = { [self] in
             self.gate.resume()
@@ -137,7 +140,10 @@ final class Daemon {
             self.refreshMenuBar()
         }
         menuBar.onQuit = { [self] in self.quitAll() }
-        if MenuBarItem.shouldShow(socketPath: path) {
+        persistPrefs = MenuBarItem.shouldShow(socketPath: path)
+        if persistPrefs {
+            voiceReplies = Self.loadVoiceRepliesPref() ?? true
+            menuBar.setVoiceReplies(voiceReplies)
             menuBar.install()
             refreshMenuBar()
         }
@@ -185,6 +191,44 @@ final class Daemon {
             connected: server?.hasSubscribers("session.toggle") ?? false
         )
         menuBar.update(s)
+    }
+
+    private static var prefsPath: String { expandTilde("~/.voice-os/prefs.json") }
+
+    private static func loadVoiceRepliesPref() -> Bool? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: prefsPath)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let val = obj["voice_replies"] as? Bool else { return nil }
+        return val
+    }
+
+    private static func saveVoiceRepliesPref(_ enabled: Bool) {
+        let path = prefsPath
+        let dir = (path as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        var obj = (try? Data(contentsOf: URL(fileURLWithPath: path)))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        obj["voice_replies"] = enabled
+        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+        }
+    }
+
+    private func setReplyMode(_ voice: Bool, source: String) {
+        voiceReplies = voice
+        if persistPrefs { Self.saveVoiceRepliesPref(voice) }
+        menuBar.setVoiceReplies(voice)
+        if !voice { liveAudio.clearPlayback() }
+        let mode = voice ? "voice" : "text"
+        if source != "sync" {
+            hud.update(
+                title: voice ? "Reply mode: Voice + Text" : "Reply mode: Text only (silent)",
+                detail: voice ? "Skydive will speak back aloud." : "Skydive will write replies here without talking.",
+                style: .info, autoHideAfter: 2.2, badge: voice ? "LIVE" : "TEXT"
+            )
+        }
+        server?.broadcast(topic: "session.reply_mode", params: ["voice_replies": voice, "mode": mode, "source": source, "ts_ms": nowMs()])
+        log("reply mode -> \(mode) (source=\(source))")
     }
 
     @discardableResult
@@ -358,6 +402,22 @@ final class Daemon {
         case "session.toggle":
             let toggled = triggerToggle(source: p.string("source") ?? "rpc")
             return JObj(["ok": toggled])
+
+        case "session.set_reply_mode":
+            let voice: Bool
+            if let v = p.bool("voice_replies") {
+                voice = v
+            } else if let m = p.string("mode")?.lowercased() {
+                switch m {
+                case "voice", "speak", "spoken", "audio", "on": voice = true
+                case "text", "silent", "quiet", "mute", "muted", "off": voice = false
+                default: throw RPCError.invalid("mode must be voice or text")
+                }
+            } else {
+                throw RPCError.invalid("voice_replies (bool) or mode (voice|text) required")
+            }
+            setReplyMode(voice, source: p.string("source") ?? "rpc")
+            return JObj(["ok": true, "voice_replies": voiceReplies, "mode": voiceReplies ? "voice" : "text"])
 
         case "ax.perform":
             let r = try await executor.axPerform(p)
@@ -586,6 +646,8 @@ final class Daemon {
                 "live_audio": liveAudio.isRunning, "live_aec": liveAudio.aec, "takeover_armed": kill.mouseTakeoverArmed,
                 "toggle": ptt.toggle.rawValue, "toggle_key": ptt.toggleKeyName, "hold_to_talk": ptt.holdToTalk, "last_earcon": earcons.lastPlayed?.rawValue ?? NSNull(),
                 "menubar_state": menuBar.state.rawValue,
+                "voice_replies": voiceReplies,
+                "reply_mode": voiceReplies ? "voice" : "text",
                 "rss_mb": Double(residentBytes()) / 1_048_576,
             ])
 

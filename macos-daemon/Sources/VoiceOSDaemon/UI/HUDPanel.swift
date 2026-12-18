@@ -18,12 +18,13 @@ final class HUDPanel {
     private(set) var visible = false
 
     /// Badges that describe a conversation in progress: they stay up until replaced, in a small pill when there is no text.
-    static let liveBadges: Set<String> = ["LIVE", "SPEAKING", "ACTING"]
+    static let liveBadges: Set<String> = ["LIVE", "SPEAKING", "ACTING", "TEXT"]
 
     static func badgeColor(_ badge: String) -> NSColor {
         switch badge {
         case "LIVE": return .systemPurple
         case "SPEAKING": return .systemBlue
+        case "TEXT": return .systemIndigo
         case "ACTING": return .systemTeal
         case "CONFIRM": return .systemOrange
         case "STOPPED": return .systemRed
@@ -67,7 +68,7 @@ final class HUDPanel {
         titleLabel.lineBreakMode = .byTruncatingTail
         detailLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
         detailLabel.textColor = .secondaryLabelColor
-        detailLabel.maximumNumberOfLines = 6
+        detailLabel.maximumNumberOfLines = 8
         detailLabel.lineBreakMode = .byWordWrapping
         detailLabel.cell?.truncatesLastVisibleLine = true
         detailLabel.preferredMaxLayoutWidth = 408
@@ -118,7 +119,7 @@ final class HUDPanel {
         detailLabel.textColor = style == .kill ? .white : .secondaryLabelColor
 
         let wrapped = detail.split(separator: "\n", omittingEmptySubsequences: false).reduce(0) { $0 + max(1, Int((Double($1.count) / 56).rounded(.up))) }
-        let lines = max(1, min(6, wrapped))
+        let lines = max(1, min(8, wrapped))
         let h: CGFloat = detail.isEmpty ? 48 : 46 + CGFloat(lines) * 15
         let screen = NSScreen.main ?? NSScreen.screens.first
         let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)

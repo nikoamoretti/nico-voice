@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Background service controller for VoiceOS / Skydive. Symlinked as ~/.local/bin/voiceos.
-# Usage: voiceos [start|stop|restart|toggle|live|status|logs|login on|login off]
+# Usage: voiceos [start|stop|restart|toggle|live|mode [voice|text]|status|logs|login on|login off]
 set -euo pipefail
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
@@ -25,9 +25,9 @@ mkdir -p "$HOME_DIR" "$(dirname "$SOCK")"
 chmod 700 "$HOME_DIR" "$(dirname "$SOCK")"
 
 rpc() {
-  python3 - "$SOCK" "$1" "${2:-{}}" <<'PY'
+  python3 - "$SOCK" "$1" "${2:-}" <<'PY'
 import json, socket, sys
-sock, method, params = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+sock, method, params = sys.argv[1], sys.argv[2], (json.loads(sys.argv[3]) if sys.argv[3] else {})
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(2.0)
 s.connect(sock)
@@ -153,8 +153,9 @@ cmd_status() {
   rpc "system.status" | AGENTS="$agents" python3 -c '
 import json, os, sys
 r = json.load(sys.stdin).get("result", {})
-print("VoiceOS: {m} | {ag} | live_audio={la} aec={aec} | rss={rss:.0f} MB | ax={ax} rec={rec} mic={mic}".format(
-    m=r.get("menubar_state", "unknown"), ag=os.environ["AGENTS"], la=r.get("live_audio"), aec=r.get("live_aec"),
+print("VoiceOS: {m} | {ag} | replies={rm} | live_audio={la} aec={aec} | rss={rss:.0f} MB | ax={ax} rec={rec} mic={mic}".format(
+    m=r.get("menubar_state", "unknown"), ag=os.environ["AGENTS"], rm=r.get("reply_mode", "voice"),
+    la=r.get("live_audio"), aec=r.get("live_aec"),
     rss=r.get("rss_mb", 0), ax=r.get("ax_trusted"), rec=r.get("screen_recording"), mic=r.get("mic"),
 ))
 '
@@ -178,6 +179,51 @@ cmd_live() {
     echo "Skydive live."
   else
     echo "Skydive is already live."
+  fi
+}
+
+cmd_mode() {
+  local want="${1:-}"
+  if [ -z "$want" ]; then
+    if is_running; then
+      rpc "system.status" | python3 -c 'import json,sys; r=json.load(sys.stdin).get("result",{}); print("Reply mode:", r.get("reply_mode","voice"))'
+    else
+      python3 - "$HOME_DIR/prefs.json" <<'PY'
+import json, os, sys
+p = sys.argv[1]
+v = True
+if os.path.exists(p):
+    try: v = bool(json.load(open(p)).get("voice_replies", True))
+    except Exception: pass
+print("Reply mode:", "voice" if v else "text")
+PY
+    fi
+    return 0
+  fi
+  case "$want" in
+    voice|speak|spoken|audio|on) want="voice" ;;
+    text|silent|quiet|mute|muted|off) want="text" ;;
+    *) echo "Usage: voiceos mode [voice|text]" >&2; exit 2 ;;
+  esac
+  if is_running; then
+    rpc "session.set_reply_mode" "{\"mode\":\"$want\",\"source\":\"cli\"}" >/dev/null
+  else
+    mkdir -p "$HOME_DIR"
+    python3 - "$HOME_DIR/prefs.json" "$want" <<'PY'
+import json, os, sys
+p, want = sys.argv[1], sys.argv[2]
+d = {}
+if os.path.exists(p):
+    try: d = json.load(open(p))
+    except Exception: d = {}
+d["voice_replies"] = (want == "voice")
+with open(p, "w") as f: json.dump(d, f, indent=2, sort_keys=True)
+PY
+  fi
+  if [ "$want" = "voice" ]; then
+    echo "Reply mode: voice (speaks back + HUD)"
+  else
+    echo "Reply mode: text (silent — writes to HUD only)"
   fi
 }
 
@@ -207,8 +253,9 @@ case "${1:-start}" in
   restart) cmd_stop; sleep 0.3; cmd_start ;;
   toggle)  cmd_toggle ;;
   live)    cmd_live ;;
+  mode)    cmd_mode "${2:-}" ;;
   status)  cmd_status ;;
   login)   cmd_login "${2:-}" ;;
   logs)    tail -n 40 -f "$HOME_DIR/activity.log" "$HOME_DIR/orchestrator.log" ;;
-  *)       echo "Usage: voiceos [start|stop|restart|toggle|live|status|logs|login on|login off]" >&2; exit 2 ;;
+  *)       echo "Usage: voiceos [start|stop|restart|toggle|live|mode [voice|text]|status|logs|login on|login off]" >&2; exit 2 ;;
 esac

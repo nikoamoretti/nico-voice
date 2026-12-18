@@ -188,6 +188,26 @@ async def test_muted_replies_are_not_played(rig):
     await r.mgr.stop_session()
 
 
+async def test_text_only_mode_switches_live_silences_and_writes_multiline_hud(rig):
+    r, s = await live(rig)
+    r.mgr.on_reply_mode({"voice_replies": False})
+    await spin()
+    assert not r.mgr.s.voice_replies
+    assert "live_audio.clear_playback" in r.daemon.names()
+    s.push(server(input_text="What is on screen?", status="IN_PROGRESS"))
+    s.push(server(audio=b"\x00" * 4800, output_text="You have Chrome open with three tabs.", turn_complete=True, status="IDLE"))
+    await spin()
+    assert "live_audio.play_chunk" not in r.daemon.names()
+    assert r.mgr.stats.audio_bytes_discarded == 4800
+    # Text-only replies are placed in detail (multi-line HUD) with TEXT badge and zero earcons
+    text_huds = [h for h in r.daemon.huds if h[2] == "TEXT"]
+    assert any("You have Chrome open with three tabs." in h[3] for h in text_huds)
+    assert not r.daemon.earcons[1:]  # no earcons after switching to text-only mode
+    r.mgr.on_reply_mode({"mode": "voice"})
+    assert r.mgr.s.voice_replies
+    await r.mgr.stop_session()
+
+
 async def test_subtitles_show_both_sides(rig):
     r, s = await live(rig)
     s.push(server(input_text="Open the times.", status="IN_PROGRESS"))

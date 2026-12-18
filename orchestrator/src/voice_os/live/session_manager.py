@@ -184,7 +184,11 @@ class LiveSessionManager:
         if not d or not getattr(d, "connected", False) or self._asking():   # anything drawn over a question would disarm it
             return
         try:
-            hold = min(12.0, 2.5 + len(title + detail) / 18) if style in ("done", "error", "info") else 20.0
+            if not self.s.voice_replies:
+                earcon = None
+                hold = min(20.0, 5.0 + len(title + detail) / 14) if style in ("done", "error", "info") else 25.0
+            else:
+                hold = min(12.0, 2.5 + len(title + detail) / 18) if style in ("done", "error", "info") else 20.0
             await d.hud(title, detail, style, hold, badge)
             if earcon:
                 await d.earcon(earcon)
@@ -377,7 +381,10 @@ class LiveSessionManager:
             if epoch != self._epoch:
                 return False
             self._start_tasks(video=True)
-            self._ui("Skydive live", "talk normally", "running", earcon="ack")
+            if self.s.voice_replies:
+                self._ui("Skydive live", "talk normally", "running", earcon="ack")
+            else:
+                self._ui("Skydive live (text only)", "replies written here — silent", "running", "TEXT")
             return True
         except Exception as e:  # noqa: BLE001
             if epoch == self._epoch:
@@ -440,6 +447,21 @@ class LiveSessionManager:
             await self.stop_session("user")
         else:
             await self.start_session()
+
+    def set_voice_replies(self, enabled: bool) -> None:
+        """Switch live between spoken + HUD replies and silent text-only HUD replies."""
+        enabled = bool(enabled)
+        self.s.voice_replies = enabled
+        if not enabled:
+            self._flush_playback()
+            if self._audio_on:
+                self._spawn(self._silence())
+
+    def on_reply_mode(self, p: dict[str, Any]) -> None:
+        if "voice_replies" in p:
+            self.set_voice_replies(bool(p["voice_replies"]))
+        elif "mode" in p:
+            self.set_voice_replies(str(p["mode"]).lower() not in ("text", "silent", "quiet", "mute", "off"))
 
     def on_toggle(self, _params: dict[str, Any] | None = None) -> None:
         self._spawn(self.toggle_session())
@@ -680,7 +702,12 @@ class LiveSessionManager:
             self._answered, self._last_words = True, self.clock()
             if not self.inflight and self._calls.empty():
                 await self._arm(False)              # finished acting and now speaking: user moving the mouse must not cut speech off
-            self._ui("".join(self._reply).strip()[:400], "", "running", "SPEAKING")
+            full = "".join(self._reply).strip()
+            if self.s.voice_replies:
+                self._ui(full[:400], "", "running", "SPEAKING")
+            else:
+                asked = (self.task.utterance[:60].rstrip(".") if self.task and self.task.utterance else "Skydive")
+                self._ui(asked, full[:500], "running", "TEXT")
         for part in (sc.model_turn.parts or []) if sc.model_turn else []:
             blob = part.inline_data
             if blob and blob.data:
@@ -803,13 +830,15 @@ class LiveSessionManager:
             return
         asked = t.utterance[:60].rstrip(".") or "Done"
         failed = self._failed()
-        sound = None if self.s.voice_replies and self._audio_on else ("error" if failed else "done")
+        sound = None if (not self.s.voice_replies or (self.s.voice_replies and self._audio_on)) else ("error" if failed else "done")
         if self._did and failed:                                # a failure is never shown as done, whatever was said
             partly = not self._last_error and any(x.endswith(" ok") for x in self._did)     # refused once, something else worked
-            self._ui(("Partly refused: " if partly else "Didn't work: ") + asked[:44], (self._last_error or reply)[:300], "error",
-                     earcon=sound)
+            self._ui(("Partly refused: " if partly else "Didn't work: ") + asked[:44], (self._last_error or reply)[:400], "error",
+                     badge=("TEXT" if not self.s.voice_replies else "LIVE"), earcon=sound)
         elif self._did:
-            self._ui(asked, reply[:400], "done", earcon=sound)
+            self._ui(asked, reply[:500], "done", badge=("TEXT" if not self.s.voice_replies else "LIVE"), earcon=sound)
+        elif not self.s.voice_replies and reply:
+            self._ui(asked if t.utterance else "Skydive", reply[:500], "info", badge="TEXT")
         else:
             self._ui(reply[:400] or "Listening…", "", "info")
         message = (self._last_error or reply) if failed else reply

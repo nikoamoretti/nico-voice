@@ -869,12 +869,19 @@ async def run_skydive(orch: Orchestrator, cfg: Config, autostart: bool = False) 
     def on_quit(_p: dict[str, Any]) -> None:
         quit_event.set()
 
-    handlers = {"session.toggle": orch.live.on_toggle, "live_audio.mic_chunk": orch.live.on_mic_chunk,
+    handlers = {"session.toggle": orch.live.on_toggle, "session.reply_mode": orch.live.on_reply_mode,
+                "live_audio.mic_chunk": orch.live.on_mic_chunk,
                 "user.takeover": orch.on_user_takeover, "confirm.return": orch.confirmer.on_return,
                 "system.aborted": orch.on_aborted, "system.resumed": on_resumed, "system.quit": on_quit,
                 "world.changed": orch.on_world_changed, "speech.transcript": on_transcript}
     for topic, handler in handlers.items():
         d.on(topic, handler)
+    try:
+        st = await d.call("system.status", timeout=5.0)
+        if "voice_replies" in st:
+            orch.live.set_voice_replies(bool(st["voice_replies"]))
+    except Exception:  # noqa: BLE001
+        pass
     await _configure_toggle(d, sp)
     try:                                        # before the toggle is claimed, so a first question already has its ears
         await d.call("speech.start", model=str(sp.get("model_version", "v3")), offline=cfg.offline_only, mic=False, timeout=180)

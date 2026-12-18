@@ -97,13 +97,17 @@ final class MenuBarItem: NSObject {
     private let menu = NSMenu()
     private let headerItem = NSMenuItem(title: "VoiceOS — Starting…", action: nil, keyEquivalent: "")
     private let toggleItem = NSMenuItem(title: "Start Skydive", action: #selector(handleToggle), keyEquivalent: "")
+    private let voiceModeItem = NSMenuItem(title: "Reply: Voice + Text", action: #selector(handleVoiceMode), keyEquivalent: "")
+    private let textModeItem = NSMenuItem(title: "Reply: Text Only (Silent)", action: #selector(handleTextMode), keyEquivalent: "")
     private let abortItem = NSMenuItem(title: "Emergency Stop (Double-Esc)", action: #selector(handleAbort), keyEquivalent: "")
     private let resumeItem = NSMenuItem(title: "Resume", action: #selector(handleResume), keyEquivalent: "")
     private let logItem = NSMenuItem(title: "Open Activity Log", action: #selector(handleOpenLog), keyEquivalent: "")
     private let quitItem = NSMenuItem(title: "Quit VoiceOS", action: #selector(handleQuit), keyEquivalent: "")
 
     private(set) var state: MenuBarState = .disconnected
+    private(set) var voiceReplies: Bool = true
     var onToggle: (() -> Void)?
+    var onReplyMode: ((Bool) -> Void)?
     var onAbort: (() -> Void)?
     var onResume: (() -> Void)?
     var onQuit: (() -> Void)?
@@ -119,11 +123,15 @@ final class MenuBarItem: NSObject {
         guard item == nil else { return }
         let s = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         headerItem.isEnabled = false
-        for m in [toggleItem, abortItem, resumeItem, logItem, quitItem] { m.target = self }
+        for m in [toggleItem, voiceModeItem, textModeItem, abortItem, resumeItem, logItem, quitItem] { m.target = self }
         menu.autoenablesItems = false
         menu.addItem(headerItem)
         menu.addItem(.separator())
         menu.addItem(toggleItem)
+        menu.addItem(.separator())
+        menu.addItem(voiceModeItem)
+        menu.addItem(textModeItem)
+        menu.addItem(.separator())
         menu.addItem(abortItem)
         menu.addItem(resumeItem)
         menu.addItem(.separator())
@@ -135,6 +143,7 @@ final class MenuBarItem: NSObject {
         menu.addItem(quitItem)
         s.menu = menu
         item = s
+        setVoiceReplies(voiceReplies)
         update(state)
     }
 
@@ -169,7 +178,15 @@ final class MenuBarItem: NSObject {
         button.setAccessibilityTitle(newState.summary)
     }
 
+    func setVoiceReplies(_ enabled: Bool) {
+        voiceReplies = enabled
+        voiceModeItem.state = enabled ? .on : .off
+        textModeItem.state = enabled ? .off : .on
+    }
+
     @objc private func handleToggle() { onToggle?() }
+    @objc private func handleVoiceMode() { onReplyMode?(true) }
+    @objc private func handleTextMode() { onReplyMode?(false) }
     @objc private func handleAbort() { onAbort?() }
     @objc private func handleResume() { onResume?() }
     @objc private func handleQuit() { onQuit?() }
