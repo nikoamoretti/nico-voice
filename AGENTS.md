@@ -61,6 +61,8 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
   about 0.8 s, with the same commands understood. Tools are then BLOCKING: no `interaction_status` is ever sent (a
   `turn_complete` without one ends the request, once, after all its calls), and speech over a running tool brings
   `tool_call_cancellation` and `interrupted`, so only the call already in flight completes.
+- `silence_duration_ms: 500` (22 Dec 2026, Nico's call): first action about 0.83 s after the last sound, against 1.0 s at 700 and
+  1.3 s at 1000; 300 is no faster than 500. Pauses of 0.4 and 0.6 s inside a synthetic sentence cut nothing off at any setting.
 - Speech arrives at about the speed it is played, so there is little buffered to cut off; `interrupted` follows the user's
   first words by about 0.2 s.
 - Words that have neither been answered nor acted on survive an `interrupted`, and a call talked over while it is being
