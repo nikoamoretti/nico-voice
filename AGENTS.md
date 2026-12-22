@@ -72,6 +72,9 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
   below 3 s. `tests/test_stalled_line.py` freezes a real socket, at no cost.
 - "Prepayment credits are depleted" (1011 at connect) means the Gemini balance is empty. The live evals spend that same balance:
   do not loop them (22 Dec 2026: a day of repeats emptied it).
+- Free tier (a key from a project with no billing), 22 Dec 2026: gemini-4-live understood and acted as on the paid key, and five
+  minutes of a screen changing 45 times a minute used about 45,000 of its 65,000 tokens a minute, never refused. The desktop
+  model gets 20 requests a day there and was often overloaded, so a used-up limit is reported at once and names the other tools.
 - Speech arrives at about the speed it is played, so there is little buffered to cut off; `interrupted` follows the user's
   first words by about 0.2 s.
 - Words that have neither been answered nor acted on survive an `interrupted`, and a call talked over while it is being

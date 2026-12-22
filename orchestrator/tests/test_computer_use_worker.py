@@ -455,6 +455,37 @@ async def test_api_failure_is_reported_not_raised(rig):
     assert not res.ok and "404 model not found" in res.error and "did 1 action" in res.error and res.mutated
 
 
+async def test_a_used_up_limit_is_said_plainly_and_points_to_the_other_tools(rig):
+    """The free tier allows 20 desktop-model requests a day. "close this" then has to go through close_tab or a hotkey."""
+    class RateLimitError(Exception):
+        status_code = 429
+
+    async def spent():
+        raise RateLimitError("Error code: 429 - {'error': {'message': 'Rate limit exceeded for model gemini-4-hydrogen "
+                             "(limit: 20 requests per day on Free Tier). Please retry in 13h57m36s'}}")
+    r = rig()
+    worker(r, Script(spent))
+    _, res = await run(r)
+    assert not res.ok and not res.mutated
+    assert "limit" in res.error and "other tools" in res.error and "Error code" not in res.error
+
+
+def test_a_refusal_is_not_hidden_behind_the_library_retries(cfg, monkeypatch):
+    """The library tries five times over 6 to 7 s before it reports a 429 or 503."""
+    from google import genai
+    seen = {}
+
+    class Client:
+        def __init__(self, **kw):
+            seen.update(kw)
+            self.aio = type("A", (), {"interactions": type("I", (), {"create": None})})
+    monkeypatch.setattr(genai, "Client", Client)
+    w = ComputerUseWorker(ComputerUseSettings.from_config(cfg.models), None, None, None)
+    monkeypatch.setattr(w, "api_key", lambda: "k")
+    w._interactions()
+    assert seen["http_options"].retry_options.attempts == 2
+
+
 def test_settings_from_config(monkeypatch):
     monkeypatch.delenv("VOICE_OS_CU_MODEL", raising=False)
     s = ComputerUseSettings.from_config({"computer_use": {"model": "m1", "default_max_steps": 40, "hard_max_steps": 20,

@@ -211,7 +211,8 @@ class ComputerUseWorker:
                 return None
             from google import genai
             from google.genai import types
-            http = types.HttpOptions(api_version=self.s.api_version) if self.s.api_version else None
+            # One retry: the library's five hide a refusal for 6 to 7 s, and someone is waiting to hear about it.
+            http = types.HttpOptions(api_version=self.s.api_version, retry_options=types.HttpRetryOptions(attempts=2))
             self._create = genai.Client(api_key=key, http_options=http).aio.interactions.create
         return self._create
 
@@ -275,6 +276,8 @@ class ComputerUseWorker:
             except asyncio.TimeoutError:
                 return partial("the desktop agent did not answer in time")
             except Exception as e:  # noqa: BLE001  network, quota, bad model name: said plainly, never raised into the call loop
+                if getattr(e, "status_code", None) == 429 or getattr(e, "code", None) == 429:
+                    return partial("the desktop agent's request limit is used up for now; do it with the other tools instead")
                 return partial(f"the desktop agent failed: {type(e).__name__}: {str(e)[:160]}")
             calls, text = _read_steps(interaction)
             if not calls:
