@@ -61,6 +61,10 @@ Choosing tools:
 - end_session: when the user says goodbye, go to sleep, or stop listening."""
 
 
+# A line that has gone dead looks open: the library's own check (20 s, then 20 s, then 10 s to close) left the user talking to nobody
+# for most of a minute. Measured on a good line with frames going up: 32 ms, at worst 1.5 s (22 Dec 2026). These are seconds.
+LINE_CHECK = {"ping_interval": 2.0, "ping_timeout": 4.0, "close_timeout": 1.0}
+
 MAX_BURST_FPS = 5.0                             # above this the frames would crowd the microphone's uplink
 
 @dataclass
@@ -161,5 +165,5 @@ class GeminiLiveClient:
         if not key:
             raise RuntimeError("no GEMINI_API_KEY / GOOGLE_API_KEY in the environment")
         from google import genai
-        client = genai.Client(api_key=key, http_options=types.HttpOptions(api_version=self.s.api_version))
+        client = genai.Client(api_key=key, http_options=types.HttpOptions(api_version=self.s.api_version, async_client_args=dict(LINE_CHECK)))
         return client.aio.live.connect(model=self.s.model, config=config)

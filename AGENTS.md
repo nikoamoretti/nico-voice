@@ -67,6 +67,11 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - A request that starts with "close" and gets a reply claiming something is closed, gone or not open, with no tool called, is an
   answer from memory: the reply is held, never spoken, and Gemini is sent back once to look (`_look_again`, `stats.rechecks`). It
   still makes the call itself, through the gate. The prompt rule alone left about 1 in 7 (22 Dec 2026). Never have the host close.
+- A dead line looks open. `LINE_CHECK` (ping every 2 s, 4 s to answer, 1 s to close) notices a frozen one in 6 s and resumes the
+  conversation; the library's own timers took 49 s. A good line answers in 32 ms, at worst 1.5 s with frames going up: do not go
+  below 3 s. `tests/test_stalled_line.py` freezes a real socket, at no cost.
+- "Prepayment credits are depleted" (1011 at connect) means the Gemini balance is empty. The live evals spend that same balance:
+  do not loop them (22 Dec 2026: a day of repeats emptied it).
 - Speech arrives at about the speed it is played, so there is little buffered to cut off; `interrupted` follows the user's
   first words by about 0.2 s.
 - Words that have neither been answered nor acted on survive an `interrupted`, and a call talked over while it is being
