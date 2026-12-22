@@ -241,6 +241,8 @@ class TraceCompiler:
             ts = [t.steps[i] for t in group]
             tier = max(s.tier for s in ts)
             args: dict[str, Any] = {}
+            if ts[0].driver == "ax" and "element" in ts[0].args:
+                raise CompileRefused(f"step {i} names a control by its number on one screen; the same number is another control later")
             for key in sorted(ts[0].args):
                 b, ok = self._bind([s.args[key] for s in ts], group, i)
                 if not ok:

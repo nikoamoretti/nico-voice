@@ -110,15 +110,25 @@ class CDPClient:
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._events: list[tuple[str, asyncio.Queue[dict[str, Any]]]] = []
         self._task: asyncio.Task[None] | None = None
+        self.dead = False                       # the browser went away: nothing sent now would ever be answered
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._pump())
 
     async def _pump(self) -> None:
+        try:
+            await self._read()
+        finally:
+            self.dead = True
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(CDPError("browser closed"))
+
+    async def _read(self) -> None:
         while True:
             msg = await self.t.recv()
             if msg is None:
-                break
+                return
             if "id" in msg and msg["id"] in self._pending:
                 fut = self._pending.pop(msg["id"])
                 if not fut.done():
@@ -130,12 +140,11 @@ class CDPClient:
                 for name, q in self._events:
                     if name == msg["method"]:
                         q.put_nowait(msg.get("params", {}))
-        for fut in self._pending.values():
-            if not fut.done():
-                fut.set_exception(CDPError("browser closed"))
 
     async def call(self, method: str, params: dict[str, Any] | None = None, session: str | None = None,
                    timeout: float = 10.0) -> dict[str, Any]:
+        if self.dead:
+            raise CDPError("browser closed")
         self._id += 1
         mid = self._id
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
@@ -143,8 +152,14 @@ class CDPClient:
         msg: dict[str, Any] = {"id": mid, "method": method, "params": params or {}}
         if session:
             msg["sessionId"] = session
-        await self.t.send(msg)
-        return await asyncio.wait_for(fut, timeout)
+        try:
+            await self.t.send(msg)
+            return await asyncio.wait_for(fut, timeout)
+        finally:
+            self._pending.pop(mid, None)
+
+    def unlisten(self, q: asyncio.Queue[dict[str, Any]]) -> None:
+        self._events = [(name, x) for name, x in self._events if x is not q]
 
     def listen(self, method: str) -> asyncio.Queue[dict[str, Any]]:
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -176,6 +191,8 @@ class CDPDriver:
         return shutil.which("chromium") or shutil.which("chrome")
 
     async def ensure_browser(self) -> dict[str, Any]:
+        if self.client and self.client.dead:
+            await self.close()                  # start a new browser; the old one's tabs went with it
         if self.client:
             return {"ok": True, "already": True}
         if self._factory:
@@ -191,8 +208,7 @@ class CDPDriver:
         return {"ok": True, "profile": self.profile_dir, "headless": self.headless}
 
     async def _cdp(self) -> CDPClient:
-        if not self.client:
-            await self.ensure_browser()
+        await self.ensure_browser()
         assert self.client
         return self.client
 
@@ -282,6 +298,8 @@ class CDPDriver:
             return {"ok": True, "mutated": True}
         except asyncio.TimeoutError:
             return {"ok": True, "mutated": False}
+        finally:
+            c.unlisten(q)
 
     async def run(self, op: str, args: dict[str, Any]) -> dict[str, Any]:
         match op:

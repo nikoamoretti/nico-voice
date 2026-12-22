@@ -116,6 +116,7 @@ class LiveSessionManager:
         self._play_gen = 0
         self._calls: asyncio.Queue[tuple[Any, Any]] = asyncio.Queue()
         self._cancelled: set[str] = set()
+        self._orphans: set[str] = set()         # calls made in a conversation that could not be resumed
         self._current: Any = None               # the function call being worked on
         self._exec: asyncio.Task[Any] | None = None
         self._resume_handle: str | None = None
@@ -149,11 +150,12 @@ class LiveSessionManager:
     def _reset_turn(self) -> None:
         self._utter: list[str] = []
         self._reply: list[str] = []
-        self._did: list[str] = []
+        self._did: list[str] = []               # one line per action
         self._turn_calls = 0
         self._last_error = self._failed_tool = ""
         self._answered = False                  # the model has responded to the words so far; new words start a new request
         self._logged = False
+        self._turn_began = self.clock()
 
     # -- state ---------------------------------------------------------------------------------------------
     @property
@@ -264,7 +266,7 @@ class LiveSessionManager:
             return 1.0 / max(self.s.video_burst_fps, self.s.video_fps, 0.1)
         return 1.0 / max(self.s.video_fps, 0.1)
 
-    async def _send_frame(self, force: bool = False) -> bool:
+    async def _send_frame(self, force: bool = False, capped: bool = True) -> bool:
         async with self._frame_lock:            # one capture at a time, and a tool result waits for the frame ahead of it
             session = self.session
             if not self.daemon or session is None:
@@ -272,12 +274,13 @@ class LiveSessionManager:
             horizon = self.clock() - 60.0
             while self._frame_times and self._frame_times[0] <= horizon:
                 self._frame_times.popleft()
-            if not force and len(self._frame_times) >= self.s.video_max_frames_per_minute:
+            if capped and not force and len(self._frame_times) >= self.s.video_max_frames_per_minute:
                 self.stats.frames_rate_limited += 1          # the cap: not even a capture is asked for
                 return False
             try:
                 meta = await self.daemon.call("screen.capture_frame", max_width=self.s.frame_max_width, quality=self.s.jpeg_quality,
-                                              only_if_changed=not force, min_dirty_tiles=1, timeout=8)
+                                              only_if_changed=not force, min_dirty_tiles=1, timeout=8,
+                                              since_hash=self.gate.last_hash or "")    # others take screenshots too
                 if force:
                     if not meta.get("jpeg_b64"):
                         return False
@@ -306,15 +309,16 @@ class LiveSessionManager:
             await self._send_frame()
 
     async def _settle_frame(self) -> None:
-        """App launches and page loads take a moment: look after a pause, and once more if nothing has moved yet."""
+        """App launches and page loads take a moment: look after a pause, and once more if nothing has moved yet. This picture is
+        the answer to a tool call, so the per-minute cap does not apply; an unchanged screen is still not sent."""
         sent_before = self.stats.frames_sent
         await self._sleep(self.s.post_action_settle_ms / 1000.0)
-        if await self._send_frame():
+        if await self._send_frame(capped=False):
             return
         if self.stats.frames_sent > sent_before:        # the burst loop already showed the change: no second wait
             return
         await self._sleep(self.s.settle_retry_ms / 1000.0)
-        await self._send_frame()
+        await self._send_frame(capped=False)
 
     # -- connection ----------------------------------------------------------------------------------------
     async def _connect(self, resume: str | None = None) -> tuple[Any, Any]:
@@ -350,6 +354,20 @@ class LiveSessionManager:
             loops += [self._uplink_loop(), self._player_loop(), self._video_loop(), self._watchdog()]
         self._tasks = [asyncio.ensure_future(c) for c in loops]
 
+    async def _open_both(self) -> tuple[Any, Any]:
+        """The microphone and the connection, at the same time: neither needs the other. If one fails, the other is let go."""
+        connecting = asyncio.ensure_future(self._connect())
+        waits: list[asyncio.Future[Any]] = [connecting]
+        if self.daemon:
+            waits.insert(0, asyncio.ensure_future(self.daemon.call("live_audio.start", timeout=20.0)))
+        done = await asyncio.gather(*waits, return_exceptions=True)
+        failed = next((x for x in done if isinstance(x, BaseException)), None)
+        if failed is not None:
+            if not isinstance(done[-1], BaseException):
+                await self._exit(done[-1][0])
+            raise failed
+        return done[-1]
+
     async def start_session(self) -> bool:
         if self.active or self._starting:
             return True
@@ -365,15 +383,11 @@ class LiveSessionManager:
                 await asyncio.shield(self._teardown)
                 if epoch != self._epoch:
                     return False
-            if self.daemon:
-                await self.daemon.call("live_audio.start", timeout=20.0)
-            if epoch != self._epoch:
-                return False
-            self._audio_on = True
-            cm, session = await self._connect()
+            cm, session = await self._open_both()
             if epoch != self._epoch:
                 await self._exit(cm)
                 return False
+            self._audio_on = True
             self._adopt(cm, session)
             self.active, self._halted, self._quick_drops = True, False, 0
             await self._send_context()
@@ -622,6 +636,8 @@ class LiveSessionManager:
             self.stats.reconnects += 1
             if handle is None:
                 self._unsent, self._unsent_note = [], False     # a fresh conversation does not know those calls
+                pending = [item[0] for item in self._calls._queue] + ([self._current] if self._current is not None else [])
+                self._orphans.update(fc.id for fc in pending)
                 await self._send_context()
             await self._flush_unsent()
             await self._send_frame(force=True)
@@ -860,7 +876,7 @@ class LiveSessionManager:
             self.orch.note("live", t.utterance, why="talk")
             return
         from ..main import RunResult
-        self.orch.note("live", t.utterance, RunResult(t.id, t.utterance, not self._failed(), "live",
+        self.orch.note("live", t.utterance, RunResult(t.id, t.utterance, not self._failed(), "live", ms=(self.clock() - self._turn_began) * 1000,
                                                       message=f"[{'; '.join(self._did)}] {''.join(self._reply).strip()}"[:300]))
 
     # -- tools ---------------------------------------------------------------------------------------------
@@ -873,6 +889,11 @@ class LiveSessionManager:
 
     async def _respond(self, fc: Any, payload: dict[str, Any]) -> None:
         if fc.id in self._cancelled:
+            return
+        if fc.id in self._orphans:                          # its name and outcome only: what it read stays untrusted data
+            self._orphans.discard(fc.id)
+            await self._send_note(f"[Host note, not the user speaking] Before the connection was renewed, {fc.name} was asked for: "
+                                  + ("it is done." if payload.get("ok") else "it did not work."))
             return
         if self.session is not None:
             try:

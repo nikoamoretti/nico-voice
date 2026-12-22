@@ -9,6 +9,7 @@ import itertools
 import json
 import os
 import stat
+import sys
 import time
 from typing import Any, Awaitable, Callable
 
@@ -48,6 +49,8 @@ class DaemonClient:
         self._latest: dict[str, Any] | None = None
         self._latest_ts = 0.0
         self.connected = False
+        self.lost = asyncio.Event()             # the daemon hung up, or we did
+        self._running: set[asyncio.Task[Any]] = set()    # handlers still at work: the loop itself only keeps weak references
 
     async def connect(self, retries: int = 20, delay: float = 0.25) -> None:
         last: Exception | None = None
@@ -56,6 +59,7 @@ class DaemonClient:
                 check_socket_security(self.path)
                 self._reader, self._writer = await asyncio.open_unix_connection(self.path, limit=4 * 1024 * 1024)
                 self.connected = True
+                self.lost.clear()
                 self._read_task = asyncio.create_task(self._read_loop())
                 return
             except InsecureSocket:
@@ -101,26 +105,37 @@ class DaemonClient:
                         fut.set_result(msg.get("result"))
                 elif "method" in msg:
                     for h in self._handlers.get(msg["method"], []):
-                        res = h(msg.get("params", {}))
-                        if asyncio.iscoroutine(res):
-                            asyncio.create_task(res)
+                        self._notify(msg["method"], h, msg.get("params", {}))
         except (asyncio.CancelledError, ConnectionError):
             pass
         finally:
             self.connected = False
+            self.lost.set()
             for fut in self._pending.values():
                 if not fut.done():
                     fut.set_exception(ConnectionError("daemon connection lost"))
 
+    def _notify(self, method: str, handler: Handler, params: dict[str, Any]) -> None:
+        """One listener's mistake is reported, and is neither the connection's problem nor the next listener's."""
+        try:
+            res = handler(params)
+        except Exception as e:  # noqa: BLE001
+            print(f"{method} handler failed: {type(e).__name__}", file=sys.stderr, flush=True)
+            return
+        if asyncio.iscoroutine(res):
+            t = asyncio.create_task(res)
+            self._running.add(t)
+            t.add_done_callback(self._running.discard)
+
     async def call(self, method: str, timeout: float = 10.0, **params: Any) -> Any:
-        if not self._writer:
-            raise ConnectionError("not connected")
+        if not self._writer or not self.connected:
+            raise ConnectionError("not connected to the daemon")
         rid = next(self._ids)
         fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
-        self._writer.write((json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}) + "\n").encode())
-        await self._writer.drain()
         try:
+            self._writer.write((json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}) + "\n").encode())
+            await self._writer.drain()
             return await asyncio.wait_for(fut, timeout)
         finally:
             self._pending.pop(rid, None)
@@ -135,6 +150,10 @@ class DaemonClient:
         snap = await self.call("world.get_snapshot", include_tree=include_tree)
         self._latest, self._latest_ts = snap, time.monotonic()
         return snap
+
+    def forget_snapshot(self) -> None:
+        """The screen has changed: what was read before says nothing about now."""
+        self._latest = None
 
     def cached_snapshot(self, max_age: float = 0.5) -> dict[str, Any] | None:
         if self._latest and time.monotonic() - self._latest_ts <= max_age:

@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -74,6 +75,7 @@ class SnapshotManager:
         self.base = Path(os.path.expanduser(base_dir))
         self.max_bytes = max_bytes
         self.keep = keep
+        self._busy = threading.RLock()          # called from worker threads: one change to the index at a time
         self.base.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.base, 0o700)
 
@@ -115,6 +117,10 @@ class SnapshotManager:
         return out
 
     def snapshot(self, task_id: str, paths: list[str]) -> Snapshot:
+        with self._busy:
+            return self._snapshot(task_id, paths)
+
+    def _snapshot(self, task_id: str, paths: list[str]) -> Snapshot:
         paths = self._dedupe(paths)
         for p in paths:
             if os.path.exists(p):
@@ -149,6 +155,10 @@ class SnapshotManager:
         return snap
 
     def undo(self, snap_id: str) -> list[str]:
+        with self._busy:
+            return self._undo(snap_id)
+
+    def _undo(self, snap_id: str) -> list[str]:
         snap = self.load(snap_id)
         if snap.undone:
             return []
@@ -170,13 +180,14 @@ class SnapshotManager:
         return restored
 
     def undo_last(self) -> tuple[str, list[str]] | None:
-        for snap_id in reversed(self._load_index()):
-            try:
-                snap = self.load(snap_id)
-            except FileNotFoundError:
-                continue
-            if not snap.undone:
-                return snap_id, self.undo(snap_id)
+        with self._busy:
+            for snap_id in reversed(self._load_index()):
+                try:
+                    snap = self.load(snap_id)
+                except FileNotFoundError:
+                    continue
+                if not snap.undone:
+                    return snap_id, self.undo(snap_id)
         return None
 
     def list(self) -> list[Snapshot]:

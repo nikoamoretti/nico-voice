@@ -94,15 +94,17 @@ class LSPClient:
 
     async def stop(self) -> None:
         if self.proc and self.proc.returncode is None:
-            try:
-                await asyncio.wait_for(self.request("shutdown", None, 2), 2)
-                await self.notify("exit", None)
-            except Exception:  # noqa: BLE001
-                pass
+            if self.ready:                      # one that never came up has nothing to say goodbye to
+                try:
+                    await asyncio.wait_for(self.request("shutdown", None, 2), 2)
+                    await self.notify("exit", None)
+                except Exception:  # noqa: BLE001
+                    pass
             try:
                 self.proc.kill()
             except ProcessLookupError:
                 pass
+            await self.proc.wait()
         if self._reader_task:
             self._reader_task.cancel()
 
@@ -127,6 +129,9 @@ class LSPDriver:
         try:
             await c.start()
             self.clients[lang] = c
+        except asyncio.CancelledError:          # shutting down: it runs in its own process group, so nobody else will stop it
+            await c.stop()
+            raise
         except Exception:  # noqa: BLE001  fall back to ripgrep
             await c.stop()
 
@@ -172,7 +177,13 @@ class LSPDriver:
             proc = await asyncio.create_subprocess_exec(
                 rg, "--no-heading", "-n", "--max-count", "5", "-e", pattern, "--", root,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-            out, _ = await asyncio.wait_for(proc.communicate(), 10)
+            try:
+                out, _ = await asyncio.wait_for(proc.communicate(), 10)
+            except asyncio.TimeoutError:
+                raise LSPError("the search took too long") from None
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
             lines = out.decode(errors="replace").splitlines()[:20]
             if lines:
                 return {"ok": True, "source": f"ripgrep:{label}", "results": lines}
@@ -187,6 +198,9 @@ class LSPDriver:
         raise LSPError(f"unsupported lsp op {op}")
 
     async def close(self) -> None:
+        for t in self._warm_tasks:
+            t.cancel()
+        await self.wait_warm()
         for c in self.clients.values():
             await c.stop()
         self.clients.clear()

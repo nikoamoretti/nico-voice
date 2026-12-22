@@ -74,6 +74,7 @@ class Confirmer:
         self.daemon, self.timeout, self.decider = daemon, timeout, decider
         self.phrases = {" ".join(normalize(p)) for p in phrases}
         self._fut: asyncio.Future[bool] | None = None
+        self._turn = asyncio.Lock()         # one question on screen at a time; the next waits for its answer
         self.pending_diff = ""
         self.clock: Callable[[], float] = time.monotonic
         self._asked_at = 0.0
@@ -92,6 +93,11 @@ class Confirmer:
             return await self.decider(diff)
         if not self.daemon:
             return False  # nobody can confirm: refuse
+        async with self._turn:
+            return await self._ask(diff, headline)
+
+    async def _ask(self, diff: str, headline: str) -> bool:
+        assert self.daemon
         self._fut = asyncio.get_running_loop().create_future()
         self.pending_diff = diff
         self._asked_at = self.clock()
@@ -169,6 +175,7 @@ def infer_slots(utterance: str, steps: list[Step]) -> dict[str, str]:
     return slots
 
 
+KEEP_RESULTS = 32                       # finished tasks whose result can still be asked for
 SPECULATIVE_BUILTINS = frozenset({"world_snapshot", "ocr_scan_window"})
 
 
@@ -196,6 +203,7 @@ class Orchestrator:
         self._prefetch: dict[str, asyncio.Task[DAGResult]] = {}
         self._prefetch_ever: set[str] = set()
         self._settle = asyncio.Event()
+        self._spawned: set[asyncio.Task[Any]] = set()
         self.activity_log: str | None = None
         self.live: Any = None            # LiveSessionManager, attached by build_live()
         self.compiler = TraceCompiler(traces) if traces else None
@@ -211,6 +219,12 @@ class Orchestrator:
         task.ctx.interactive = self.supervised and self.gate.interactive_mode
         return task
 
+    def _spawn(self, coro: Awaitable[Any]) -> None:
+        """Fire and forget, but held on to: the event loop alone may drop a task that nobody references."""
+        t = asyncio.ensure_future(coro)
+        self._spawned.add(t)
+        t.add_done_callback(self._spawned.discard)
+
     # -- world state ------------------------------------------------------------------------------
     async def world(self, tree: bool = False) -> dict[str, Any]:
         if not self.daemon:
@@ -222,14 +236,18 @@ class Orchestrator:
 
     def on_world_changed(self, _: dict[str, Any]) -> None:
         self._settle.set()
+        self._forget_world()
+
+    def _forget_world(self) -> None:
+        forget = getattr(self.daemon, "forget_snapshot", None)
+        if forget:
+            forget()
 
     async def _settle_wait(self) -> None:
-        """Wait for the daemon's AXObserver/world.changed event instead of sleeping or taking a screenshot."""
+        """Wait for the daemon's AXObserver/world.changed event instead of sleeping or taking a screenshot. An event that came
+        while the action was still running counts: `run_step` clears the flag before it acts, not here."""
+        await self._settle.wait()
         self._settle.clear()
-        try:
-            await asyncio.wait_for(self._settle.wait(), 0.35)
-        except asyncio.TimeoutError:
-            pass
 
     async def _ui(self, title: str, detail: str = "", style: str = "info", earcon: str | None = None) -> None:
         if not self.daemon or not self.daemon.connected or self.confirmer.pending:
@@ -246,6 +264,16 @@ class Orchestrator:
         return self._locks.setdefault(path, asyncio.Lock())
 
     async def run_step(self, task: "TaskRun", step: Step, resolved: dict[str, Any], results: dict[str, Any]) -> dict[str, Any]:
+        """One step, holding the files it may change for exactly as long as it runs, whoever called it."""
+        held: list[asyncio.Lock] = []
+        try:
+            return await self._step(task, step, resolved, results, held)
+        finally:
+            for lock in held:
+                lock.release()
+
+    async def _step(self, task: "TaskRun", step: Step, resolved: dict[str, Any], results: dict[str, Any],
+                    held: list[asyncio.Lock]) -> dict[str, Any]:
         cmd = resolved.get("cmd")
         args = resolved.get("args") or {}
         if step.driver == "hid" and not step.app and self.daemon:      # "close tab" acts on whatever is in front; the host says what that is
@@ -274,10 +302,11 @@ class Orchestrator:
         if decision.verdict == Verdict.SNAPSHOT:
             try:
                 paths = sorted(set(decision.snapshot_paths))
-                for p in paths:
-                    await self._lock_for(p).acquire()
-                task.held.extend(paths)
-                self.snapshots.snapshot(task.id, paths)
+                for p in paths:                         # sorted, so two tasks never wait for each other
+                    lock = self._lock_for(p)
+                    await lock.acquire()
+                    held.append(lock)
+                await asyncio.to_thread(self.snapshots.snapshot, task.id, paths)
             except SnapshotTooLarge as e:
                 decision = Decision(Verdict.CONFIRM, 2, decision.reasons + [str(e)], diff=decision.diff or self.gate.describe(action))
         confirmed = False
@@ -293,17 +322,20 @@ class Orchestrator:
             confirmed = True
             if approved_snapshot:
                 try:
-                    self.snapshots.snapshot(task.id, approved_snapshot)
+                    await asyncio.to_thread(self.snapshots.snapshot, task.id, approved_snapshot)
                 except SnapshotTooLarge:
                     pass                      # they have already said yes to losing it
         if decision.tier > 0 and _pre_eou.get():
             self.metrics["mutating_executed_pre_eou"] += 1
 
         if decision.tier > 0:
-            asyncio.ensure_future(self._ui(f"{step.driver} {step.op or ''}".strip(), " ".join(action.cmd or [])[:80], "running"))
+            self._spawn(self._ui(f"{step.driver} {step.op or ''}".strip(), " ".join(action.cmd or [])[:80], "running"))
         if not confirmed:                               # their yes is newer than anything said before it
             self._still_wanted(task)
+        self._settle.clear()
         result = await self._dispatch(action, step, decision)
+        if decision.tier > 0:
+            self._forget_world()
         self.gate.after_run(action, decision, result.get("output"), task.ctx)
         if step.taints and not decision.taint_source:
             task.ctx.mark_tainted(result.get("output", ""), "alias")
@@ -373,7 +405,7 @@ class Orchestrator:
 
     async def _builtin(self, op: str) -> dict[str, Any]:
         if op == "undo_last":
-            res = self.snapshots.undo_last()
+            res = await asyncio.to_thread(self.snapshots.undo_last)
             if not res:
                 return {"ok": True, "output": "nothing to undo"}
             sid, restored = res
@@ -399,14 +431,7 @@ class Orchestrator:
             return await self.run_step(task, step, resolved, results)
         ex = DAGExecutor(runner, (lambda: self.world(False)) if self.daemon else None,
                          self._settle_wait if self.daemon else None)
-        try:
-            return await ex.run(steps, allow_mutating=allow_mutating, slots=slots)
-        finally:
-            for p in task.held:
-                lock = self._locks.get(p)
-                if lock and lock.locked():
-                    lock.release()
-            task.held.clear()
+        return await ex.run(steps, allow_mutating=allow_mutating, slots=slots)
 
     # -- speculative, read-only, pre-EOU ----------------------------------------------------------
     def on_interim(self, text: str, stability: float) -> None:
@@ -656,7 +681,8 @@ class Orchestrator:
                 return await self.handle(utterance, source)
         t = asyncio.ensure_future(guarded())
         self.tasks[tid] = t
-        t.add_done_callback(lambda _t, tid=tid: None)
+        for old in [k for k, v in self.tasks.items() if v.done()][:-KEEP_RESULTS]:
+            del self.tasks[old]
         return tid
 
     def cancel_running(self) -> bool:
@@ -694,7 +720,7 @@ class Orchestrator:
             await self.live.abort(reason)
 
     def on_aborted(self, params: dict[str, Any]) -> None:
-        asyncio.ensure_future(self.abort(params.get("reason", "daemon")))
+        self._spawn(self.abort(params.get("reason", "daemon")))
 
     async def resume(self) -> None:
         self.paused = False
@@ -710,7 +736,6 @@ class TaskRun:
     ctx: TaskContext = field(init=False)
     decisions: dict[str, Decision] = field(default_factory=dict)
     step_tainted: dict[str, bool] = field(default_factory=dict)
-    held: list[str] = field(default_factory=list)
     max_tier: int = 0
     denied: bool = False
     declined: bool = False
@@ -806,14 +831,17 @@ async def run_voice(orch: Orchestrator, cfg: Config) -> None:
     d.on("confirm.return", orch.confirmer.on_return)
     d.on("system.aborted", orch.on_aborted)
     d.on("user.takeover", orch.on_user_takeover)
-    d.on("world.changed", lambda p: (orch.on_world_changed(p), asyncio.ensure_future(d.snapshot(include_tree=True)))[0])
+    d.on("world.changed", lambda p: (orch.on_world_changed(p), orch._spawn(d.snapshot(include_tree=True)))[0])
     await d.subscribe(["audio.frame", "confirm.return", "system.aborted", "user.takeover", "world.changed"])
     orch.drivers.lsp.warm(orch.project_dir)
     await d.call("audio.start")
     await d.hud("voice-os listening", "", "info", 1.5)
     print("listening. Ctrl-C to quit.", flush=True)
-    while True:
-        frame = await frames.get()
+    while d.connected:
+        try:
+            frame = await asyncio.wait_for(frames.get(), 5)
+        except asyncio.TimeoutError:
+            continue
         for ev in await asr.feed(frame):
             eou.set_text(ev.text)
             orch.on_interim(ev.text, ev.stability)
@@ -829,6 +857,22 @@ async def run_voice(orch: Orchestrator, cfg: Config) -> None:
                     await orch.resume()
                     continue
                 orch.submit(text)
+    print(DAEMON_GONE, file=sys.stderr, flush=True)
+
+
+DAEMON_GONE = "macos-daemon went away: stopping. Start both again with scripts/run.sh."
+
+
+async def _until_quit(d: DaemonClient, quit_event: asyncio.Event) -> None:
+    """Until asked to quit, or until there is no daemon left to be useful with: never a process nobody can reach."""
+    waits = [asyncio.ensure_future(quit_event.wait()), asyncio.ensure_future(d.lost.wait())]
+    try:
+        await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for w in waits:
+            w.cancel()
+    if d.lost.is_set() and not quit_event.is_set():
+        print(DAEMON_GONE, file=sys.stderr, flush=True)
 
 
 def voice_mode(cfg: Config, local_only: bool, live_available: bool) -> str:
@@ -895,7 +939,7 @@ async def run_skydive(orch: Orchestrator, cfg: Config, autostart: bool = False) 
     print(f"Skydive ready: {how} to start and stop; double-tap Escape or ⌃⌥⌘K stops everything. Ctrl-C to quit.", flush=True)
     if autostart:
         await orch.live.start_session()
-    await quit_event.wait()
+    await _until_quit(d, quit_event)
 
 
 async def run_local_voice(orch: Orchestrator, cfg: Config) -> None:
@@ -913,7 +957,7 @@ async def run_local_voice(orch: Orchestrator, cfg: Config) -> None:
         plain = " ".join(normalize(text))
         if orch.paused:
             if means_resume(text):
-                asyncio.ensure_future(orch.resume())
+                orch._spawn(orch.resume())
             return
         if plain in ("stop", "stop it", "cancel", "cancel that", "stop that", "never mind"):
             if orch.cancel_running():
@@ -942,7 +986,7 @@ async def run_local_voice(orch: Orchestrator, cfg: Config) -> None:
     await d.call("speech.set_vocabulary", terms=[w for ph, _ in orch.tier0.phrases for w in ph.split()])
     await d.hud("voice-os listening", "on this Mac only", "info", 2.0, "LOCAL")
     print(f"listening (local only, {sp.get('model_version', 'v3')} on Neural Engine). Ctrl-C to quit.", flush=True)
-    await asyncio.Event().wait()
+    await _until_quit(d, asyncio.Event())
 
 
 CHECK_DIR = os.path.expanduser("~/.voice-os/workspace")

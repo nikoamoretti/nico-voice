@@ -151,6 +151,12 @@ class ToolResult:
         return {**d, **self.window}
 
 
+async def _find_app(name: str) -> str | None:
+    """Any app on disk by that name. Spotlight may take a second, so it runs beside the conversation, not in its way."""
+    from ..brain.phonetic import spotlight_find_app
+    return await asyncio.to_thread(spotlight_find_app, name)
+
+
 @dataclass
 class LiveToolRouter:
     """Maps a model tool call to a Step and runs it through the orchestrator's gate."""
@@ -159,6 +165,7 @@ class LiveToolRouter:
     geometry: DisplayGeometry | None = None
     phonetic: PhoneticAppIndex | None = None
     sleep: Any = asyncio.sleep
+    find_app: Any = _find_app
     computer_use: Any = None                    # ComputerUseWorker for run_desktop_task (None: not offered)
 
     def set_geometry(self, g: DisplayGeometry | None) -> None:
@@ -275,8 +282,7 @@ class LiveToolRouter:
                 return ToolResult(False, error="invalid app name")
             hit = self.phonetic.resolve(app) if self.phonetic else None
             if self.phonetic and not hit:
-                from ..brain.phonetic import spotlight_find_app
-                found = spotlight_find_app(app)
+                found = await self.find_app(app)
                 if found and not self.orch.gate.is_denied_app(found):
                     return Step(id=sid, driver="app", op="open", args={"name": found}, mutating=True, tier_hint=1)
                 sugg = [a for a in self.phonetic.suggest(app) if not self.orch.gate.is_denied_app(a)]
@@ -364,6 +370,8 @@ class LiveToolRouter:
                     dy, dx = int(a.get("dy", 0)), int(a.get("dx", 0))
                 except (TypeError, ValueError):
                     return ToolResult(False, error="dy and dx must be numbers")
+                if not dy and not dx:
+                    return ToolResult(False, error="say how far: dy (or dx) in pixels, negative dy scrolls down")
                 return Step(id=sid, driver="hid", op="scroll", args={"x": px, "y": py, "dy": dy, "dx": dx, "window_title": title},
                             app=front, mutating=True, tier_hint=0)
             return Step(id=sid, driver="hid", op="click", args={"x": px, "y": py, "button": str(a.get("button", "left")),

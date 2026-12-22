@@ -199,6 +199,9 @@ StepRunner = Callable[[Step, dict[str, Any], dict[str, Any]], Awaitable[Any]]
 # runner(step, {"args": resolved args, "cmd": resolved argv}, results_so_far) -> result
 
 
+SETTLE_S = 0.35                         # how long an action has to show the result it promised
+
+
 class DAGExecutor:
     """Runs a validated step list in dependency order; independent read-only steps run concurrently."""
 
@@ -260,14 +263,21 @@ class DAGExecutor:
             resolved = {"args": _fill_slots(args, slots), "cmd": _fill_slots(cmd, slots)}
             res = await self.run_step(step, resolved, results)
             if self.state_fn and step.post:
-                if self.settle:
-                    await self.settle()
-                state = await self.state_fn()
-                for a in step.post:
-                    a = a.model_copy(update={"value": _fill_slots(a.value, slots)})
-                    if not a.check(state):
-                        return StepOutcome(step, False, res, f"postcondition failed: {a.key} {a.op} {a.value!r}",
-                                           (time.perf_counter() - t0) * 1000)
+                wanted = [a.model_copy(update={"value": _fill_slots(a.value, slots)}) for a in step.post]
+                deadline = time.perf_counter() + SETTLE_S
+                while True:                             # look again after every event: the first one may be about something else
+                    state = await self.state_fn()
+                    bad = next((a for a in wanted if not a.check(state)), None)
+                    left = deadline - time.perf_counter()
+                    if bad is None or not self.settle or left <= 0:
+                        break
+                    try:
+                        await asyncio.wait_for(self.settle(), left)
+                    except asyncio.TimeoutError:
+                        pass
+                if bad is not None:
+                    return StepOutcome(step, False, res, f"postcondition failed: {bad.key} {bad.op} {bad.value!r}",
+                                       (time.perf_counter() - t0) * 1000)
             return StepOutcome(step, True, res, "", (time.perf_counter() - t0) * 1000)
         except MutationBlocked:
             raise

@@ -81,7 +81,7 @@ class CLIDriver:
         argv = [os.path.expanduser(a) if a.startswith("~") else a for a in argv]
         cwd = os.path.expanduser(cwd or self.default_cwd)
         os.makedirs(cwd, exist_ok=True)
-        sandboxed = self._use_sandbox()
+        sandboxed = await asyncio.to_thread(self._use_sandbox)       # the first call tries sandbox-exec out
         full = ["/usr/bin/sandbox-exec", "-p", sbpl_profile(self.deny_paths, allow_network), *argv] if sandboxed else argv
         t0 = time.perf_counter()
         try:
@@ -124,6 +124,8 @@ class CLIDriver:
             out = err = b""
             await proc.wait()
         finally:
+            if proc.returncode is None:                  # cancelled: it goes with the task, while we still know it
+                self._killpg(proc, signal.SIGKILL)
             self._live.discard(proc)
             tr = getattr(proc, "_transport", None)       # release the pipe transport now, not at garbage collection
             if tr is not None:

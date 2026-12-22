@@ -20,6 +20,10 @@ def chunk(fill=1, n=640):
     return {"pcm_b64": base64.b64encode(bytes([fill, 0]) * n).decode(), "rate": 16000}
 
 
+async def not_on_disk(_name):
+    return None
+
+
 def make_rig(cfg, tmp_path, monkeypatch, *, frames=None, decider=None, front="Google Chrome", title="Example Domain", tree=None,
              supervised=True, daemon=None):
     monkeypatch.setenv("GEMINI_API_KEY", "test-not-real")
@@ -44,6 +48,7 @@ def make_rig(cfg, tmp_path, monkeypatch, *, frames=None, decider=None, front="Go
 
     m = build_live(o, cfg, connector=conn, clock=clock, sleep=fast_sleep, ticker=never)
     m.apps = APPS
+    m.router.find_app = not_on_disk
     m.router.set_geometry(DisplayGeometry(0, 0, 1440, 900, 2.0))
     return type("Rig", (), dict(orch=o, daemon=daemon, mgr=m, conn=conn, clock=clock, asked=asked, sleeps=sleeps))
 
