@@ -62,7 +62,8 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
   `turn_complete` without one ends the request, once, after all its calls), and speech over a running tool brings
   `tool_call_cancellation` and `interrupted`, so only the call already in flight completes.
 - `silence_duration_ms: 500` (22 Dec 2026, Nico's call): first action about 0.83 s after the last sound, against 1.0 s at 700 and
-  1.3 s at 1000; 300 is no faster than 500. Pauses of 0.4 and 0.6 s inside a synthetic sentence cut nothing off at any setting.
+  1.3 s at 1000; 300 is no faster than 500. A sentence is cut in two by a pause about
+  0.2 s longer than the setting: at 500, never at 0.6 s, always from 0.7 s; at 600, from 0.8 s; at 700, not at 0.8 s.
 - A request that starts with "close" and gets a reply claiming something is closed, gone or not open, with no tool called, is an
   answer from memory: the reply is held, never spoken, and Gemini is sent back once to look (`_look_again`, `stats.rechecks`). It
   still makes the call itself, through the gate. The prompt rule alone left about 1 in 7 (22 Dec 2026). Never have the host close.
