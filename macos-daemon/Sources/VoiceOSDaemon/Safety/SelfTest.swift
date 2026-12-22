@@ -68,6 +68,8 @@ enum SelfTest {
             } catch { check("RecognizeTextRequest reads synthetic text", false, "\(error)") }
         } else { check("synthetic image", false, "cgImage nil") }
 
+        auditChecks { check($0, $1, $2) }
+
         // 3. Kill switch double-tap window logic (no event tap needed).
         let ks = KillSwitch(windowMs: 300)
         check("double escape within 300 ms", !ks.registerEscape(at: 10.0) && ks.registerEscape(at: 10.2))
@@ -83,8 +85,6 @@ enum SelfTest {
         let hk = ActionExecutor.parseHotkey("cmd+shift+4")
         check("hotkey parse cmd+shift+4", hk != nil && hk!.flags.contains(.maskCommand) && hk!.flags.contains(.maskShift))
         check("hotkey parse rejects unknown key", ActionExecutor.parseHotkey("cmd+nonsensekey") == nil)
-        check("dirty tiles count", ScreenCapture.dirtyTiles([1, 2, 3, 4], [1, 9, 3, 8]) == 2 && ScreenCapture.dirtyTiles([1], [1]) == 0
-              && ScreenCapture.dirtyTiles([1, 2], [1, 2, 3]) == 3)
 
         let quiet = [Float](repeating: 0.001, count: 4800), word = [Float](repeating: 0.5, count: 8000)
         check("short clips lose their leading quiet", LocalSpeechEngine.trimLead(quiet + word).count == 8640 && LocalSpeechEngine.trimLead(word).count == 8000)
@@ -393,5 +393,39 @@ extension SelfTest {
         check("overlay: colour presets, teal by default",
               O.color(named: "amber") == O.color(named: "orange") && O.color(named: nil) == O.color(named: "cyan")
               && O.color(named: "teal") == O.color(named: "banana") && O.color(named: "red") != O.color(named: "green"), "")
+    }
+}
+
+extension SelfTest {
+    /// Defects found in the December 2026 audit.
+    @MainActor static func auditChecks(_ check: (String, Bool, String) -> Void) {
+        func line(_ t: String, _ x: Double, _ y: Double, _ w: Double) -> OCRLine { OCRLine(text: t, rect: [x, y, w, 20]) }
+        let page = [line("title", 0, 0, 200), line("long line across", 10, 100, 600), line("footer", 0, 300, 200)]
+        let image = CGRect(x: 0, y: 0, width: 800, height: 400)
+        let area = LocalOCR.wholeLines(CGRect(x: 64, y: 64, width: 64, height: 64), page, in: image)
+        check("ocr: a line that sticks out of the changed area is read again whole", area.minX <= 10 && area.maxX >= 610, "\(area)")
+        check("ocr: the area stays inside the picture", LocalOCR.wholeLines(CGRect(x: 768, y: 384, width: 32, height: 16),
+              [line("edge", 790, 390, 50)], in: image).maxX == 800, "")
+        check("ocr: lines read again keep their place", LocalOCR.splice(page, [line("new line", 10, 100, 500)], replacing: area).map(\.text)
+              == ["title", "new line", "footer"], "")
+        check("ocr: a new line lands between its neighbours", LocalOCR.splice(page, [line("popup", 10, 200, 90)],
+              replacing: CGRect(x: 0, y: 192, width: 128, height: 64)).map(\.text) == ["title", "long line across", "popup", "footer"], "")
+        let sums = [(-300, 0), (4, -5), (-1, 7), (2000, -2000)].map { (y, x) -> Bool in
+            let s = ActionExecutor.wheelSteps(dy: Int32(y), dx: Int32(x))
+            return s.count == 8 && s.reduce(0) { $0 + Int($1.0) } == y && s.reduce(0) { $0 + Int($1.1) } == x
+        }
+        check("scroll steps add up to what was asked", sums.allSatisfy { $0 }, "\(sums)")
+        // 128 x 64: two tiles. A picture whose pixels are all 100, then one pixel of the second tile altered.
+        func picture(_ v: UInt8) -> Data { var d = Data(repeating: 100, count: 128 * 64 * 4); d[70 * 4 + 10 * 512] = v; return d }
+        let old = ScreenCapture.Shown(hash: "a", tiles: [1, 2], size: CGSize(width: 128, height: 64), displayID: 1, pixels: picture(100), bytesPerRow: 512)
+        func moved(_ v: UInt8, _ tiles: [UInt64] = [1, 3], width: Int = 128) -> Int {
+            ScreenCapture.movedTiles(old, tiles, picture(v), bytesPerRow: 512, width: width, height: 64)
+        }
+        check("scaler noise is not a change", moved(107) == 0 && moved(93) == 0, "")
+        check("a changed pixel is", moved(120) == 1 && moved(80) == 1, "")
+        check("another size is all new", moved(100, [1, 2, 3], width: 192) == 3, "")
+        check("the same tiles on another display are another picture", ScreenCapture.frameHash([1, 2], display: 1)
+              != ScreenCapture.frameHash([1, 2], display: 2), "")
+        check("menubar stays away from every temporary socket", !MenuBarItem.shouldShow(socketPath: "/var/folders/x/T/vo/s.sock", env: [:]), "")
     }
 }

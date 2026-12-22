@@ -43,7 +43,7 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - Browser automation: isolated profile `~/.voice-os/chrome-profile`, debugging pipe or loopback port for that profile only.
 - Reversibility gate: Tier 0 read-only auto-runs. Tier 1 reversible mutation auto-runs after an APFS `cp -cR` snapshot into `~/.voice-os/snapshots/<task_id>`; "undo last" is a Tier-0 alias. Tier 2 (irreversible, or tainted data reaching a sink) hard-pauses, shows the diff in the HUD, plays the confirm earcon, and needs a spoken "confirm" or physical Return.
 - Kill switch (`KillSwitch.swift`): double-tap Escape within 300 ms or ⌃⌥⌘K. Clears actuation queues, SIGTERM then SIGKILL on children, pauses the orchestrator, red HUD banner. No LLM involved.
-- Mouse takeover (`Takeover.swift`): while the agent is operating the desktop (or `takeover.arm` is on), moving the real mouse more than 28 points or clicking cancels what is running and refuses new actuation until 1.5 s after the mouse stops. Not a pause: listening continues. Every event the daemon synthesizes goes through `emit` and carries the `VOS1` tag; a confirmation Return must be untagged and from the keyboard.
+- Mouse takeover (`Takeover.swift`): while the agent is operating the desktop (or `takeover.arm` is on), moving the real mouse more than 90 points or clicking cancels what is running and refuses new actuation until 1.5 s after the mouse stops. Not a pause: listening continues. Every event the daemon synthesizes goes through `emit` and carries the `VOS1` tag; a confirmation Return must be untagged and from the keyboard.
 
 ## Run modes (`scripts/run.sh`, `main.py`)
 - Default is Skydive (`run_skydive`): no microphone is open until the toggle (or `--autostart`), and nothing but the conversation acts on speech. The on-device recogniser is loaded with `mic: false`, only to hear the answer to a question; the daemon plays it that audio instead of the model. If it will not load, `model_hears_answers` lets the conversation's transcript answer (exact words, said after a second, on their own, and judged only once 1.2 s pass with nothing following: "confirm the booking" is not a confirmation).
@@ -72,12 +72,20 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - gemini-4-live, as measured at LOW (15 Dec 2026): `interaction_status` arrives only with `turn_complete`; speech over a pending tool sends `tool_call_cancellation` without `interrupted`; a `realtime_input` text makes it speak, `send_client_content(turn_complete=False)` does not; its call ids are longer than a step id may be.
 - Video (`_current_video_interval`): `video_fps` idle, `video_burst_fps` for `video_burst_window_s` after speech, a tool call
   or a mutation, and a sliding cap of `video_max_frames_per_minute` automatic frames (checked before any capture is asked
-  for; forced frames that answer a tool bypass it). The FrameGate still sends nothing for an unchanged screen.
+  for; forced frames and the pictures that answer a tool bypass it). The FrameGate still sends nothing for an unchanged screen.
+- "Unchanged" is measured against the picture the caller last saw (`since_hash`) and with a tolerance (`ScreenCapture.noise`):
+  macOS scales a still screen slightly differently each time, so exact hashes never matched at 1440 wide (22 Dec 2026).
 - The overlay (`VirtualCursorOverlay.swift`) is one panel per display, rebuilt when displays change; `overlay.highlight`
   takes global top-left points, so a display left of or above the main one has negative coordinates. Screen capture leaves
   out the daemon's own windows, so neither the overlay nor the HUD is ever in a frame. It is cleared on stop, takeover and abort.
 - Keep these (each was a real defect in review): taint from pages and files lasts the whole conversation; the kill switch calls `live.halt()` before anything that yields; no code path draws on the HUD while `confirmer.pending`; a new session waits for the old one's teardown; a tool call after IDLE or a barge-in never borrows the previous sentence's words.
 - Echo cancellation holds (none of a played clip came back through the mic); speech or TV in the room does come through and is acted on.
+
+## Daemon and orchestrator (each was a real defect, 22 Dec 2026)
+- The daemon starts one client's requests in the order they were sent (`UnixSocketServer.begin`); answers go out through the outbox.
+- Clicks, typing and hotkeys are judged on controls read at that moment (`world.get_snapshot fresh`), since scrolling sends no
+  notification. `ax.perform` with `expect_label` refuses a control whose number has been handed to another one.
+- If the daemon goes away the orchestrator says so and exits. File locks are held for one step, never for a whole task.
 
 ## Layout
 `macos-daemon/` Swift 6 package. `orchestrator/` Python 3.12 (uv). `config/` YAML. `scripts/` bootstrap, cert, build, run. `evals/` tasks, injections, runner.

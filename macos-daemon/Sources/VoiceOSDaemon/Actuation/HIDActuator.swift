@@ -119,6 +119,11 @@ extension ActionExecutor {
     /// Long actions look between steps: a kill switch or a hand on the mouse stops them part-way.
     private func stillOurs(_ generation: Int) -> Bool { !gate.paused && gate.generation == generation }
 
+    /// Eight wheel events that add up to exactly what was asked for, also when that is less than eight pixels.
+    static func wheelSteps(dy: Int32, dx: Int32, parts: Int32 = 8) -> [(Int32, Int32)] {
+        (0..<parts).map { i in (dy * (i + 1) / parts - dy * i / parts, dx * (i + 1) / parts - dx * i / parts) }
+    }
+
     func hid(_ method: String, _ p: JObj) async throws -> JObj {
         let cursor = onCursor, ripple = onRipple
         switch method {
@@ -182,11 +187,10 @@ extension ActionExecutor {
                 let back = CGEvent(source: nil)?.location
                 post(.mouseMoved, pt)
                 usleep(25_000)                                        // let macOS route wheel events to the window under pt
-                let parts: Int32 = 8                                  // several small wheel events: apps ignore or clamp one huge one
-                for _ in 0..<parts {
+                for (stepY, stepX) in Self.wheelSteps(dy: dy, dx: dx) {   // several small wheel events: apps ignore or clamp one huge one
                     if !stillOurs(gen) { throw RPCError.takenOver() }     // and leave the pointer in the person's hand
                     takeover.syntheticInput()
-                    emit(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy / parts, wheel2: dx / parts, wheel3: 0))
+                    emit(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: stepY, wheel2: stepX, wheel3: 0))
                     usleep(10_000)
                 }
                 if let back { post(.mouseMoved, back) }               // leave the pointer where the user had it

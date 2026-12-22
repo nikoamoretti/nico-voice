@@ -8,10 +8,14 @@ import UniformTypeIdentifiers
 /// and with `only_if_changed` an unchanged screen costs no upload (tile hashes decide).
 final class ScreenCapture: @unchecked Sendable {
     private static let requestedOnce = Locked<Bool>(false)
-    private struct Last { var hashes: [UInt64] = []; var size = CGSize.zero; var displayID: CGDirectDisplayID = 0 }
-    private let last = Locked<Last>(Last())
+    /// A picture somebody was given, newest first. A few are kept: the live model and the desktop agent look in turn.
+    struct Shown: Sendable { var hash: String; var tiles: [UInt64]; var size: CGSize; var displayID: CGDirectDisplayID; var pixels: Data; var bytesPerRow: Int }
+    private let shown = Locked<[Shown]>([])
+    private static let keepShown = 3
 
-    /// Pure helper for the self-test: how many tiles differ.
+    /// Scaling the screen to the size asked for is not exact: the same still screen came back up to 7 of 255 different (Dec 2026).
+    static let noise = 10
+
     static var displayAwake: Bool { CGDisplayIsAsleep(CGMainDisplayID()) == 0 && CGDisplayIsActive(CGMainDisplayID()) != 0 }
 
     /// The display to look at: where the focused window is, else where the pointer is, else the main one.
@@ -22,9 +26,25 @@ final class ScreenCapture: @unchecked Sendable {
         return main
     }
 
-    static func dirtyTiles(_ a: [UInt64], _ b: [UInt64]) -> Int {
-        guard a.count == b.count else { return max(a.count, b.count) }
-        return zip(a, b).reduce(0) { $0 + ($1.0 == $1.1 ? 0 : 1) }
+    /// Tiles in which some pixel really moved. Hashes say which tiles to look at; most match and are never read again.
+    static func movedTiles(_ old: Shown, _ tiles: [UInt64], _ pixels: Data, bytesPerRow: Int, width: Int, height: Int) -> Int {
+        guard old.tiles.count == tiles.count, old.size == CGSize(width: width, height: height),
+              old.pixels.count >= old.bytesPerRow * (height - 1) + width * 4, pixels.count >= bytesPerRow * (height - 1) + width * 4
+        else { return max(old.tiles.count, tiles.count) }
+        let side = LocalOCR.tile, cols = (width + side - 1) / side
+        return old.pixels.withUnsafeBytes { a in
+            pixels.withUnsafeBytes { b in
+                tiles.indices.reduce(0) { n, i in
+                    guard tiles[i] != old.tiles[i] else { return n }
+                    let x0 = (i % cols) * side * 4, x1 = min(width * 4, x0 + side * 4), y0 = (i / cols) * side
+                    for y in y0..<min(height, y0 + side) {
+                        let p = y * old.bytesPerRow, q = y * bytesPerRow
+                        for x in x0..<x1 where abs(Int(a[p + x]) - Int(b[q + x])) > noise { return n + 1 }
+                    }
+                    return n
+                }
+            }
+        }
     }
 
     static func jpeg(_ image: CGImage, quality: Double) -> Data? {
@@ -34,7 +54,14 @@ final class ScreenCapture: @unchecked Sendable {
         return CGImageDestinationFinalize(dest) ? data as Data : nil
     }
 
-    func capture(maxWidth: Int, quality: Double, onlyIfChanged: Bool, minDirtyTiles: Int, showsCursor: Bool = true,
+    /// One name for one picture. The display is part of it: two screens showing the same thing are not the same picture.
+    static func frameHash(_ tiles: [UInt64], display: CGDirectDisplayID) -> String {
+        String(tiles.reduce(UInt64(1469598103934665603) ^ UInt64(display)) { ($0 ^ $1) &* 1099511628211 }, radix: 16)
+    }
+
+    /// `sinceHash` is the last frame this caller showed anyone ("" for none). Without it, "changed" means since the last capture
+    /// by whoever asked, and the live model would never be shown what the desktop agent has already looked at.
+    func capture(maxWidth: Int, quality: Double, onlyIfChanged: Bool, minDirtyTiles: Int, showsCursor: Bool = true, sinceHash: String? = nil,
                  hide: @Sendable (_ name: String, _ bundleId: String) -> Bool = { _, _ in false }) async throws -> JObj {
         let t0 = nowMs()
         guard CGPreflightScreenCaptureAccess() else {
@@ -64,14 +91,19 @@ final class ScreenCapture: @unchecked Sendable {
 
         guard let th = LocalOCR.tileHashes(image) else { throw RPCError.failed("pixel access failed") }
         let size = CGSize(width: image.width, height: image.height)
-        let prev = last.value
+        guard let pixels = image.dataProvider?.data as Data? else { throw RPCError.failed("pixel access failed") }
         // Another display is a new picture even if the tiles happen to match: never suppress the switch.
-        let comparable = prev.displayID == display.displayID && prev.size == size && prev.hashes.count == th.hashes.count
-        let dirty = comparable ? Self.dirtyTiles(prev.hashes, th.hashes) : th.hashes.count
+        let before = shown.value.first { s in sinceHash.map { $0 == s.hash } ?? true }
+        let comparable = before?.displayID == display.displayID && before?.size == size
+        let dirty = comparable ? Self.movedTiles(before!, th.hashes, pixels, bytesPerRow: image.bytesPerRow, width: image.width, height: image.height)
+                               : th.hashes.count
         let changed = !comparable || dirty >= max(1, minDirtyTiles)
+        // An unchanged screen keeps the name of the picture already shown, and is compared with that one again next time: a slow
+        // change adds up instead of slipping by.
+        let hash = changed ? Self.frameHash(th.hashes, display: display.displayID) : before!.hash
         var out: [String: Any] = [
             "changed": changed, "dirty_tiles": dirty, "total_tiles": th.hashes.count,
-            "frame_hash": String(th.hashes.reduce(UInt64(1469598103934665603)) { ($0 ^ $1) &* 1099511628211 }, radix: 16),
+            "frame_hash": hash,
             "width": image.width, "height": image.height, "mime": "image/jpeg",
             // Logical (point) geometry of the captured display: the coordinate space CGEvent clicks use.
             "display": ["id": Int(display.displayID), "x": Double(display.frame.minX), "y": Double(display.frame.minY),
@@ -84,7 +116,10 @@ final class ScreenCapture: @unchecked Sendable {
             guard let jpg = Self.jpeg(image, quality: quality) else { throw RPCError.failed("jpeg encode failed") }
             out["jpeg_b64"] = jpg.base64EncodedString()
             out["bytes"] = jpg.count
-            last.with { $0 = Last(hashes: th.hashes, size: size, displayID: display.displayID) }
+            if changed {
+                let now = Shown(hash: hash, tiles: th.hashes, size: size, displayID: display.displayID, pixels: pixels, bytesPerRow: image.bytesPerRow)
+                shown.with { $0 = Array(([now] + $0.filter { $0.hash != hash }).prefix(Self.keepShown)) }
+            }
         }
         out["total_ms"] = nowMs() - t0
         return JObj(out)

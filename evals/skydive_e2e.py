@@ -180,9 +180,9 @@ class Rig:
             trigger(seconds)
         mgr._trigger_burst = counted_burst
 
-        async def watched_frame(force=False):
-            sent = await send_frame(force)
-            self.frames.append((time.monotonic(), force, sent))
+        async def watched_frame(force=False, capped=True):
+            sent = await send_frame(force, capped)
+            self.frames.append((time.monotonic(), force or not capped, sent))     # the answer to a tool is not an automatic frame
             return sent
         mgr._send_frame = watched_frame
 
@@ -439,7 +439,7 @@ async def stop_a_running_action(r: Rig, rep: Report) -> None:
 
 def fake_screen(r: Rig, app: str, label: str, title: str = "Checkout"):
     """A made-up window with one button, for the checks that must not depend on what is really on screen."""
-    async def world(tree: bool = False):
+    async def world(tree: bool = False, fresh: bool = False):
         return {"frontmost": {"name": app}, "window": {"title": title},
                 "tree": [{"id": "e1", "role": "AXButton", "label": label, "enabled": True, "frame": [400, 400, 200, 60]}]}
     r.o.world = world
@@ -626,8 +626,8 @@ async def parity(r: Rig, rep: Report, earlier: bool) -> None:
     rep.check("7", f"never more than {s.video_max_frames_per_minute} automatic frames a minute", peak <= s.video_max_frames_per_minute,
               f"peak {peak} in 60 s, {len(auto)} automatic, {len(r.frames) - len(auto)} other attempts")
     suppressed = m.stats.frames_suppressed
-    for _ in range(4):                                          # a still screen sends nothing (retried: a clock may tick)
-        await m._send_frame()
+    for _ in range(12):                                         # a still screen sends nothing (retried: a clock may tick)
+        await m._send_frame(capped=False)                       # at the cap it would not even look
         if m.stats.frames_suppressed > suppressed:
             break
         await asyncio.sleep(0.3)

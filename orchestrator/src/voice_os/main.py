@@ -226,13 +226,13 @@ class Orchestrator:
         t.add_done_callback(self._spawned.discard)
 
     # -- world state ------------------------------------------------------------------------------
-    async def world(self, tree: bool = False) -> dict[str, Any]:
+    async def world(self, tree: bool = False, fresh: bool = False) -> dict[str, Any]:
         if not self.daemon:
             return {}
         snap = self.daemon.cached_snapshot(0.3)
         if snap is not None and (snap.get("tree") is not None or not tree):
             return snap
-        return await self.daemon.snapshot(include_tree=tree)
+        return await self.daemon.snapshot(include_tree=tree, fresh=fresh)
 
     def on_world_changed(self, _: dict[str, Any]) -> None:
         self._settle.set()
@@ -367,6 +367,8 @@ class Orchestrator:
             if not self.daemon:
                 raise StepError("daemon not connected")
             params = {kk: vv for kk, vv in a.args.items() if kk not in ("label", "window_title")}
+            if label := a.args.get("label"):
+                params["expect_label"] = str(label)         # numbers are reused: not this name any more, not this control
             return await self.daemon.call("ax.perform", op=a.op, **params)
         if k == "hid":
             if not self.daemon:
@@ -575,6 +577,10 @@ class Orchestrator:
             elif not r1.escalate and (not hands_free or supports_intent(u, r1.intent, self.tier0, self.cfg.aliases.get("intent_words"))):
                 steps = self.tier1.to_steps(r1, self.tier0)
                 if steps:
+                    names = {el.get("id"): str(el.get("label") or "") for el in (world or {}).get("tree") or []}
+                    for s in steps:                     # the gate judges a control by its name, and the daemon checks it is still there
+                        if s.driver == "ax" and names.get(s.args.get("element")):
+                            s.args.setdefault("label", names[s.args["element"]])
                     res.route, res.intent = "tier1", r1.intent
                     dag = await self._run_steps(task, steps)
                     self._finish(res, dag)

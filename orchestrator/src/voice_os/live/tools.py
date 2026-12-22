@@ -151,6 +151,9 @@ class ToolResult:
         return {**d, **self.window}
 
 
+NEEDS_LABELS = {"ax_action", "click_text", "click_xy", "drag_xy", "type_text", "press_hotkey"}
+
+
 async def _find_app(name: str) -> str | None:
     """Any app on disk by that name. Spotlight may take a second, so it runs beside the conversation, not in its way."""
     from ..brain.phonetic import spotlight_find_app
@@ -212,7 +215,7 @@ class LiveToolRouter:
             return ToolResult(False, error="no screenshot has been shown yet; geometry unknown")
         if not self.orch.daemon:
             return ToolResult(False, error="daemon not connected")
-        world = await self._world()
+        world = await self._world(tree=False, fresh=False)
         if self.orch.gate.is_denied_app((world.get("frontmost") or {}).get("name") or ""):
             return ToolResult(False, error="nothing can be shown over this app")
         try:
@@ -239,9 +242,9 @@ class LiveToolRouter:
             return ToolResult(False, error=str(e)[:200])
         return ToolResult(True, "highlighted on screen")
 
-    async def _world(self) -> dict[str, Any]:
+    async def _world(self, tree: bool = True, fresh: bool = True) -> dict[str, Any]:
         try:
-            return await self.orch.world(tree=True)
+            return await self.orch.world(tree=tree, fresh=fresh)
         except Exception:  # noqa: BLE001
             return {}
 
@@ -273,7 +276,8 @@ class LiveToolRouter:
     # -- call -> step ----------------------------------------------------------------------------------
     async def to_step(self, name: str, a: dict[str, Any], call_id: str) -> Step | ToolResult:
         sid = "live_" + hashlib.sha1(call_id.encode()).hexdigest()[:20]     # the model's ids are too long and too alike to cut short
-        world = await self._world()
+        # element ids mean something only in the tree the model was read; labels under a point must be of this moment
+        world = await self._world(tree=name in NEEDS_LABELS, fresh=name in NEEDS_LABELS and name != "ax_action")
         front = (world.get("frontmost") or {}).get("name") or ""
         title = (world.get("window") or {}).get("title") or ""
         if name == "open_app":
@@ -327,7 +331,7 @@ class LiveToolRouter:
                             mutating=True, tier_hint=1)
             if action in ("set_value", "AXSetValue"):
                 return Step(id=sid, driver="ax", op="set_state",
-                            args={"element": el, "attribute": "AXValue", "value": str(a.get("value", "")), "label": label},
+                            args={"element": el, "attribute": "value", "value": str(a.get("value", "")), "label": label},
                             app=front, mutating=True, tier_hint=1)
             return ToolResult(False, error="action must be press or set_value")
         if name == "click_text":

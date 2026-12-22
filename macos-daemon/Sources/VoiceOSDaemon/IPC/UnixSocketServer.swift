@@ -4,7 +4,7 @@ import Darwin
 /// Owner-only (0600) Unix domain socket speaking newline-delimited JSON-RPC 2.0.
 /// There is deliberately no TCP/WebSocket listener anywhere in this daemon.
 final class UnixSocketServer: @unchecked Sendable {
-    typealias Handler = @Sendable (String, JObj, Connection) async throws -> JObj
+    typealias Handler = @MainActor @Sendable (String, JObj, Connection) async throws -> JObj
 
     final class Connection: @unchecked Sendable {
         let fd: Int32
@@ -44,6 +44,12 @@ final class UnixSocketServer: @unchecked Sendable {
                 n += 1; return true
             }
             if take { outbox.async { [self] in send(obj.v); backlog.with { $0 -= 1 } } }
+        }
+
+        /// An answer, written by the outbox: a client that reads slowly, or a large screenshot, never holds the main thread up.
+        func reply(_ obj: [String: Any]) {
+            let box = UncheckedBox(obj)
+            outbox.async { [self] in send(box.v) }
         }
 
         func shut() {
@@ -125,7 +131,11 @@ final class UnixSocketServer: @unchecked Sendable {
     private func acceptLoop(_ lfd: Int32) {
         while true {
             let cfd = accept(lfd, nil, nil)
-            if cfd < 0 { if errno == EINTR { continue }; return }
+            if cfd < 0 {
+                if errno == EBADF || errno == EINVAL { return }       // stop() closed the listener
+                if errno != EINTR { log("accept failed errno=\(errno)"); usleep(100_000) }
+                continue
+            }
             var one: Int32 = 1
             setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
             var uid: uid_t = 0, gid: gid_t = 0
@@ -149,8 +159,7 @@ final class UnixSocketServer: @unchecked Sendable {
                 let line = buf.subdata(in: buf.startIndex..<nl)
                 buf.removeSubrange(buf.startIndex...nl)
                 if line.isEmpty { continue }
-                let h = handler
-                Task { await Self.process(line, conn, h) }
+                begin(line, conn)
             }
         }
         connections.with { _ = $0.removeValue(forKey: conn.fd) }
@@ -158,21 +167,26 @@ final class UnixSocketServer: @unchecked Sendable {
         onDisconnect?(conn)
     }
 
-    private static func process(_ line: Data, _ conn: Connection, _ handler: Handler) async {
+    /// Read on the connection's own thread, begun on the main actor: a client's requests start in the order it sent them. An
+    /// earlier "running" must never land after the question that followed it. One that waits does not hold up the next.
+    private func begin(_ line: Data, _ conn: Connection) {
         guard let any = try? JSONSerialization.jsonObject(with: line),
               let req = any as? [String: Any], let method = req["method"] as? String else {
-            conn.send(["jsonrpc": "2.0", "id": NSNull(), "error": ["code": -32700, "message": "parse error"]])
+            conn.reply(["jsonrpc": "2.0", "id": NSNull(), "error": ["code": -32700, "message": "parse error"]])
             return
         }
-        let id = req["id"]
+        let id = req["id"].map { UncheckedBox($0) }
         let params = JObj((req["params"] as? [String: Any]) ?? [:])
-        do {
-            let result = try await handler(method, params, conn)
-            if let id { conn.send(["jsonrpc": "2.0", "id": id, "result": result.d]) }
-        } catch let e as RPCError {
-            if let id { conn.send(["jsonrpc": "2.0", "id": id, "error": ["code": e.code, "message": e.message]]) }
-        } catch {
-            if let id { conn.send(["jsonrpc": "2.0", "id": id, "error": ["code": -32603, "message": "\(error)"]]) }
+        let handler = self.handler
+        Task { @MainActor in
+            do {
+                let result = try await handler(method, params, conn)
+                if let id { conn.reply(["jsonrpc": "2.0", "id": id.v, "result": result.d]) }
+            } catch let e as RPCError {
+                if let id { conn.reply(["jsonrpc": "2.0", "id": id.v, "error": ["code": e.code, "message": e.message]]) }
+            } catch {
+                if let id { conn.reply(["jsonrpc": "2.0", "id": id.v, "error": ["code": -32603, "message": "\(error)"]]) }
+            }
         }
     }
 

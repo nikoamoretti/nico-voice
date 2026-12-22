@@ -39,7 +39,6 @@ struct WorldState: Sendable {
     var windowTitle = ""
     var windowBounds: [Double] = []
     var clipboardChange = 0
-    var clipboardLen = 0
     var battery = BatteryState()
     var tree: [AXNode] = []
     var treeTs = 0.0
@@ -71,8 +70,7 @@ final class WorldStateDaemon {
             "ts_ms": s.updatedMs,
             "frontmost": ["name": s.appName, "bundle_id": s.bundleId, "pid": Int(s.pid), "chromium": s.chromium],
             "window": ["title": s.hidden ? "" : s.windowTitle, "bounds": s.windowBounds],
-            "clipboard": ["change_count": s.clipboardChange, "length": s.clipboardLen,
-                          "tainted": true],
+            "clipboard": ["change_count": s.clipboardChange, "tainted": true],
             "battery": ["percent": s.battery.percent, "on_ac": s.battery.onAC, "charging": s.battery.charging,
                         "has_battery": s.battery.hasBattery, "bypass_local_gpu": s.battery.bypassLocalGPU],
             "ax_trusted": AXTreeBridge.isTrusted(),
@@ -133,14 +131,13 @@ final class WorldStateDaemon {
         scheduleTreeRebuild(reason: "frontmost")
     }
 
+    /// Only that it changed. What was copied is nobody's business here, and reading a large copy held the main thread up.
     private func pollClipboard() {
         let pb = NSPasteboard.general
         guard pb.changeCount != lastPasteboardCount else { return }
         lastPasteboardCount = pb.changeCount
-        let text = pb.string(forType: .string) ?? ""
         state.with {
             $0.clipboardChange = pb.changeCount
-            $0.clipboardLen = text.count
             $0.seq += 1; $0.updatedMs = nowMs()
         }
         onChange?("clipboard")
@@ -252,6 +249,13 @@ final class WorldStateDaemon {
         let nodes = await withCheckedContinuation { (c: CheckedContinuation<[AXNode], Never>) in
             axQueue.async { c.resume(returning: bridge.buildTree(pid: pid)) }
         }
-        state.with { $0.tree = nodes; $0.treeTs = nowMs(); $0.seq += 1; $0.updatedMs = nowMs() }
+        state.with {                                    // another app may have come to the front while this one was read
+            if $0.pid == pid { $0.tree = nodes; $0.treeTs = nowMs(); $0.seq += 1; $0.updatedMs = nowMs() }
+        }
+    }
+
+    /// A tree no older than this, for a caller about to act on what it says.
+    func freshen(maxAgeMs: Double) async {
+        if nowMs() - state.value.treeTs > maxAgeMs { await rebuildNow() }
     }
 }

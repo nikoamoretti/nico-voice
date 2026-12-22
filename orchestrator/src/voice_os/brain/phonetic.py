@@ -190,7 +190,10 @@ class PhoneticAppIndex:
             if text == s:
                 return PhoneticHit(app, 1.0, "exact")
         best: dict[str, float] = {}
+        said = s.split()
         for text, app in self.variants:
+            if text != _clean(app) and text in said and len(said) > 1:
+                continue                    # "private key": that word is part of the name, the other one says it is something else
             sc = phonetic_score(s, text)
             if sc > best.get(app, 0.0):
                 best[app] = sc

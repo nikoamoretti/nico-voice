@@ -102,3 +102,59 @@ async def test_hid_guardrails_refuse_bad_input_without_acting(daemon):
     for method, params in [("hid.hotkey", {"keys": "cmd+nonsensekey"}), ("hid.type", {"text": "x" * 5000}), ("hid.click", {})]:
         with pytest.raises(IPCError):
             await c.call(method, **params)
+
+
+async def test_requests_are_started_and_answered_in_the_order_they_were_sent(daemon):
+    """A HUD line sent before a question must never be drawn after it: that would disarm the answer."""
+    _, _, c = daemon
+    for _ in range(20):
+        done = []
+        calls = [asyncio.ensure_future(c.call("system.ping")) for _ in range(50)]
+        for i, t in enumerate(calls):
+            t.add_done_callback(lambda _t, i=i: done.append(i))
+        await asyncio.gather(*calls)
+        await asyncio.sleep(0)
+        assert done == sorted(done)
+
+
+async def test_switching_the_reply_mode_leaves_a_question_on_screen(daemon):
+    _, _, c = daemon
+    await c.hud("Confirm: a test", "", "confirm")
+    await c.call("session.set_reply_mode", mode="text")
+    st = await c.call("system.status")
+    assert st["hud_badge"] == "CONFIRM" and st["hud_visible"]
+    await c.hud("", "", "info", auto_hide_s=0.1)
+
+
+async def test_a_nonsense_key_code_is_refused_not_fatal(daemon):
+    p, _, c = daemon
+    for code in (-1, 70000):
+        with pytest.raises(Exception):  # noqa: B017  refused here, or earlier by a check on the front app
+            await c.call("ax.perform", op="foreground", action="key", keycode=code)
+    assert (await c.call("system.ping"))["pong"] and p.poll() is None
+
+
+async def test_a_picture_is_new_or_not_for_the_one_who_asks(daemon):
+    _, _, c = daemon
+    st = await c.call("system.status")
+    if not (st["screen_recording"] and st["display_awake"]):
+        pytest.skip("needs Screen Recording and an awake display")
+    seen = await c.call("screen.capture_frame", max_width=640, timeout=15)
+    again = await c.call("screen.capture_frame", max_width=640, only_if_changed=True, since_hash="something older", timeout=15)
+    assert again["changed"] and again["jpeg_b64"]           # though the daemon itself has just captured the same screen
+    assert seen["frame_hash"] and again["frame_hash"]
+
+
+async def test_a_still_screen_is_still_at_the_size_the_conversation_uses(daemon):
+    """Scaled captures of one still screen differ by a few levels, so at 1440 "nothing changed" never once came true."""
+    _, _, c = daemon
+    st = await c.call("system.status")
+    if not (st["screen_recording"] and st["display_awake"]):
+        pytest.skip("needs Screen Recording and an awake display")
+    unchanged = 0
+    for _ in range(40):
+        a = await c.call("screen.capture_frame", max_width=1440, timeout=15)
+        b = await c.call("screen.capture_frame", max_width=1440, only_if_changed=True, since_hash=a["frame_hash"], timeout=15)
+        assert b["changed"] == (b["frame_hash"] != a["frame_hash"]) == ("jpeg_b64" in b)
+        unchanged += not b["changed"]
+    assert unchanged, "40 pairs of pictures taken back to back, and not one counted as the same screen"

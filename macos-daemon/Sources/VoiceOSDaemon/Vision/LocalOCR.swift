@@ -141,11 +141,9 @@ final class LocalOCR: @unchecked Sendable {
             let rect = CGRect(x: xs.min()! * t, y: ys.min()! * t,
                               width: min(image.width, (xs.max()! + 1) * t) - xs.min()! * t,
                               height: min(image.height, (ys.max()! + 1) * t) - ys.min()! * t)
-            let kept = prev.lines.filter { l in
-                !CGRect(x: l.rect[0], y: l.rect[1], width: l.rect[2], height: l.rect[3]).intersects(rect)
-            }
-            let fresh = try await Self.recognize(image, crop: rect)
-            lines = kept + fresh; mode = "partial"
+            let area = Self.wholeLines(rect, prev.lines, in: CGRect(origin: .zero, size: size))
+            let fresh = try await Self.recognize(image, crop: area)
+            lines = Self.splice(prev.lines, fresh, replacing: area); mode = "partial"
         } else {
             lines = try await Self.recognize(image, crop: nil); mode = "full"
         }
@@ -160,6 +158,25 @@ final class LocalOCR: @unchecked Sendable {
             "text": lines.map(\.text).joined(separator: "\n"),
             "lines": lines.prefix(300).map(\.json),
         ])
+    }
+
+    private static func box(_ l: OCRLine) -> CGRect { CGRect(x: l.rect[0], y: l.rect[1], width: l.rect[2], height: l.rect[3]) }
+
+    /// The changed area, grown until no known line sticks out of it: half a line read again is half a line lost.
+    static func wholeLines(_ dirty: CGRect, _ lines: [OCRLine], in image: CGRect) -> CGRect {
+        var area = dirty
+        while true {
+            let grown = lines.reduce(area) { box($1).intersects(area) ? $0.union(box($1)) : $0 }.integral.intersection(image)
+            if grown == area { return area }
+            area = grown
+        }
+    }
+
+    /// The lines read again take the place of the ones they replace, so the text still reads from top to bottom.
+    static func splice(_ old: [OCRLine], _ fresh: [OCRLine], replacing area: CGRect) -> [OCRLine] {
+        let gone = old.firstIndex { box($0).intersects(area) }
+        let at = gone ?? old.firstIndex { $0.rect[1] > area.minY } ?? old.count
+        return old[..<at] + fresh + old[at...].filter { !box($0).intersects(area) }
     }
 
     /// Pure text matcher for `ocr.find_text`: finds the best matching OCR line (or wrapped pair of adjacent lines)

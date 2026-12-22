@@ -146,8 +146,9 @@ class DaemonClient:
     async def subscribe(self, topics: list[str]) -> None:
         await self.call("events.subscribe", topics=topics)
 
-    async def snapshot(self, include_tree: bool = True) -> dict[str, Any]:
-        snap = await self.call("world.get_snapshot", include_tree=include_tree)
+    async def snapshot(self, include_tree: bool = True, fresh: bool = False) -> dict[str, Any]:
+        """`fresh`: read the controls now. Scrolling moves them without the daemon being told."""
+        snap = await self.call("world.get_snapshot", include_tree=include_tree, fresh=fresh)
         self._latest, self._latest_ts = snap, time.monotonic()
         return snap
 

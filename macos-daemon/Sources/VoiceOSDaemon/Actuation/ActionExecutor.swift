@@ -178,6 +178,10 @@ final class ActionExecutor: @unchecked Sendable {
             throw RPCError.failed("stale_element: unknown or expired element id; re-read world.get_snapshot")
         }
         try checkApp(pid: ref.pid)
+        // Numbers are handed out again whenever the screen changes: act only if this is still the control that was approved.
+        if let expected = p.string("expect_label"), !expected.isEmpty, AXTreeBridge.label(ref.el) != expected {
+            throw RPCError.failed("stale_element: the screen changed; re-read world.get_snapshot")
+        }
         let bridge = ax
         switch op {
         case "access":
@@ -187,6 +191,7 @@ final class ActionExecutor: @unchecked Sendable {
             let frame = AXTreeBridge.frame(ref.el)
             let cursor = onCursor, ripple = onRipple
             return try await submit {
+                AXTreeBridge.patient(ref.el)
                 let rc = AXUIElementPerformAction(ref.el, action as CFString)
                 guard rc == .success else { throw RPCError.failed("AXUIElementPerformAction \(action) failed: \(rc.rawValue)") }
                 if frame.count == 4 {
@@ -205,6 +210,7 @@ final class ActionExecutor: @unchecked Sendable {
             else { throw RPCError.invalid("value must be string, number or bool") }
             let box = UncheckedBox(cf)
             return try await submit {
+                AXTreeBridge.patient(ref.el)
                 let rc = AXUIElementSetAttributeValue(ref.el, axAttr as CFString, box.v)
                 guard rc == .success else { throw RPCError.failed("set \(axAttr) failed: \(rc.rawValue)") }
                 return JObj(["ok": true, "rung": 2, "attribute": axAttr])
@@ -269,14 +275,14 @@ final class ActionExecutor: @unchecked Sendable {
                 app.activate()
                 return JObj(["ok": true, "rung": 4, "action": "activate"])
             case "key":
-                guard let code = p.int("keycode") else { throw RPCError.invalid("keycode required") }
+                guard let code = p.int("keycode").flatMap({ CGKeyCode(exactly: $0) }) else { throw RPCError.invalid("keycode 0...65535 required") }
                 var flags = CGEventFlags()
                 for m in (p["modifiers"] as? [String]) ?? [] {
                     switch m { case "cmd": flags.insert(.maskCommand); case "shift": flags.insert(.maskShift)
                     case "alt": flags.insert(.maskAlternate); case "ctrl": flags.insert(.maskControl); default: break }
                 }
                 for down in [true, false] {
-                    let e = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: down)
+                    let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
                     e?.flags = flags
                     emit(e)
                 }

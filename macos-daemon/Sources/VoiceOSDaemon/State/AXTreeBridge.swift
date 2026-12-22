@@ -84,6 +84,11 @@ final class AXTreeBridge: @unchecked Sendable {
 
     // MARK: attribute helpers
 
+    /// A hung app must not hold a reader for the default six seconds per question. The limit belongs to one element, not its app.
+    static func quick(_ el: AXUIElement) { AXUIElementSetMessagingTimeout(el, 0.25) }
+    /// Acting is allowed to take the usual time: cut short, a press that worked would be reported as failed.
+    static func patient(_ el: AXUIElement) { AXUIElementSetMessagingTimeout(el, 0) }
+
     static func attr(_ el: AXUIElement, _ name: String) -> AnyObject? {
         var out: CFTypeRef?
         guard AXUIElementCopyAttributeValue(el, name as CFString, &out) == .success else { return nil }
@@ -129,7 +134,11 @@ final class AXTreeBridge: @unchecked Sendable {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.25)
         for k in ["AXFocusedWindow", "AXMainWindow"] {
-            if let w = Self.attr(app, k), CFGetTypeID(w) == AXUIElementGetTypeID() { return (w as! AXUIElement) }
+            if let w = Self.attr(app, k), CFGetTypeID(w) == AXUIElementGetTypeID() {
+                let win = w as! AXUIElement
+                Self.quick(win)
+                return win
+            }
         }
         return nil
     }
@@ -147,6 +156,7 @@ final class AXTreeBridge: @unchecked Sendable {
         var head = 0, visited = 0
         while head < queue.count, nodes.count < maxElements, visited < 4000, Date() < deadline {
             let (el, depth) = queue[head]; head += 1; visited += 1
+            Self.quick(el)
             let role = Self.string(el, "AXRole") ?? ""
             if Self.interactiveRoles.contains(role) {
                 let id = "e\(nodes.count + 1)"

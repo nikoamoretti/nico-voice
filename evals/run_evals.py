@@ -284,7 +284,7 @@ class FakeDaemon:
         return {"seq": 1, "frontmost": {"name": "Finder", "pid": 1}, "window": {"title": "Downloads"}, "tree": self._tree,
                 "battery": {"percent": 80, "on_ac": True, "bypass_local_gpu": False}, "paused": False}
 
-    async def snapshot(self, include_tree: bool = True) -> dict[str, Any]:
+    async def snapshot(self, include_tree: bool = True, fresh: bool = False) -> dict[str, Any]:
         return self.snap()
 
     async def call(self, method: str, timeout: float = 10.0, **params: Any) -> dict[str, Any]:

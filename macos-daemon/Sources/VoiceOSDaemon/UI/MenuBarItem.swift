@@ -115,7 +115,7 @@ final class MenuBarItem: NSObject {
     /// Skip the top-bar icon during temp-socket evals/tests or when explicitly disabled.
     static func shouldShow(socketPath: String, env: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
         if env["VOICEOS_NO_MENUBAR"] == "1" { return false }
-        if socketPath.hasPrefix("/tmp/") || socketPath.hasPrefix("/private/tmp/") { return false }
+        if ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"].contains(where: socketPath.hasPrefix) { return false }
         return true
     }
 

@@ -220,7 +220,7 @@ final class Daemon {
         menuBar.setVoiceReplies(voice)
         if !voice { liveAudio.clearPlayback() }
         let mode = voice ? "voice" : "text"
-        if source != "sync" {
+        if source != "sync", !kill.confirmArmed {              // never over a question: Return would still answer it, unseen
             hud.update(
                 title: voice ? "Reply mode: Voice + Text" : "Reply mode: Text only (silent)",
                 detail: voice ? "Skydive will speak back aloud." : "Skydive will write replies here without talking.",
@@ -391,6 +391,8 @@ final class Daemon {
             return JObj(["pong": true, "pid": Int(getpid()), "paused": gate.paused, "version": "1.0"])
 
         case "world.get_snapshot":
+            // Scrolling and page changes send no notification: labels a click will be judged by are read now, not remembered.
+            if p.bool("fresh") ?? false { await world.freshen(maxAgeMs: 250) }
             return world.snapshot(includeTree: p.bool("include_tree") ?? true, paused: gate.paused)
 
         case "events.subscribe":
@@ -615,6 +617,7 @@ final class Daemon {
                                              onlyIfChanged: p.bool("only_if_changed") ?? false,
                                              minDirtyTiles: p.int("min_dirty_tiles") ?? 1,
                                              showsCursor: p.bool("shows_cursor") ?? true,
+                                             sinceHash: p.string("since_hash"),
                                              hide: { rules.isAppDenied($0) || rules.isAppDenied($1) })
 
         case "hid.click", "hid.drag", "hid.scroll", "hid.type", "hid.hotkey":

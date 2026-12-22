@@ -62,7 +62,7 @@ class FakeDaemon:
                 "battery": {"percent": 80, "on_ac": True, "bypass_local_gpu": False}, "paused": False}
 
     def cached_snapshot(self, _age=0.5): return self.snap()
-    async def snapshot(self, include_tree=True): return self.snap()
+    async def snapshot(self, include_tree=True, fresh=False): return self.snap()
 
     async def call(self, method, timeout=10.0, **params):
         self.calls.append((method, params))

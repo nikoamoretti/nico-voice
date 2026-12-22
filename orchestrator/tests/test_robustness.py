@@ -379,3 +379,39 @@ async def test_a_cancelled_command_does_not_keep_running():
     survivors = left()
     subprocess.run(["pkill", "-KILL", "-g", str(group)])
     assert not survivors
+
+
+# -- controls are what they are now, not what they were ------------------------------------------------
+async def test_a_click_is_judged_by_labels_read_now_and_other_tools_read_none(rig):
+    r = rig()
+    asked = []
+
+    async def world(tree=False, fresh=False):
+        asked.append((tree, fresh))
+        return r.daemon.snap()
+    r.orch.world = world
+    for name, args in (("click_xy", {"x": 500, "y": 500}), ("type_text", {"text": "a"}), ("open_url", {"url": "example.com"}),
+                       ("scroll_xy", {"x": 5, "y": 5, "dy": -3})):
+        await r.mgr.router.to_step(name, args, name)
+    assert asked == [(True, True), (True, True), (False, False), (False, False)]
+
+
+async def test_setting_a_value_uses_the_name_the_daemon_knows_and_checks_the_control(rig):
+    r = rig()
+    step = await r.mgr.router.to_step("ax_action", {"element_id": "e3", "action": "set_value", "value": "x"}, "c")
+    task = r.orch.new_task("t", "type x in search")
+    await r.orch.run_step(task, step, {"cmd": None, "args": step.args}, {})
+    sent = next(p for m, p in r.daemon.calls if m == "ax.perform")
+    assert sent["attribute"] == "value" and sent["expect_label"] == "Search"
+
+
+def test_part_of_an_app_name_plus_another_word_is_not_that_app():
+    """ "show me my private key" opened SuperNicoPrivate: "key" was simply ignored."""
+    from voice_os.brain.phonetic import PhoneticAppIndex
+    idx = PhoneticAppIndex(["SuperNicoPrivate", "Google Chrome", "Notes", "Visual Studio Code"])
+    assert idx.resolve("my private key") is None and idx.resolve("the studio lights") is None
+    for said, app in (("private", "SuperNicoPrivate"), ("super nico private", "SuperNicoPrivate"), ("super nico", "SuperNicoPrivate"),
+                      ("chrome", "Google Chrome"), ("google chrome", "Google Chrome"), ("crumb", "Google Chrome"), ("notes", "Notes"),
+                      ("visual studio", "Visual Studio Code")):
+        hit = idx.resolve(said)
+        assert hit and hit.app == app, said
