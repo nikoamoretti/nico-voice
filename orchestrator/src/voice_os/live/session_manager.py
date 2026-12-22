@@ -54,6 +54,19 @@ def bare_stop(said: str) -> bool:
     """"No, stop, don't delete anything" asks for nothing. "No, open Notes instead" and "stop the music" do."""
     clauses = [c for c in (" ".join(normalize(x)) for x in re.split(r"[.,;!?]+", said)) if c]
     return any(c in STOP_CLAUSES for c in clauses) and all(c in STOP_CLAUSES or c in SOFTENERS or c.split()[0] == "dont" for c in clauses)
+
+
+CLOSED_CLAIM = re.compile(r"\b(?:closed|open|gone)\b", re.I)
+LOOK_AGAIN = ("[Host check, not the user speaking] You answered without calling a tool, so nothing was looked at or closed, and your answer "
+              "was not spoken. The page may have been opened again since. The user said: {said!r}. Call close_tab now, with the site or "
+              "page they named; leave the name empty only if they named none. Then answer from its result, in one short sentence.")
+
+
+def asks_to_close(said: str) -> bool:
+    words = normalize(said)
+    return len(words) > 1 and words[0] == "close"
+
+
 ENDED = {"quiet": "nothing said for a while", "inactive": "no microphone audio", "max_age": "it had been open for a long time",
          "locked": "the screen was locked", "connection_lost": "lost the connection to Gemini"}
 
@@ -81,6 +94,7 @@ class LiveStats:
     audio_dropped: int = 0              # stale microphone chunks thrown away
     audio_played: int = 0
     audio_bytes_discarded: int = 0      # replies not played (muted, or a typed request)
+    rechecks: int = 0                       # answers from memory that were sent back to be checked
     tool_calls: int = 0
     tokens: int = 0
 
@@ -155,6 +169,8 @@ class LiveSessionManager:
         self._last_error = self._failed_tool = ""
         self._answered = False                  # the model has responded to the words so far; new words start a new request
         self._logged = False
+        self._held: list[bytes] = []            # speech kept back until it is known whether anything was looked at
+        self._rechecked = False
         self._turn_began = self.clock()
 
     # -- state ---------------------------------------------------------------------------------------------
@@ -564,6 +580,7 @@ class LiveSessionManager:
 
     def _flush_playback(self) -> None:
         self._play_gen += 1
+        self._held = []
         self._drain(self._play)
 
     async def _silence(self) -> None:
@@ -683,6 +700,7 @@ class LiveSessionManager:
             if self.task is None or self._words_closed:     # its own words, if any, are still on the way
                 self._new_task()
             self._unspent = self._cut_short = False
+            self._release()                                 # it is looking: whatever it said on the way may be heard
             self.interaction, self._answered, self._last_words = "busy", True, self.clock()
             waiting = self._asking()                        # the model must not pile up retries behind the question
             for fc in tc.function_calls:
@@ -719,7 +737,9 @@ class LiveSessionManager:
             if not self.inflight and self._calls.empty():
                 await self._arm(False)              # finished acting and now speaking: user moving the mouse must not cut speech off
             full = "".join(self._reply).strip()
-            if self.s.voice_replies:
+            if self._holding():
+                pass
+            elif self.s.voice_replies:
                 self._ui(full[:400], "", "running", "SPEAKING")
             else:
                 asked = (self.task.utterance[:60].rstrip(".") if self.task and self.task.utterance else "Skydive")
@@ -727,7 +747,9 @@ class LiveSessionManager:
         for part in (sc.model_turn.parts or []) if sc.model_turn else []:
             blob = part.inline_data
             if blob and blob.data:
-                if self.s.voice_replies and self._audio_on:
+                if self._holding():
+                    self._held.append(blob.data)
+                elif self.s.voice_replies and self._audio_on:
                     self._play.put_nowait((self._play_gen, blob.data))
                 else:
                     self.stats.audio_bytes_discarded += len(blob.data)
@@ -744,6 +766,33 @@ class LiveSessionManager:
                     await self._arm(False)
                 return
             await self._idle()
+
+    # -- answers from memory --------------------------------------------------------------------------------
+    def _holding(self) -> bool:
+        """Asked to close something, and no tool called yet: a reply now can only come from memory, and the page may be back."""
+        return not self._turn_calls and not self._rechecked and self.task is not None and asks_to_close(self.task.utterance)
+
+    def _release(self) -> None:
+        held, self._held = self._held, []
+        if self.s.voice_replies and self._audio_on:
+            for data in held:
+                self._play.put_nowait((self._play_gen, data))
+
+    async def _look_again(self) -> bool:
+        """Send a "that is already closed" nobody checked back to be checked. Once per request; Gemini still decides what to do."""
+        reply = "".join(self._reply).strip()
+        if not self._holding() or self._halted or self.session is None or reply.endswith("?") or not CLOSED_CLAIM.search(reply):
+            return False
+        task = self.task
+        try:
+            await self.session.send_realtime_input(text=LOOK_AGAIN.format(said=task.utterance[:120]))
+        except Exception:  # noqa: BLE001  then the unchecked answer is better than none
+            return False
+        if self.task is task:
+            self._rechecked, self._held, self._reply = True, [], []
+            self.interaction, self._answered, self._unspent = "busy", True, False
+            self.stats.rechecks += 1
+        return True
 
     def _heard_answer(self, text: str) -> None:
         """Words said while a question is up are an answer or room talk, never a new request."""
@@ -822,6 +871,9 @@ class LiveSessionManager:
         into.sources += [x for x in source.sources if x not in into.sources]
 
     async def _idle(self) -> None:
+        if await self._look_again():
+            return
+        self._release()
         self.interaction, self._answered, self._words_closed = "idle", True, True
         self._unspent = False
         if self._cut_heard:                             # the turn that answered those words is over
