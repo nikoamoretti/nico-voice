@@ -140,6 +140,7 @@ class ComputerUseSettings:
     default_max_steps: int = 12
     hard_max_steps: int = 20
     timeout_seconds: float = 90.0
+    answer_timeout_seconds: float = 15.0        # for one answer of the model; the user hears nothing meanwhile
     frame_max_width: int = 1280
     jpeg_quality: int = 75
     post_step_settle_ms: int = 450
@@ -166,11 +167,16 @@ class ComputerUseSettings:
             default_max_steps=min(int(num("default_max_steps", d.default_max_steps, 1, 50)), hard),
             hard_max_steps=hard,
             timeout_seconds=num("timeout_seconds", d.timeout_seconds, 5, 600),
+            answer_timeout_seconds=num("answer_timeout_seconds", d.answer_timeout_seconds, 3, 120),
             frame_max_width=int(num("frame_max_width", d.frame_max_width, 320, 2560)),
             jpeg_quality=int(num("jpeg_quality", d.jpeg_quality, 20, 100)),
             post_step_settle_ms=int(num("post_step_settle_ms", d.post_step_settle_ms, 0, 5000)),
             key_envs=tuple(live.get("key_envs") or d.key_envs),
         )
+
+
+REST_S = 600.0                                  # after a used-up limit or no answer at all
+ELSE_HOW = "do it yourself now with the other tools, one step at a time (click_text, scroll_xy, read_page)"
 
 
 @dataclass
@@ -193,6 +199,7 @@ class ComputerUseWorker:
         self._create = interactions_create
         self.clock, self.sleep = clock, sleep
         self._spawned: set[asyncio.Task[Any]] = set()
+        self._rest_until = -math.inf                # the model refused or did not answer: do not make the user wait for it again yet
 
     @property
     def daemon(self) -> Any:
@@ -234,6 +241,8 @@ class ComputerUseWorker:
         create = self._interactions()
         if create is None:
             return ToolResult(False, error="no API key for the desktop agent")
+        if self.clock() < self._rest_until:
+            return ToolResult(False, error=f"the desktop agent is not available right now; {ELSE_HOW}")
         try:
             n = int(float(max_steps)) if max_steps not in (None, "") else self.s.default_max_steps
         except (TypeError, ValueError, OverflowError):
@@ -272,12 +281,14 @@ class ComputerUseWorker:
             if previous:
                 kw["previous_interaction_id"] = previous
             try:
-                interaction = await asyncio.wait_for(create(**kw), left)
+                interaction = await asyncio.wait_for(create(**kw), min(left, self.s.answer_timeout_seconds))
             except asyncio.TimeoutError:
-                return partial("the desktop agent did not answer in time")
+                self._rest_until = self.clock() + REST_S
+                return partial(f"the desktop agent is not answering; {ELSE_HOW}")
             except Exception as e:  # noqa: BLE001  network, quota, bad model name: said plainly, never raised into the call loop
                 if getattr(e, "status_code", None) == 429 or getattr(e, "code", None) == 429:
-                    return partial("the desktop agent's request limit is used up for now; do it with the other tools instead")
+                    self._rest_until = self.clock() + REST_S
+                    return partial(f"the desktop agent's request limit is used up for now; {ELSE_HOW}")
                 return partial(f"the desktop agent failed: {type(e).__name__}: {str(e)[:160]}")
             calls, text = _read_steps(interaction)
             if not calls:

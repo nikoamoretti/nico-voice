@@ -925,7 +925,8 @@ class LiveSessionManager:
             return
         self._logged = True
         if not self._did:
-            self.orch.note("live", t.utterance, why="talk")
+            said = len("".join(self._reply).split())        # whether it answered, never what was said: this may be room talk
+            self.orch.note("live", t.utterance, why=f"talk, answered in {said} words" if said else "talk, no answer")
             return
         from ..main import RunResult
         self.orch.note("live", t.utterance, RunResult(t.id, t.utterance, not self._failed(), "live", ms=(self.clock() - self._turn_began) * 1000,
@@ -1042,7 +1043,8 @@ class LiveSessionManager:
             self._halted, self._answered, self._halted_at = True, True, self.clock()
             if actuating:
                 self._last_error = "you took the mouse"
-                self._did.append("takeover")
+                cut = [f"{x.name}({_brief(x.args)})" for x in dropped if x is not None]
+                self._did.append(f"mouse moved, stopped {', '.join(cut)}" if cut else "mouse moved")
         self._armed = False
         if actuating:
             self._flush_playback()

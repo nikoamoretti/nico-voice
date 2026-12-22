@@ -97,6 +97,7 @@ computer_use:
   default_max_steps: 12
   hard_max_steps: 20
   timeout_seconds: 90
+  answer_timeout_seconds: 15        # one answer; with the free tier's 20 requests a day used up, Google just never answers
   frame_max_width: 1440
   jpeg_quality: 80
   post_step_settle_ms: 450

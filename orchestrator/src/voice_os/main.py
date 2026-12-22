@@ -386,7 +386,7 @@ class Orchestrator:
                     if a.op == "close_tab":
                         return await close_tab(self.daemon, name, front, self.gate.sites, browsers)
                     if a.op == "switch_tab":
-                        return await switch_tab(self.daemon, name, front, self.gate.sites, browsers)
+                        return await switch_tab(self.daemon, name, front, self.gate.sites, browsers, str(a.args.get("direction", "")))
                     if a.op == "list_tabs":
                         return await summarize_tabs(self.daemon, a.args.get("browser"), a.args.get("query"), front, browsers)
                     if a.op == "read_page":

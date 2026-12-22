@@ -5,6 +5,7 @@ import os
 import subprocess
 import threading
 import time
+from types import SimpleNamespace as NS
 
 import pytest
 
@@ -415,3 +416,24 @@ def test_part_of_an_app_name_plus_another_word_is_not_that_app():
                       ("visual studio", "Visual Studio Code")):
         hit = idx.resolve(said)
         assert hit and hit.app == app, said
+
+
+async def test_the_log_says_whether_talk_was_answered_and_what_a_mouse_move_stopped(rig, tmp_path):
+    """22 Dec 2026: seven lines said only "ignored (talk)" and one only "takeover", so nothing could be learned from them."""
+    r = rig()
+    notes = []
+    r.orch.note = lambda source, heard, res=None, why="": notes.append((heard, why, res.message if res else ""))
+    m = r.mgr
+    m._new_task("tell me a private thing")
+    m._reply = ["Sure, ", "here it is."]
+    m._log_turn()
+    m._new_task("murmur")
+    m._log_turn()
+    assert [n[1] for n in notes] == ["talk, answered in 4 words", "talk, no answer"]
+    assert "here it is" not in str(notes)
+    m._new_task("open the thread")
+    m.active, m._current = True, NS(id="c1", name="run_desktop_task", args={"goal": "open the thread"})
+    m._exec = asyncio.ensure_future(asyncio.sleep(30))
+    m.on_user_takeover()
+    assert m._did == ["mouse moved, stopped run_desktop_task(goal=open the thread)"]
+    await asyncio.sleep(0)

@@ -75,6 +75,15 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - Free tier (a key from a project with no billing), 22 Dec 2026: gemini-4-live understood and acted as on the paid key, and five
   minutes of a screen changing 45 times a minute used about 45,000 of its 65,000 tokens a minute, never refused. The desktop
   model gets 20 requests a day there and was often overloaded, so a used-up limit is reported at once and names the other tools.
+  Once they are used up Google does not refuse, it never answers: 15 s without an answer (`answer_timeout_seconds`) ends the wait and
+  the desktop model is left alone for 10 minutes.
+- Tabs beside the one in front go through `switch_tab {direction}`, never a click on the tab strip or ctrl+tab: with 35 tabs a tab
+  shows three letters, and the model clicked where it thought one was, then said it had switched. Several tabs of the site named
+  are gone through one by one ("the other one"). `evals/live_e2e.py tour` replays that session (22 Dec 2026) with a pretend Chrome
+  and Claude, and free-tier keys can run it.
+- read_page's answer carries the user's own sentence as a host note, so a French page asked about in English is told in English;
+  the prompt rule alone lost one time in three.
+- An "ignored" line in activity.log says whether it was answered, and a mouse takeover says which action it stopped.
 - Speech arrives at about the speed it is played, so there is little buffered to cut off; `interrupted` follows the user's
   first words by about 0.2 s.
 - Words that have neither been answered nor acted on survive an `interrupted`, and a call talked over while it is being
@@ -115,7 +124,7 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - Never call `send_context_update(system_instruction=...)`: it replaces the rules. Screen state goes in the turn as labelled, untrusted text.
 - In `--local-only` an abort keeps the microphone on, so "resume" works. In Skydive it closes it; the toggle starts again.
 - `~/.voice-os/activity.log` (0600) has one line per thing heard: commands in full, other speech as a word count.
-- `key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close` (from `orchestrator/`) tests the real audio and Gemini path with actions recorded, not performed. Run it after any voice change. Add misheard sentences to `tests/hands_free_samples.py`.
+- `key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close|tour` (from `orchestrator/`) tests the real audio and Gemini path with actions recorded, not performed. Run it after any voice change. Add misheard sentences to `tests/hands_free_samples.py`.
 - A web site the user names out loud opens without a question (`safety/spoken_site.py` compares the address with the transcript, in host code). In strict mode a plain home page nobody named is asked and an address that could carry screen data is refused; in interactive mode any http(s) address opens. `allowed_domains` is for the background browser and searches, not for this.
 - While a question is on screen, only "confirm"/Return accepts and only "cancel"/"no"/"stop" drops it. Talk in the room does neither.
 - A conversation does not hold tools back for the transcript. In real runs the words arrive first; when they do not, the check that asks before an unlabelled delete/send/pay click has nothing to read.

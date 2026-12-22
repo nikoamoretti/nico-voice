@@ -470,6 +470,39 @@ async def test_a_used_up_limit_is_said_plainly_and_points_to_the_other_tools(rig
     assert "limit" in res.error and "other tools" in res.error and "Error code" not in res.error
 
 
+async def test_a_model_that_never_answers_is_given_up_and_left_alone_for_a_while(rig):
+    """22 Dec 2026: with the day's requests used up Google left them hanging, so "find the monkey thread" was 90 s of silence."""
+    r = rig()
+
+    async def hang():
+        await asyncio.sleep(60)
+    script = Script(hang, [said("done")])
+    w = worker(r, script, answer_timeout_seconds=0.05)
+    now = [1000.0]
+    w.clock = lambda: now[0]
+    _, res = await run(r)
+    assert not res.ok and "not answering" in res.error and "other tools" in res.error
+    _, res = await run(r)
+    assert not res.ok and "other tools" in res.error and len(script.requests) == 1      # at once, without asking again
+    now[0] += 601
+    _, res = await run(r)
+    assert res.ok and len(script.requests) == 2
+
+
+async def test_a_used_up_limit_also_stops_the_asking(rig):
+    class RateLimitError(Exception):
+        status_code = 429
+
+    async def spent():
+        raise RateLimitError("limit: 20 requests per day")
+    r = rig()
+    script = Script(spent, [said("done")])
+    worker(r, script)
+    await run(r)
+    _, res = await run(r)
+    assert not res.ok and len(script.requests) == 1
+
+
 def test_a_refusal_is_not_hidden_behind_the_library_retries(cfg, monkeypatch):
     """The library tries five times over 6 to 7 s before it reports a 429 or 503."""
     from google import genai

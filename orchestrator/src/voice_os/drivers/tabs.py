@@ -250,21 +250,62 @@ def switch_script(t: Tab) -> str:
             'if(k<0)throw new Error("the tab is gone");w.activeTabIndex=k+1;w.index=1;"ok"')
 
 
+DIRECTIONS = {"next": 1, "right": 1, "previous": -1, "left": -1, "first": 0, "last": 0}
+
+
+def spoken_direction(name: str) -> str:
+    """"next tab", "the one on the right" -> a direction, when that is all there is to the name."""
+    ws = [w for w in clean_name(name) if w not in {"on", "to", "the", "my", "go", "side"}]
+    return ws[0] if len(ws) == 1 and ws[0] in DIRECTIONS else ""
+
+
+def beside(direction: str, tabs: list[Tab]) -> tuple[Tab, str]:
+    """The tab next to the one in front, in the order the window shows them, going round at the ends like ctrl+tab."""
+    if direction not in DIRECTIONS:
+        raise TabError("direction must be next, previous, first or last")
+    row = [t for t in tabs if t.front]
+    at = next((i for i, t in enumerate(row) if t.active), None)
+    if at is None:
+        raise TabError("a browser isn't in front. Say which tab, for example “switch to the Gmail tab”")
+    if len(row) == 1:
+        raise TabError("it is the only tab in this window")
+    to = {"first": 0, "last": len(row) - 1}.get(direction, (at + DIRECTIONS[direction]) % len(row))
+    return row[to], f" (tab {to + 1} of {len(row)})"
+
+
+def next_of_site(name: str, tabs: list[Tab], sites: Mapping[str, str]) -> tuple[Tab, str] | None:
+    """Several tabs of the site named: the next of them after the tab in front. Switching harms nothing, so no question."""
+    said = " ".join(clean_name(name))
+    hits = [t for t in tabs if names_host(urlparse(t.url).hostname or "", said, sites)]
+    hits = [t for t in hits if t.front] or hits
+    if len(hits) < 2:
+        return None
+    here = next((i for i, t in enumerate(tabs) if t.front and t.active), -1)
+    to = next((t for t in hits if tabs.index(t) > here), hits[0])
+    return to, f" ({hits.index(to) + 1} of {len(hits)} tabs of that site; call again with the same name for the next one)"
+
+
 async def switch_tab(daemon: Any, name: str, front_app: str | None, sites: Mapping[str, str],
-                     browsers: Sequence[str] = BROWSERS) -> dict[str, Any]:
+                     browsers: Sequence[str] = BROWSERS, direction: str = "") -> dict[str, Any]:
     name, asked_in = named_browser(name)
+    direction = direction or spoken_direction(name)
     if asked_in:
         if asked_in not in browsers:
             raise TabError(f"{asked_in} may not be controlled here")
         browsers = [asked_in]
-    if not clean_name(name):
+    if direction:
+        if (asked_in or front_app or "") not in browsers:
+            raise TabError("a browser isn't in front. Say which tab, for example “switch to the Gmail tab”")
+        browsers = [str(asked_in or front_app)]
+    elif not clean_name(name):
         raise TabError("say which tab, for example “switch to the Gmail tab”")
     tabs, failed = await list_tabs(daemon, browsers, asked_in or front_app)
     if failed and not tabs:
         raise TabError(f"couldn't read the tabs of {', '.join(failed)}. Check System Settings > Privacy & Security > Automation")
     if not tabs:
         raise TabError("no browser tab is open")
-    t = pick(name, tabs, sites, verb="switch")
+    t, where = (beside(direction, tabs) if direction else
+                next_of_site(name, tabs, sites) or (pick(name, tabs, sites, verb="switch"), ""))
     await daemon.call("jxa.run", script=switch_script(t), isolated=True, timeout=15)
     await daemon.call("app.open", name=t.browser)
     after = await _list_one(daemon, t.browser, t.browser)
@@ -275,7 +316,7 @@ async def switch_tab(daemon: Any, name: str, front_app: str | None, sites: Mappi
         there = any(x.active and x.id == t.id for x in first)
     if not there:
         raise TabError(f"{t.browser} did not bring that tab to the front")
-    return {"ok": True, "output": f"switched to {_plain(t.title, 60) or _safe_url_label(t.url)} in {SHORT.get(t.browser, t.browser)}"}
+    return {"ok": True, "output": f"switched to {_plain(t.title, 60) or _safe_url_label(t.url)} in {SHORT.get(t.browser, t.browser)}{where}"}
 
 
 # -- read -------------------------------------------------------------------------------------------------------------------

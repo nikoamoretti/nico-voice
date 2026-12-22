@@ -2,7 +2,7 @@
 to the real Gemini as a live microphone inside one Skydive conversation. A question is answered by playing "confirm" or "cancel"
 to the daemon's on-device recogniser. The real microphone and speaker are never opened.
 Every action that would touch an app is recorded, not performed. The screen is a synthetic image, never the user's.
-    key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close [-v]
+    key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close|tour [-v]
 """
 from __future__ import annotations
 
@@ -59,6 +59,90 @@ def browser_scene(front: str) -> dict:
     return {"front": front, "title": TABS[3] + " - Google Chrome - Work", "tree": tabs}
 
 
+# -- tour: a real session that went wrong (22 Dec 2026), with a pretend Chrome whose tabs have an order, and a pretend Claude
+TOUR: dict = {}
+TW = 38                                         # the width of one tab
+TOUR_TABS = [("Inbox (3) - Gmail", "https://mail.google.com/"), ("Home / X", "https://x.com/home"), ("Notifications / X", "https://x.com/notifications"),
+             ("shonu (@shonu) / X", "https://x.com/shonu"), ("GitHub", "https://github.com/")]
+# As crowded as his real window (35 tabs), so a tab shows three letters and only the host knows what is beside it
+TOUR_TABS = [(f"Docs page {i}", f"https://docs.example.com/{i}") for i in range(14)] + TOUR_TABS + [(f"Paper {i}", f"https://papers.example.com/{i}") for i in range(12)]
+LE_MONDE = ("Le Monde.fr - Actualités", "https://www.lemonde.fr/")
+LE_MONDE_TEXT = ("Le Monde. A la une. Les Etats-Unis durcissent les restrictions sur les puces électroniques. Le gouvernement gèle les grandes "
+                 "dépenses avant la présidentielle. Plusieurs médias visés par des cyberattaques. Météo : alerte orages dans le Sud-Est.")
+THREADS = ["Monkey thread research", "Building Voice OS", "Tax questions", "History of x.com"]
+
+
+def tour_frame() -> dict:
+    from PIL import Image, ImageDraw, ImageFont
+    im = Image.new("RGB", (1280, 800), "white"); d = ImageDraw.Draw(im)
+    f, big = (ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", n) for n in (16, 38))
+    if SCENE["front"] == "Google Chrome":
+        d.rectangle((0, 0, 1280, 40), fill="#dee1e6")
+        for i, (t, u) in enumerate(TOUR["tabs"]):
+            d.rectangle((i * TW, 6, i * TW + TW - 2, 40), fill="white" if i == TOUR["at"] else "#cfd3d8"); d.text((i * TW + 4, 14), t[:3], fill="black", font=f)
+        title, url = TOUR["tabs"][TOUR["at"]]
+        d.text((120, 52), url, fill="black", font=f); d.text((60, 110), title, fill="black", font=big)
+        if "lemonde" in url:
+            for i, line in enumerate(LE_MONDE_TEXT.split(". ")): d.text((60, 200 + i * 60), line, fill="black", font=f)
+        elif "x.com" in url:
+            d.text((60, 200), "Someone posted: lab monkeys are bought for research", fill="black", font=f)
+            d.rectangle((820, 160, 1240, 420), fill="#223"); d.text((840, 180), "LIVE broadcast", fill="white", font=f)
+    else:
+        d.text((400, 60), "Claude", fill="black", font=big); d.rectangle((0, 0, 300, 800), fill="#eee")
+        for i, t in enumerate(THREADS): d.text((20, 120 + i * 50), t, fill="black", font=f)
+        if TOUR.get("thread"): d.text((400, 160), TOUR["thread"], fill="black", font=big)
+    b = io.BytesIO(); im.save(b, "JPEG", quality=75)
+    key = f"{SCENE['front']}{TOUR['at']}{len(TOUR['tabs'])}{TOUR.get('thread')}"
+    return {**synthetic_frame(), "frame_hash": key, "jpeg_b64": base64.b64encode(b.getvalue()).decode()}
+
+
+def tour_scene(front: str) -> dict:
+    if front == "Google Chrome":
+        tree = [{"id": f"e{i + 1}", "role": "AXRadioButton", "label": t[0], "enabled": True, "focused": False, "frame": [i * TW, 6, TW - 2, 34]} for i, t in enumerate(TOUR["tabs"])]
+        return {"front": front, "title": TOUR["tabs"][TOUR["at"]][0] + " - Google Chrome", "tree": tree}
+    return {"front": front, "title": front, "tree": [{"id": f"e{i + 1}", "role": "AXButton", "label": t, "enabled": True, "focused": False, "frame": [20, 110 + i * 50, 260, 40]} for i, t in enumerate(THREADS)]}
+
+
+def tour_call(method: str, kw: dict):
+    """What the pretend Mac does. None: not one of ours."""
+    n = len(TOUR["tabs"])
+    if method == "ocr.scan_window":                     # never the real screen
+        return {"text": LE_MONDE_TEXT if "lemonde" in TOUR["tabs"][TOUR["at"]][1] else SCENE["title"]}
+    if method == "ocr.find_text":                       # what tour_frame draws, and where
+        seen = [(t, 20, 120 + i * 50) for i, t in enumerate(THREADS)] if SCENE["front"] != "Google Chrome" else [
+            (TOUR["tabs"][TOUR["at"]][1], 120, 52), (TOUR["tabs"][TOUR["at"]][0], 60, 110), ("LIVE broadcast", 840, 180)]
+        hits = [(t, x, y) for t, x, y in seen if kw["query"].lower() in t.lower()]
+        return {"matches": [{"text": t, "x": x + 60, "y": y + 9, "frame": [x, y, 120, 18]} for t, x, y in hits]}
+    if method == "app.open_url":
+        TOUR["tabs"].append(LE_MONDE if "lemonde" in kw["url"] else (kw["url"][:40], kw["url"])); TOUR["at"] = n; SCENE.update(tour_scene("Google Chrome"))
+    elif method == "app.open":
+        SCENE.update(tour_scene(kw["name"]))
+    elif method == "hid.hotkey" and SCENE["front"] == "Google Chrome":
+        k = kw["keys"].lower().replace("control", "ctrl")
+        if k == "cmd+y":
+            TOUR["tabs"].append(("History", "chrome://history/")); TOUR["at"] = n; n += 1
+        TOUR["at"] = (TOUR["at"] + {"ctrl+tab": 1, "ctrl+shift+tab": -1, "cmd+shift+]": 1, "cmd+shift+[": -1, "cmd+alt+right": 1, "cmd+alt+left": -1}.get(k, 0)) % n
+        SCENE.update(tour_scene("Google Chrome"))
+    elif method == "hid.click" and SCENE["front"] == "Claude" and kw.get("x", 999) < 300:
+        TOUR["thread"] = THREADS[max(0, min(len(THREADS) - 1, int((kw["y"] - 110) // 50)))]
+    elif method == "hid.click" and SCENE["front"] == "Google Chrome" and kw.get("y", 999) < 40:
+        TOUR["at"] = max(0, min(n - 1, int(kw["x"] // TW))); SCENE.update(tour_scene("Google Chrome"))
+    elif method == "jxa.run":
+        js = kw["script"]
+        if 'Application("Google Chrome")' not in js:
+            return {"ok": True, "output": "null"}
+        if "activeTabIndex=k+1" in js:
+            TOUR["at"] = int(js.split('indexOf("')[1].split('"')[0]) - 1; SCENE.update(tour_scene("Google Chrome"))
+            return {"ok": True, "output": "ok"}
+        if "windows().map" in js:
+            return {"ok": True, "output": json.dumps([[{"w": 1, "t": i + 1, "title": t, "url": u, "active": i == TOUR["at"]} for i, (t, u) in enumerate(TOUR["tabs"])]])}
+        t, u = TOUR["tabs"][TOUR["at"]]
+        return {"ok": True, "output": json.dumps({"url": u, "title": t, "page": json.dumps({"title": t, "text": LE_MONDE_TEXT if "lemonde" in u else "Someone posted: lab monkeys are bought for research"}), "err": ""})}
+    else:
+        return None
+    return {"ok": True, "output": "(dry)"}
+
+
 def clip(text: str, voice: str = "Samantha") -> str:
     os.makedirs(WS, exist_ok=True)
     p = os.path.join(WS, f"{abs(hash((text, voice)))}.wav")
@@ -80,8 +164,12 @@ class Rig:
             if method == "speech.start": kw["mic"] = False
             if method == "system.status":           # nothing here looks at the screen: a locked Mac is no reason to stop
                 return {**await real(method, timeout=timeout, **kw), "screen_locked": False}
+            if TOUR and method != "app.list" and (out := tour_call(method, kw)) is not None:
+                if method != "jxa.run" or "activeTabIndex" in kw["script"]:
+                    self.acts.append((round(time.time() - self.t0, 2), method, kw if method != "jxa.run" else "SWITCHED to " + TOUR["tabs"][TOUR["at"]][0]))
+                return out
             if method == "screen.capture_frame":
-                f = browser_frame() if SCENE["front"] == "Google Chrome" else dict(frame)
+                f = tour_frame() if TOUR else browser_frame() if SCENE["front"] == "Google Chrome" else dict(frame)
                 if kw.get("only_if_changed") and f["frame_hash"] == seen[0]:
                     return {k: v for k, v in f.items() if k != "jpeg_b64"} | {"changed": False}
                 seen[0] = f["frame_hash"]
@@ -280,10 +368,25 @@ async def close(r: Rig):
     await conversation(r, [(scene(front), text) for front, text in CLOSE])
 
 
+TOUR_LINES = ["Go on Le Monde and tell me the news", "Go on my X.com tabs", "Go on the other one", "Go on the one on the right",
+              "Okay, go on the tab that is right to this tab", "Okay, do the next tab", "Go back to the previous tab", "Open Claude Code",
+              "Can you find the monkey thread for me", "No, go back to Chrome", "What are they doing with those monkeys",
+              "Go in the browser history and find x.com",
+              "Claude, go in the history of x.com", "Va sur GitHub"]
+
+
+async def tour(r: Rig):
+    def show():
+        t = TOUR["tabs"][TOUR["at"]][0]
+        print(f"    now    {SCENE['front']}: {t if SCENE['front'] == 'Google Chrome' else TOUR.get('thread')}", flush=True)
+    TOUR.update(tabs=list(TOUR_TABS), at=2); SCENE.clear(); SCENE.update(tour_scene("Google Chrome"))
+    await conversation(r, [(show, t) for t in TOUR_LINES])
+
+
 async def main():
     r = Rig(); await r.up()
     try:
-        await {"handsfree": handsfree, "talk": talk, "close": close}[sys.argv[1]](r)
+        await {"handsfree": handsfree, "talk": talk, "close": close, "tour": tour}[sys.argv[1]](r)
     finally:
         log = open(os.path.join(r.tmp, "log")).read().splitlines()[-6:]
         await r.down()

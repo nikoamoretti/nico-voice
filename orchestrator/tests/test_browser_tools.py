@@ -226,6 +226,53 @@ async def test_switch_tab_refuses_ambiguity_unknown_names_and_denied_browsers():
     assert not any("activeTabIndex" in s or "currentTab=t" in s for s in d.ran)
 
 
+def x_tabs(active=0):
+    """The session of 22 Dec 2026: many tabs, three of them on X."""
+    return {"Google Chrome": [{"id": 1, "active": active, "tabs": [
+        tab(1, "Docs", "https://docs.example.com/"), tab(2, "Home / X", "https://x.com/home"), tab(3, "Notifications / X", "https://x.com/notifications"),
+        tab(4, "shonu / X", "https://x.com/shonu"), tab(5, "GitHub", "https://github.com/")]},
+        {"id": 2, "active": 0, "tabs": [tab(9, "Other window", "https://w.example.com/")]}]}
+
+
+@pytest.mark.parametrize("start,said,lands", [(1, {"direction": "next"}, "Notifications / X"), (1, {"direction": "right"}, "Notifications / X"),
+                                              (1, {"direction": "previous"}, "Docs"), (3, {"direction": "left"}, "Notifications / X"),
+                                              (4, {"direction": "next"}, "Docs"), (0, {"direction": "previous"}, "GitHub"),
+                                              (2, {"direction": "last"}, "GitHub"), (2, {"direction": "first"}, "Docs"),
+                                              (1, {"name": "next tab"}, "Notifications / X"), (1, {"name": "the one on the right"}, "Notifications / X")])
+async def test_the_tab_beside_this_one_is_found_by_the_host(start, said, lands):
+    """35 tabs show three letters each: asked for "the one on the right", the model clicked where it thought a tab was."""
+    d = Browsers(x_tabs(start))
+    out = await T.switch_tab(d, said.get("name", ""), "Google Chrome", {}, ALL, direction=said.get("direction", ""))
+    w = d.b["Google Chrome"][0]
+    assert w["id"] == 1 and w["tabs"][w["active"]]["title"] == lands
+    assert out["output"].startswith(f"switched to {lands} in Chrome") and "of 5" in out["output"]
+
+
+async def test_the_tab_beside_this_one_needs_a_browser_in_front_and_a_known_direction():
+    d = Browsers(x_tabs())
+    with pytest.raises(T.TabError, match="browser isn't in front"):
+        await T.switch_tab(d, "", "Claude", {}, ALL, direction="next")
+    with pytest.raises(T.TabError, match="next, previous, first or last"):
+        await T.switch_tab(d, "", "Google Chrome", {}, ALL, direction="up")
+    one = Browsers({"Google Chrome": [{"id": 1, "active": 0, "tabs": [tab(1, "Docs", "https://docs.example.com/")]}]})
+    with pytest.raises(T.TabError, match="only tab"):
+        await T.switch_tab(one, "", "Google Chrome", {}, ALL, direction="next")
+
+
+async def test_several_tabs_of_one_site_are_gone_through_one_by_one():
+    """"Go on my X tabs" named three tabs and went nowhere; "the other one" means the next of them."""
+    d = Browsers(x_tabs(4))
+    seen = []
+    for _ in range(4):
+        out = await T.switch_tab(d, "x.com", "Google Chrome", {}, ALL)
+        w = d.b["Google Chrome"][0]
+        seen.append(w["tabs"][w["active"]]["title"])
+    assert seen == ["Home / X", "Notifications / X", "shonu / X", "Home / X"]
+    assert "3 tabs of that site" in out["output"]
+    with pytest.raises(T.TabError, match="3 tabs match"):               # closing still never guesses
+        await T.close_tab(Browsers(x_tabs(4)), "x.com", "Google Chrome", {}, ALL)
+
+
 async def test_switch_script_refuses_odd_ids():
     with pytest.raises(T.TabError, match="no usable tab id"):
         T.switch_script(T.Tab("Google Chrome", "1);evil(", "2", "x", "https://x.com", False, False))
@@ -419,8 +466,16 @@ async def test_live_tools_through_the_router(rig):
     assert t.ctx.context_tainted and "web_page" in t.ctx.sources
     res = await execute_tool(r.mgr.router, t, "read_page", {}, "c2")
     assert res.ok and res.cap == 4000 and len(res.payload()["output"]) > 600
+    read = res
+    res = await execute_tool(r.mgr.router, t, "open_url", {"url": "https://nowhere.example.com/a?b=c"}, "c2b")
+    assert not res.ok and "denied" in res.error and "switch_tab" in res.payload()["error"]
     res = await execute_tool(r.mgr.router, t, "switch_tab", {"name": "Wikipedia"}, "c3")
     assert res.ok and res.mutated and res.output == "switched to Wikipedia in Brave"
+    assert "“what tabs do I have open”" in read.payload()["note"]     # a French page asked about in English was told in French
+    b["Google Chrome"][0]["active"] = 0
+    res = await execute_tool(r.mgr.router, t, "switch_tab", {"direction": "next"}, "c3b")
+    assert res.ok and res.mutated and b["Google Chrome"][0]["active"] == 1
+    assert not (await execute_tool(r.mgr.router, t, "switch_tab", {}, "c3c")).ok
     res = await execute_tool(r.mgr.router, t, "browser_nav", {"action": "sideways"}, "c4")
     assert not res.ok and "back, forward or reload" in res.error
     res = await execute_tool(r.mgr.router, t, "list_tabs", {"browser": "firefox"}, "c5")
