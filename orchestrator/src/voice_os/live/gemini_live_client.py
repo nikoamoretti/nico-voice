@@ -88,6 +88,24 @@ Choosing tools:
 # A line that has gone dead looks open: the library's own check (20 s, then 20 s, then 10 s to close) left the user talking to nobody
 # for most of a minute. Measured on a good line with frames going up: 32 ms, at worst 1.5 s (22 Dec 2026). These are seconds.
 LINE_CHECK = {"ping_interval": 2.0, "ping_timeout": 4.0, "close_timeout": 1.0}
+# Gemini's name has IPv4 and IPv6 addresses, and IPv6 is tried first. On a network that hands out IPv6 addresses with no route
+# behind them (23 Dec 2026) that first try never answers, and the conversation never started: "timed out during opening
+# handshake", every time. With this the other address is tried 0.25 s later and whichever answers is used (0.5 s measured there).
+# google-genai drops connection options it does not know by name, this one among them, so it is given where the library dials.
+DIAL_BOTH_AFTER_S = 0.25
+
+
+def dial_both_routes() -> None:
+    from google.genai import live
+    dial = getattr(live, "ws_connect", None)
+    if dial is None or getattr(dial, "both_routes", False):
+        return
+
+    def both(*a: Any, **kw: Any) -> Any:
+        kw.setdefault("happy_eyeballs_delay", DIAL_BOTH_AFTER_S)
+        return dial(*a, **kw)
+    both.both_routes = True  # type: ignore[attr-defined]
+    live.ws_connect = both  # type: ignore[assignment]
 
 MAX_BURST_FPS = 5.0                             # above this the frames would crowd the microphone's uplink
 
@@ -195,4 +213,5 @@ class GeminiLiveClient:
             raise RuntimeError("no GEMINI_API_KEY / GOOGLE_API_KEY in the environment")
         from google import genai
         client = genai.Client(api_key=key, http_options=types.HttpOptions(api_version=self.s.api_version, async_client_args=dict(LINE_CHECK)))
+        dial_both_routes()
         return client.aio.live.connect(model=self.s.model, config=config)

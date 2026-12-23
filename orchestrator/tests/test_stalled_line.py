@@ -92,3 +92,36 @@ def test_the_shipped_check_gives_up_on_a_dead_line_within_seven_seconds():
     c = G.LINE_CHECK
     assert c["ping_interval"] + c["ping_timeout"] + c["close_timeout"] <= 7
     assert c["ping_timeout"] >= 3                               # a good line took up to 1.5 s to answer with frames going up
+
+
+async def test_a_network_whose_ipv6_goes_nowhere_does_not_keep_the_conversation_from_starting(cfg, tmp_path, monkeypatch, line):
+    """23 Dec 2026: the Wi-Fi handed out IPv6 addresses with no route behind them. Gemini's name has both kinds of address, IPv6
+    was tried first and never answered, and "Skydive didn't start: timed out during opening handshake" was all that happened,
+    every time. `100::1` is an address made for discarding: where IPv6 has a route nothing answers it, as on that network."""
+    real = genai.Client
+
+    def named(**kw):
+        c = real(**kw)
+        url = c._api_client._websocket_base_url()
+        c._api_client._websocket_base_url = lambda *a, **k: url.replace("127.0.0.1", "gemini.test")
+        return c
+    monkeypatch.setattr(genai, "Client", named)
+    loop = asyncio.get_running_loop()
+    resolve = loop.getaddrinfo
+
+    async def both(host, port, **kw):
+        if host != "gemini.test":
+            return await resolve(host, port, **kw)
+        import socket
+        return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("100::1", port, 0, 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+    monkeypatch.setattr(loop, "getaddrinfo", both)
+    r = make_rig(cfg, tmp_path, monkeypatch)
+    m = r.mgr
+    m.client._connector = None
+    t = time.monotonic()
+    ok = await m.start_session()
+    assert ok
+    assert time.monotonic() - t < 3
+    assert 0 < G.DIAL_BOTH_AFTER_S <= 0.5                       # the other kind of address is tried this soon, not after a timeout
+    await m.stop_session()

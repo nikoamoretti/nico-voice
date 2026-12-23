@@ -85,6 +85,10 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - A request that starts with "close" and gets a reply claiming something is closed, gone or not open, with no tool called, is an
   answer from memory: the reply is held, never spoken, and Gemini is sent back once to look (`_look_again`, `stats.rechecks`). It
   still makes the call itself, through the gate. The prompt rule alone left about 1 in 7 (22 Dec 2026). Never have the host close.
+- A network that hands out IPv6 addresses with no route behind them (23 Dec 2026) kept every conversation from starting:
+  Gemini's name has both kinds of address, IPv6 was tried first and never answered ("timed out during opening handshake").
+  `dial_both_routes` tries the other address 0.25 s later; google-genai drops that option when it is passed as a setting, so it
+  is given where the library dials. `tests/test_stalled_line.py` has such a network.
 - A dead line looks open. `LINE_CHECK` (ping every 2 s, 4 s to answer, 1 s to close) notices a frozen one in 6 s and resumes the
   conversation; the library's own timers took 49 s. A good line answers in 32 ms, at worst 1.5 s with frames going up: do not go
   below 3 s. `tests/test_stalled_line.py` freezes a real socket, at no cost.
@@ -129,10 +133,19 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - If the daemon goes away the orchestrator says so and exits. File locks are held for one step, never for a whole task.
 
 ## Speed against OpenAI's Skydive (explored 23 Dec 2026)
-What OpenAI says of its own Skydive (ChatGPT voice computer control, 14 Dec 2026): no time in milliseconds anywhere; "17× faster"
-response time than its old computer use (26× on the Fastest tier), about 2 minutes for a benchmark task instead of 11; a live
-video of the desktop instead of screenshots; it starts on the first step while the user is still talking. No API. Not offered on
-Pro plans in the EEA.
+What OpenAI says of its own Skydive (ChatGPT voice computer control, 14 Dec 2026): a live video of the desktop instead of
+screenshots; it starts on the first step while the user is still talking; about 2 minutes for a benchmark task instead of 11.
+No API. Not offered on Pro plans in the EEA. Its speed figures are in the "Skydive evaluation video" on its page, a test where
+one square of a grid lights up and a new one appears each time it is clicked, 60 seconds: old ChatGPT computer use 12 hits
+(4,656 ms a click), Skydive Default 210 hits (276 ms), Skydive Fastest 322 hits (178 ms). That is the "17×" and "26×" it quotes,
+and the "330" people remember is clicks a minute on the Fastest tier, not milliseconds.
+- The same test here (`evals/click_test.py`, real model, real screen, real clicks inside its own window, 23 Dec 2026): 2 hits in
+  60 s when asked once to keep going (45 clicks, one every 1.26 s, 12 aimed outside the window), 1 hit of 11 when every click was
+  asked for by voice. Both times the first click was exact (1 unit off) and later ones were not aimed at the new square: the
+  model clicked where the first one had been, or walked away in steps of 50 units. The pictures it was sent were right (the
+  capture saw every move as changed in about 0.1 s, and the square is plain to see in them). So gemini-4-live aims well from
+  the picture it has when a request starts and does not aim from the pictures that follow. Why, and whether a picture inside
+  the tool's answer would fix it, is not known. This, not speed, is what multi-step "computer use" fails on.
 - Actions asked for together ("click this, then that, then that") came from Gemini as several calls at once or 0.1 s apart, and
   the host put 0.78 s between them, all its own waiting for a picture nobody needed. Now the next one follows after
   `chain_settle_ms` (120 ms): 0.13 s between clicks, measured with the real model. Only for actions that find their own place
