@@ -64,7 +64,7 @@ async def test_config_follows_the_gemini_4_live_rules(rig):
     assert c.media_resolution == types.MediaResolution.MEDIA_RESOLUTION_HIGH
     aad = c.realtime_input_config.automatic_activity_detection
     assert not aad.disabled and 500 <= aad.silence_duration_ms <= 700          # server VAD stays on
-    assert c.proactivity is None
+    assert c.proactivity.proactive_audio is True          # may leave a remark unanswered
     assert c.input_audio_transcription.custom_vocabulary and c.output_audio_transcription is not None
     assert r.mgr.s.api_version == "v1beta"
     await r.mgr.stop_session()
@@ -886,4 +886,202 @@ async def test_a_blocking_turn_without_a_status_is_one_request_that_ends_once(ri
     s.push(server(input_text="close this"))
     await spin()
     assert r.mgr.task is not first and r.mgr.task.utterance == "close this"
+    await r.mgr.stop_session()
+
+
+# -- an action that worked needs no sentence -------------------------------------------------------------
+SAID = b"\x01\x00" * 2400
+
+
+def said_after(text):
+    return server(audio=SAID, output_text=text, turn_complete=True, status="IDLE")
+
+
+async def did(r, s, words, *calls, reply="I've done that for you."):
+    s.push(server(input_text=words, status="IN_PROGRESS"))
+    for i, (name, args) in enumerate(calls):
+        s.push(tool_call(name, args, id=f"q{i}")); await spin(150)
+    s.push(said_after(reply)); await spin()
+    return of(r.daemon, "live_audio.play_chunk")
+
+
+async def test_a_plain_action_that_worked_is_not_talked_about(rig):
+    r, s = await live(rig)
+    played = await did(r, s, "Open Chrome.", ("open_app", {"app_name": "Google Chrome"}), reply="I've opened Chrome for you.")
+    assert not played and r.mgr.stats.audio_bytes_discarded == len(SAID)
+    title, style, badge, detail = r.daemon.huds[-1]
+    assert style == "done" and title == "Open Chrome"
+    assert not any(h[2] == "SPEAKING" for h in r.daemon.huds)           # nor shown as being said
+    assert r.daemon.earcons[-1] == "exec"                                # a tick instead of the sentence
+    await r.mgr.stop_session()
+
+
+@pytest.mark.parametrize("words", ["Can you scroll down?", "Okay, do the next tab.", "Could you please scroll down a bit?"])
+async def test_a_polite_command_is_still_a_plain_action(rig, words):
+    r, s = await live(rig)
+    assert not await did(r, s, words, ("scroll_xy", {"x": 500, "y": 500, "dy": -500}))
+    await r.mgr.stop_session()
+
+
+async def test_what_was_read_for_the_user_is_said(rig):
+    r, s = await live(rig)
+    played = await did(r, s, "Go on Le Monde and tell me the news.", ("open_url", {"url": "https://www.lemonde.fr"}),
+                       ("read_page", {}), reply="The main story is about chips.")
+    assert played
+    await r.mgr.stop_session()
+
+
+@pytest.mark.parametrize("words", ["Scroll down, what does it say?", "Click on the article and read it to me.",
+                                   "Descends, qu'est-ce que ça dit ?", "Scroll down and tell me where the price is."])
+async def test_an_action_with_a_question_in_it_is_answered_aloud(rig, words):
+    r, s = await live(rig)
+    assert await did(r, s, words, ("scroll_xy", {"x": 500, "y": 500, "dy": -500}), reply="It says the price is ten euros.")
+    await r.mgr.stop_session()
+
+
+async def test_an_action_that_failed_is_said(rig):
+    r, s = await live(rig)
+    assert await did(r, s, "Open Frobnicator.", ("open_app", {"app_name": "Frobnicator"}), reply="That isn't installed.")
+    assert r.daemon.huds[-1][1] == "error" and "exec" not in r.daemon.earcons
+    await r.mgr.stop_session()
+
+
+async def test_a_question_with_no_action_is_answered_aloud(rig):
+    r, s = await live(rig)
+    assert await did(r, s, "What is the capital of France?", reply="Paris.")
+    await r.mgr.stop_session()
+
+
+async def test_an_action_nobody_was_heard_asking_for_is_explained(rig):
+    r, s = await live(rig)
+    s.push(tool_call("open_app", {"app_name": "Notes"}, id="a")); await spin(150)
+    s.push(said_after("I've opened Notes.")); await spin()
+    assert of(r.daemon, "live_audio.play_chunk")
+    await r.mgr.stop_session()
+
+
+async def test_talking_after_actions_can_be_turned_back_on(rig):
+    r, s = await live(rig)
+    r.mgr.s.quiet_actions = False
+    assert await did(r, s, "Open Chrome.", ("open_app", {"app_name": "Google Chrome"}))
+    assert "exec" not in r.daemon.earcons
+    await r.mgr.stop_session()
+
+
+async def test_the_next_question_is_answered_aloud_after_a_quiet_action(rig):
+    r, s = await live(rig)
+    assert not await did(r, s, "Open Chrome.", ("open_app", {"app_name": "Google Chrome"}))
+    assert await did(r, s, "What is on screen?", reply="Chrome, with three tabs.")
+    await r.mgr.stop_session()
+
+
+@pytest.mark.parametrize("words", ["Okay, cool.", "Thanks.", "Yeah, okay.", "Merci, super."])
+async def test_an_acknowledgement_gets_no_spoken_reply(rig, words):
+    r, s = await live(rig)
+    assert not await did(r, s, words, reply="Standing by for your next request.")
+    assert "exec" not in r.daemon.earcons                               # nothing was done, so no tick either
+    await r.mgr.stop_session()
+
+
+async def test_okay_after_a_question_from_the_model_is_an_answer(rig):
+    r, s = await live(rig)
+    assert await did(r, s, "Open.", reply="What would you like me to open?")
+    assert await did(r, s, "Okay.", reply="Tell me the name of the app.")
+    await r.mgr.stop_session()
+
+
+@pytest.mark.parametrize("words", ["Okay, open Chrome.", "Cool, what is on screen?", "Yes, the second one, on the right."])
+async def test_a_sentence_that_only_starts_with_okay_is_answered(rig, words):
+    r, s = await live(rig)
+    assert await did(r, s, words, reply="Which one?")
+    await r.mgr.stop_session()
+
+
+# -- a pause in the middle of a sentence ------------------------------------------------------------------
+def says(text):
+    return server(audio=SAID, output_text=text, status="IN_PROGRESS")
+
+
+@pytest.mark.parametrize("words", ["Open", "Open the", "Click on", "Go on the tab that is", "Search for", "Can you", "Ouvre le"])
+async def test_a_question_at_a_pause_is_dropped_when_the_user_goes_on(rig, words):
+    r, s = await live(rig)
+    s.push(server(input_text=words + ".", status="IN_PROGRESS"))
+    s.push(says("Could you please specify what you would like?")); await spin()
+    assert not of(r.daemon, "live_audio.play_chunk") and not any(h[2] == "SPEAKING" for h in r.daemon.huds)
+    s.push(server(interrupted=True)); await spin()                       # they were not done
+    s.push(server(input_text=" the New York Times.", status="IN_PROGRESS"))
+    s.push(tool_call("open_url", {"url": "https://www.nytimes.com"}, id="n")); await spin(150)
+    s.push(server(turn_complete=True, status="IDLE")); await spin()
+    assert not of(r.daemon, "live_audio.play_chunk")                     # never heard
+    assert r.mgr.task.utterance == f"{words} the New York Times."        # one request, read whole by the gate
+    await r.mgr.stop_session()
+
+
+async def test_a_question_at_a_pause_is_asked_once_the_user_stays_silent(rig):
+    r, s = await live(rig)
+    s.push(server(input_text="Open.", status="IN_PROGRESS"))
+    s.push(says("What would you")); await spin()
+    r.clock.advance(0.6); s.push(says(" like me")); await spin()
+    assert not of(r.daemon, "live_audio.play_chunk")
+    r.clock.advance(0.5); s.push(says(" to open?")); await spin()
+    assert len(of(r.daemon, "live_audio.play_chunk")) == 3               # all of it, in order, a second late
+    s.push(says(" Tell me.")); await spin()
+    assert len(of(r.daemon, "live_audio.play_chunk")) == 4
+    await r.mgr.stop_session()
+
+
+async def test_a_short_question_at_a_pause_is_asked_after_the_wait(rig):
+    r, s = await live(rig)
+    s.push(server(input_text="Open.", status="IN_PROGRESS"))
+    s.push(said_after("Open what?")); await spin()
+    assert len(of(r.daemon, "live_audio.play_chunk")) == 1 and 1.0 in r.sleeps
+    await r.mgr.stop_session()
+
+
+async def test_a_whole_sentence_is_answered_without_waiting(rig):
+    r, s = await live(rig)
+    s.push(server(input_text="What is the capital of France?", status="IN_PROGRESS"))
+    s.push(says("Paris.")); await spin()
+    assert len(of(r.daemon, "live_audio.play_chunk")) == 1
+    await r.mgr.stop_session()
+
+
+async def test_an_action_on_a_sentence_that_looks_unfinished_is_not_held(rig):
+    r, s = await live(rig)
+    s.push(server(input_text="Turn it on.", status="IN_PROGRESS"))
+    s.push(tool_call("click_text", {"text": "On"}, id="a")); await spin(150)
+    assert [x.id for x in s.responses()] == ["a"]
+    await r.mgr.stop_session()
+
+
+async def test_two_separate_requests_are_not_joined(rig):
+    r, s = await live(rig)
+    await did(r, s, "Open Chrome.", ("open_app", {"app_name": "Google Chrome"}))
+    s.push(server(input_text="Scroll down.", status="IN_PROGRESS")); await spin()
+    assert r.mgr.task.utterance == "Scroll down."
+    s.push(tool_call("scroll_xy", {"x": 500, "y": 500, "dy": -500}, id="b")); await spin(150)
+    s.push(server(turn_complete=True, status="IDLE")); await spin()
+    r.clock.advance(10)
+    s.push(server(input_text="Open.", status="IN_PROGRESS")); s.push(said_after("Open what?")); await spin()
+    r.clock.advance(10)                                                  # long after: a new request, not the rest of "Open"
+    s.push(server(input_text="Scroll up.", status="IN_PROGRESS")); await spin()
+    assert r.mgr.task.utterance == "Scroll up."
+    await r.mgr.stop_session()
+
+
+async def test_holding_back_can_be_turned_off(rig):
+    r, s = await live(rig)
+    r.mgr.s.hold_unfinished_s = 0
+    s.push(server(input_text="Open.", status="IN_PROGRESS"))
+    s.push(says("What would you like me to open?")); await spin()
+    assert len(of(r.daemon, "live_audio.play_chunk")) == 1
+    await r.mgr.stop_session()
+
+
+async def test_waiting_for_the_rest_never_lets_an_unchecked_already_closed_through(rig):
+    r, s = await live(rig)
+    s.push(server(input_text="Close the tab on the.", status="IN_PROGRESS"))
+    s.push(says("That tab is")); await spin()
+    r.clock.advance(1.5); s.push(says(" already closed.")); await spin()
+    assert not of(r.daemon, "live_audio.play_chunk")                     # still held for the check that sends Gemini to look
     await r.mgr.stop_session()

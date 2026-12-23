@@ -71,7 +71,7 @@ def test_live_config_follows_the_model_rules():
     c = make_client().build_config("Context: x", ["Google Chrome", "Cursor", "Google Chrome"])
     assert c.response_modalities == [types.Modality.AUDIO]
     assert c.thinking_config.thinking_level == types.ThinkingLevel.LOW and c.thinking_config.thinking_budget is None
-    assert c.proactivity is None                                              # proactive_audio=False would be an API error
+    assert c.proactivity.proactive_audio is True and c.proactivity.proactive_video is None                                              # proactive_audio=False would be an API error
     assert not c.realtime_input_config.automatic_activity_detection.disabled
     assert c.input_audio_transcription.custom_vocabulary == ["Google Chrome", "Cursor"]
     assert c.output_audio_transcription is not None

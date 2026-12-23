@@ -31,7 +31,8 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 1. Sign `macos-daemon` with the persistent `VoiceOSDevCert`, never ad-hoc (`--sign -`), so TCC grants survive rebuilds.
 2. Chromium and Electron: set `AXManualAccessibility = true` per PID, re-applied when the PID changes. Never touch `AXEnhancedUserInterface`.
 3. OCR uses the macOS 15+ `RecognizeTextRequest`, not `VNRecognizeTextRequest`.
-4. Silent outside a conversation. Earcons (`ack`, `exec`, `done`, `error`, `confirm`) plus the HUD; a Skydive conversation talks. TTS in the offline pipeline is only for disambiguation or confirmation, ducked on VAD speech onset.
+4. Silent outside a conversation. Earcons (`ack`, `exec`, `done`, `error`, `confirm`) plus the HUD; a Skydive conversation talks
+   to answer, not to report an action that worked. TTS in the offline pipeline is only for disambiguation or confirmation, ducked on VAD speech onset.
 5. Pre-EOU speculation is read-only Tier-0 prefetch. A mutating call never runs before confirmed end of utterance.
 
 ## Security (enforced in host code, outside any LLM)
@@ -64,6 +65,23 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - `silence_duration_ms: 500` (22 Dec 2026, Nico's call): first action about 0.83 s after the last sound, against 1.0 s at 700 and
   1.3 s at 1000; 300 is no faster than 500. A sentence is cut in two by a pause about
   0.2 s longer than the setting: at 500, never at 0.6 s, always from 0.7 s; at 600, from 0.8 s; at 700, not at 0.8 s.
+- Telling Gemini sooner that the sentence is over gains little (23 Dec 2026, made-up audio, free key): automatic detection off
+  and `activity_end` sent 0.1 to 0.2 s after the last sound gave a first action at 0.62 to 0.76 s, against 0.77 to 0.83 s with
+  the 500 ms setting; `audio_stream_end` and a burst of silence did the same. Gemini needs about 0.5 s after the end is known,
+  so under about 0.6 s needs the Mac to recognise and run the command itself. Not built.
+- Quiet after actions (`quiet_actions`, 23 Dec 2026, Nico: "gemini answers or interrupts me all the time"): when every tool of
+  the request only does something (`DOING`) and all of it worked, what Gemini says is not played and the `exec` tick stands
+  for it. Still spoken: anything read for the user (read_page, list_tabs, a desktop task), a failure, a sentence with a
+  question in it (`wants_words`), an action no words were heard for. A reply to "okay, cool" alone is not played either,
+  unless the last thing said aloud was a question. The prompt asks for the same silence; the host is what guarantees it.
+- Remarks (`proactive_audio` plus the prompt's "you hear the whole room"): with the option alone Gemini answered 4 of 5 remarks
+  and opened Downloads on "hmm, where did I put that file"; with the prompt rule it left about 4 in 5 alone (21 of 25).
+- A pause in a sentence (`hold_unfinished_s`): at 0.8 s Gemini began "Could you please specify…" over the user in 4 of 8
+  sentences, 1 of 8 with the prompt rule. When the words so far stop where a sentence cannot (`unfinished`: "open the", "click
+  on", a bare "open") and no tool was called, the reply waits 1 s and is dropped if the user goes on; the rest of the sentence
+  joins the first half as one request, so the gate reads "Delete the first email", not "the first email".
+- `evals/live_e2e.py smooth` replays all of this with a pretend Chrome: commands done without a word, remarks left alone,
+  questions answered aloud, nothing said over a paused sentence (12, 14 and 13 of 14 on 23 Dec 2026).
 - A request that starts with "close" and gets a reply claiming something is closed, gone or not open, with no tool called, is an
   answer from memory: the reply is held, never spoken, and Gemini is sent back once to look (`_look_again`, `stats.rechecks`). It
   still makes the call itself, through the gate. The prompt rule alone left about 1 in 7 (22 Dec 2026). Never have the host close.
@@ -124,7 +142,7 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - Never call `send_context_update(system_instruction=...)`: it replaces the rules. Screen state goes in the turn as labelled, untrusted text.
 - In `--local-only` an abort keeps the microphone on, so "resume" works. In Skydive it closes it; the toggle starts again.
 - `~/.voice-os/activity.log` (0600) has one line per thing heard: commands in full, other speech as a word count.
-- `key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close|tour` (from `orchestrator/`) tests the real audio and Gemini path with actions recorded, not performed. Run it after any voice change. Add misheard sentences to `tests/hands_free_samples.py`.
+- `key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close|tour|smooth` (from `orchestrator/`) tests the real audio and Gemini path with actions recorded, not performed. Run it after any voice change. Add misheard sentences to `tests/hands_free_samples.py`.
 - A web site the user names out loud opens without a question (`safety/spoken_site.py` compares the address with the transcript, in host code). In strict mode a plain home page nobody named is asked and an address that could carry screen data is refused; in interactive mode any http(s) address opens. `allowed_domains` is for the background browser and searches, not for this.
 - While a question is on screen, only "confirm"/Return accepts and only "cancel"/"no"/"stop" drops it. Talk in the room does neither.
 - A conversation does not hold tools back for the transcript. In real runs the words arrive first; when they do not, the check that asks before an unlabelled delete/send/pay click has nothing to read.

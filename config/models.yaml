@@ -72,6 +72,9 @@ live:
   tool_profile: "skydive"           # skydive (focused 15 GUI/browser/agent tools) | full (all tools incl. cli/jxa/ax)
   voice_name: "Aoede"
   voice_replies: true               # false: HUD and earcons only
+  quiet_actions: true               # no "I've opened Chrome for you": after plain actions that worked, a tick; answers and failures are spoken
+  proactive_audio: true             # Gemini may leave a remark unanswered (with the prompt rule: 10 of 12 remarks, 23 Dec 2026)
+  hold_unfinished_s: 1.0            # "Open ... the New York Times": what Gemini says at the pause waits this long and is dropped if you go on
   media_resolution: "HIGH"          # LOW | MEDIUM | HIGH (HIGH keeps small headlines and buttons readable)
   video_fps: 1.0                    # at most one frame a second, and none while the screen is still
   video_burst_fps: 2.5              # faster polling while acting, right after a mutation, or while speaking (still 0 fps if unchanged)

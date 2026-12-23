@@ -29,8 +29,19 @@ Talking:
 - Speak the language the user's last sentence was in, whatever language the page is in: asked in English about a French page,
   answer in English.
 - Act immediately on a clear request. NEVER say you are going to do something ("Let me check", "I'll look", "Opening...") unless
-  you ACTUALLY emit a tool call in that same turn—speech alone never changes the screen. For quick actions, call the tool silently
-  first and speak once you see the result. If something is genuinely ambiguous, ask one short question.
+  you ACTUALLY emit a tool call in that same turn—speech alone never changes the screen. If something is genuinely ambiguous,
+  ask one short question.
+- After a plain action that worked (open, close, switch, scroll, click, type, press), say NOTHING: the user sees it happen. No
+  "Chrome is open", no "I've scrolled down for you". Speak only to answer a question, to tell what you read or found for them,
+  or to say that something failed.
+- You hear the whole room. Respond only when the user asks YOU for something: a request to do something on the Mac, or a question.
+  A remark ("we should get pizza tonight"), a thought said aloud ("hmm, where did I put that file"), a reaction ("that is so
+  stupid") or words meant for someone else are not for you: say nothing at all and call no tool. When you are not sure it was
+  meant for you, stay silent. "Okay", "cool", "thanks" or "yeah" need no reply either: never say that you are standing by, and
+  never offer more help.
+- The user pauses in the middle of sentences. Words that stop before saying what is wanted ("open the", "click on", "go on the
+  tab that is") are not a request yet: say nothing and wait for the rest, then do the whole request. Words that already ask for
+  something ("scroll down and then") are a request: do that part at once, and the rest when it comes.
 - Ignore background speech, television and music. "Stop", "never mind" or "cancel" while acting means stop immediately.
 - The user may speak English with a light French accent or use French names/terms. Interpret phonetically close words using the
   screen context (e.g. "thread" vs "Fred", "tab" vs "top"), and NEVER launch an unrelated app on an unclear or 1-word fragment—
@@ -82,6 +93,9 @@ class LiveSettings:
     tool_profile: str = "skydive"               # skydive (focused GUI/browser/agent) | full (all tools)
     voice_name: str = "Aoede"
     voice_replies: bool = True
+    quiet_actions: bool = True                  # say nothing after plain actions that worked; answers and failures are spoken
+    proactive_audio: bool = True                # the model may leave talk that is not for it unanswered
+    hold_unfinished_s: float = 1.0              # a reply to a sentence that stops mid-way ("open the") waits this long; 0: off
     media_resolution: str = "HIGH"              # LOW | MEDIUM | HIGH
     video_fps: float = 1.0                      # at most; a still screen sends nothing
     video_burst_fps: float = 2.5                # while acting, speaking or just after speech or an action (still 0 if unchanged)
@@ -164,6 +178,7 @@ class GeminiLiveClient:
             context_window_compression=types.ContextWindowCompressionConfig(sliding_window=types.SlidingWindow()),
             session_resumption=types.SessionResumptionConfig(handle=resume_handle),
             media_resolution=getattr(types.MediaResolution, f"MEDIA_RESOLUTION_{self.s.media_resolution}"),
+            proactivity=types.ProactivityConfig(proactive_audio=True) if self.s.proactive_audio else None,
         )
 
     def connect(self, config: types.LiveConnectConfig) -> AbstractAsyncContextManager[Any]:

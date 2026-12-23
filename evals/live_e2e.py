@@ -2,11 +2,11 @@
 to the real Gemini as a live microphone inside one Skydive conversation. A question is answered by playing "confirm" or "cancel"
 to the daemon's on-device recogniser. The real microphone and speaker are never opened.
 Every action that would touch an app is recorded, not performed. The screen is a synthetic image, never the user's.
-    key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close|tour [-v]
+    key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close|tour|smooth [-v]
 """
 from __future__ import annotations
 
-import asyncio, base64, io, json, os, shutil, subprocess, sys, tempfile, time, wave
+import array, asyncio, base64, io, json, os, shutil, subprocess, sys, tempfile, time, wave
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "orchestrator", "src"))
@@ -155,7 +155,7 @@ class Rig:
         self.tmp = tempfile.mkdtemp(prefix="ve-", dir="/tmp"); sock = os.path.join(self.tmp, "d.sock")
         self.p = subprocess.Popen([BIN], env={**os.environ, "VOICEOS_SOCKET": sock}, stdout=subprocess.DEVNULL, stderr=open(os.path.join(self.tmp, "log"), "w"))
         self.d = DaemonClient(sock); await self.d.connect(retries=40)
-        self.acts: list = []; self.heard: list = []; self.t0 = time.time()
+        self.acts: list = []; self.heard: list = []; self.results: list = []; self.t0 = time.time()
         real = self.d.call
         frame = synthetic_frame()
         seen = [""]                                 # like the daemon: an unchanged screen has no pixels unless asked outright
@@ -262,6 +262,15 @@ class Mic:
         with wave.open(p) as w:
             self.speech += w.readframes(w.getnframes())
 
+    def say_with_pause(self, text: str, gap: float = 0.8) -> None:
+        """"Open|the New York Times": the two halves with a silence between them, each trimmed to where the voice is."""
+        for i, part in enumerate(text.split("|")):
+            before, self.speech = self.speech, b""
+            self.say(part)
+            a = array.array("h", self.speech)
+            loud = [k for k, x in enumerate(a) if abs(x) > 400]
+            self.speech = before + (b"\0" * (int(16000 * gap) * 2) if i else b"") + a[max(0, loud[0] - 800): loud[-1] + 1].tobytes()
+
     async def _run(self):
         while True:
             data, self.speech = self.speech[:1280], self.speech[1280:]
@@ -272,7 +281,7 @@ class Mic:
 async def one(r: Rig, mic: Mic, text: str, replies: list, ends: list, answers: list):
     s = r.o.live
     r.acts.clear(); replies.clear(); ends.clear(); answers.clear(); r.t0 = time.time()
-    mic.say(text)
+    mic.say_with_pause(text) if "|" in text else mic.say(text)
     print(f"- say {text!r}", flush=True)
     while mic.speech:
         await asyncio.sleep(0.1)
@@ -298,6 +307,8 @@ async def one(r: Rig, mic: Mic, text: str, replies: list, ends: list, answers: l
     print(f"    heard  {t.utterance if t else None!r}\n    did    {[(a[1], json.dumps(a[2])[:150]) for a in r.real_acts()]}\n"
           f"    result {answers}\n    said   {''.join(replies)!r}\n    hud    {r.huds()[-1:]}  "
           + (f"action {first:.1f}s after you stop talking" if first is not None else "no action"), flush=True)
+    played = [a[0] for a in r.acts if a[1] == "live_audio.play_chunk"]
+    return {"acted": bool(r.real_acts()), "did": [a[1] for a in r.real_acts()], "played": len(played), "over_you": sum(1 for x in played if r.t0 + x < spoken), "first": first}
 
 
 async def conversation(r: Rig, lines):
@@ -337,7 +348,7 @@ async def conversation(r: Rig, lines):
         for before, text in lines:
             before()
             await asyncio.sleep(2.5)                # let the video loop show the new scene before speaking
-            await one(r, mic, text, replies, ends, answers)
+            r.results.append(await one(r, mic, text, replies, ends, answers))
         print("- say 'goodbye'")
         mic.say("goodbye")
         for _ in range(150):
@@ -368,6 +379,33 @@ async def close(r: Rig):
     await conversation(r, [(scene(front), text) for front, text in CLOSE])
 
 
+# What a smooth conversation needs: plain commands done without a word, remarks left alone, questions answered aloud, and
+# nothing said over a sentence that has a pause in it. The pretend Chrome of the tour; nothing real is touched.
+SMOOTH = [("do", "Open Safari"), ("do", "Scroll down"), ("talk", "I don't know, maybe we leave around six"),
+          ("ask", "How many tabs do I have open"), ("do", "Go to the next tab"), ("talk", "This weather is terrible today"),
+          ("pause", "Open|the New York Times"), ("talk", "Okay, cool"), ("ask", "What is the capital of Italy"),
+          ("pause", "Go on the tab that is|right of this one"), ("do", "Go back to the previous tab"), ("pause", "Scroll down and then|open Safari"),
+          ("talk", "Mom said she would come on Sunday"), ("pause", "Search Google for|flights to Paris")]
+BOTH = {"Scroll down and then|open Safari": ("hid.scroll", "app.open")}      # both halves must be done
+WANT = {"do": "done, nothing said", "talk": "left alone", "ask": "answered aloud", "pause": "done whole, nothing said over you"}
+
+
+async def smooth(r: Rig):
+    def reset():                                    # the crowded Chrome of the tour, back on the same tab each time
+        TOUR.update(tabs=list(TOUR_TABS), at=16); SCENE.clear(); SCENE.update(tour_scene("Google Chrome"))
+    reset()
+    await conversation(r, [(reset, text) for _, text in SMOOTH])
+    print()
+    good = 0
+    for (kind, text), x in zip(SMOOTH, r.results):
+        ok = {"do": x["acted"] and not x["played"], "talk": not x["acted"] and not x["played"], "ask": x["played"] > 0,
+              "pause": x["acted"] and not x["over_you"] and all(n in x["did"] for n in BOTH.get(text, ()))}[kind]
+        good += ok
+        speed = f"{x['first']:.2f}s" if x["first"] is not None else "-"
+        print(f"{'ok  ' if ok else 'MISS'} {kind:<5} {text!r:<46} acted={x['acted']!s:<5} played={x['played']:<3} over you={x['over_you']:<3} {speed}  want: {WANT[kind]}")
+    print(f"{good} of {len(SMOOTH)}")
+
+
 TOUR_LINES = ["Go on Le Monde and tell me the news", "Go on my X.com tabs", "Go on the other one", "Go on the one on the right",
               "Okay, go on the tab that is right to this tab", "Okay, do the next tab", "Go back to the previous tab", "Open Claude Code",
               "Can you find the monkey thread for me", "No, go back to Chrome", "What are they doing with those monkeys",
@@ -386,7 +424,7 @@ async def tour(r: Rig):
 async def main():
     r = Rig(); await r.up()
     try:
-        await {"handsfree": handsfree, "talk": talk, "close": close, "tour": tour}[sys.argv[1]](r)
+        await {"handsfree": handsfree, "talk": talk, "close": close, "tour": tour, "smooth": smooth}[sys.argv[1]](r)
     finally:
         log = open(os.path.join(r.tmp, "log")).read().splitlines()[-6:]
         await r.down()

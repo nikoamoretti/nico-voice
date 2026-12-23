@@ -17,6 +17,7 @@ import asyncio
 import base64
 import re
 import time
+import unicodedata
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
@@ -54,6 +55,49 @@ def bare_stop(said: str) -> bool:
     """"No, stop, don't delete anything" asks for nothing. "No, open Notes instead" and "stop the music" do."""
     clauses = [c for c in (" ".join(normalize(x)) for x in re.split(r"[.,;!?]+", said)) if c]
     return any(c in STOP_CLAUSES for c in clauses) and all(c in STOP_CLAUSES or c in SOFTENERS or c.split()[0] == "dont" for c in clauses)
+
+
+# Tools that only do something: when they worked, the screen shows it and no sentence is needed.
+DOING = frozenset({"open_app", "ax_action", "click_text", "click_xy", "drag_xy", "scroll_xy", "type_text", "press_hotkey", "open_url",
+                   "close_tab", "switch_tab", "browser_nav", "undo_last", "wait_ms", "highlight_screen"})
+WANTS_WORDS = re.compile(
+    r"\b(?:what|whats|which|who|whos|whose|where|when|why|how|tell|say|says|read|explain|describe|summari[sz]e|summary|mean|means|"
+    r"is (?:there|it|this|that)|are (?:there|they|these|those)|do you|does|did|"
+    r"quoi|quel|quelle|quels|quelles|qui|ou|quand|pourquoi|comment|combien|dis|dit|lis|lit|explique|resume|decris|est ce)\b")
+
+
+def wants_words(said: str) -> bool:
+    """"Scroll down" wants scrolling. "Scroll down, what does it say?" also wants an answer: anything that might is spoken."""
+    plain = unicodedata.normalize("NFKD", said.lower()).encode("ascii", "ignore").decode()
+    return bool(WANTS_WORDS.search(re.sub(r"[^a-z0-9]+", " ", plain)))
+
+
+ACK_WORDS = frozenset("ok okay cool thanks thank you nice great perfect good alright all right yeah yes yep yup got it awesome fine "
+                      "merci daccord super parfait bien genial top ouais oui".split())
+
+
+def only_acknowledges(said: str) -> bool:
+    """"Okay, cool." asks for nothing, and "Standing by for your next request" is not worth hearing."""
+    plain = unicodedata.normalize("NFKD", said.lower()).encode("ascii", "ignore").decode()
+    words = re.sub(r"[^a-z0-9 ]+", " ", plain.replace("'", "")).split()
+    return 0 < len(words) <= 4 and all(w in ACK_WORDS for w in words)
+
+
+# A sentence that stops on one of these is not over: "open the", "click on", "go on the tab that is", "can you".
+DANGLING = frozenset("the a an on in to for of at and then is with from into onto about by or but if my your "
+                     "le la les un une de du des au aux sur dans pour et est en avec puis ou mon ma mes".split())
+BARE_VERBS = frozenset("open close click go search type switch show find play launch press select delete remove send pay buy move "
+                       "drag write reply ouvre ferme clique va cherche tape montre supprime envoie".split())
+ASKING = frozenset({"can you", "could you", "would you", "will you", "i want", "i need", "tu peux", "peux tu"})
+
+
+def unfinished(said: str) -> bool:
+    """The user paused in the middle of a sentence. Gemini takes the pause for the end and asks "could you specify?" over them."""
+    plain = unicodedata.normalize("NFKD", said.lower()).encode("ascii", "ignore").decode()
+    words = re.sub(r"[^a-z0-9 ]+", " ", plain.replace("'", "")).split()
+    if not words:
+        return False
+    return words[-1] in DANGLING or " ".join(words[-2:]) in ASKING or (len(words) == 1 and words[0] in BARE_VERBS)
 
 
 CLOSED_CLAIM = re.compile(r"\b(?:closed|open|gone)\b", re.I)
@@ -166,6 +210,10 @@ class LiveSessionManager:
         self._reply: list[str] = []
         self._did: list[str] = []               # one line per action
         self._turn_calls = 0
+        self._turn_tools: set[str] = set()      # which tools this request has used
+        self._asked_back = getattr(self, "_asked_back", False)  # the last thing said aloud was a question to the user
+        self._let_go = False                    # a reply kept back for the rest of the sentence has been let through
+        self._held_at = 0.0
         self._last_error = self._failed_tool = ""
         self._answered = False                  # the model has responded to the words so far; new words start a new request
         self._logged = False
@@ -706,6 +754,7 @@ class LiveSessionManager:
             for fc in tc.function_calls:
                 self.stats.tool_calls += 1
                 self._turn_calls += 1
+                self._turn_tools.add(fc.name)
                 if waiting:
                     self._spawn(self._respond(fc, {"ok": False, "error": WAITING}))
                 elif self._stopped and fc.name != "end_session":
@@ -737,7 +786,7 @@ class LiveSessionManager:
             if not self.inflight and self._calls.empty():
                 await self._arm(False)              # finished acting and now speaking: user moving the mouse must not cut speech off
             full = "".join(self._reply).strip()
-            if self._holding():
+            if self._holding() or self._quiet() or self._waiting():
                 pass
             elif self.s.voice_replies:
                 self._ui(full[:400], "", "running", "SPEAKING")
@@ -747,8 +796,16 @@ class LiveSessionManager:
         for part in (sc.model_turn.parts or []) if sc.model_turn else []:
             blob = part.inline_data
             if blob and blob.data:
-                if self._holding():
+                if (not self._holding() and self._waiting() and self._held
+                        and self.clock() - self._held_at >= self.s.hold_unfinished_s):
+                    self._let_go = True             # they have stayed silent: it was the whole sentence after all
+                    self._release()
+                if self._holding() or self._waiting():
+                    if not self._held:
+                        self._held_at = self.clock()
                     self._held.append(blob.data)
+                elif self._quiet():
+                    self.stats.audio_bytes_discarded += len(blob.data)
                 elif self.s.voice_replies and self._audio_on:
                     self._play.put_nowait((self._play_gen, blob.data))
                 else:
@@ -771,6 +828,21 @@ class LiveSessionManager:
     def _holding(self) -> bool:
         """Asked to close something, and no tool called yet: a reply now can only come from memory, and the page may be back."""
         return not self._turn_calls and not self._rechecked and self.task is not None and asks_to_close(self.task.utterance)
+
+    def _waiting(self) -> bool:
+        """The words stop where a sentence cannot ("open the", "click on"): the user is probably still talking. What Gemini says
+        now is kept back for a moment and dropped if they go on, instead of cutting in with "could you specify?"."""
+        t = self.task
+        return bool(self.s.hold_unfinished_s > 0 and not self._turn_calls and not self._let_go and t is not None
+                    and unfinished(t.utterance))
+
+    async def _late_release(self, gen: int, task: Any) -> None:
+        """A short reply ended before the wait was over: let it be heard then, unless the user has gone on meanwhile."""
+        heard_at = self._heard_at
+        await self._sleep(max(0.0, self.s.hold_unfinished_s - (self.clock() - self._held_at)))
+        if gen == self._play_gen and task is self.task and heard_at == self._heard_at:
+            self._let_go = True
+            self._release()
 
     def _release(self) -> None:
         held, self._held = self._held, []
@@ -826,7 +898,11 @@ class LiveSessionManager:
         stale = self._halted and now - self._halted_at < STALE_WORDS_S
         ignored = self.task is not None and bool(self.task.utterance) and not self._answered and now - self._heard_at > SENTENCE_GAP_S
         if not stale and (self.task is None or ignored or (self._answered and self.task.utterance)):
+            first = self.task.utterance if self.task is not None and self._first_half(now) else ""
             self._new_task()
+            if first:                               # "Delete" ... "the first email": one request, and the gate reads all of it
+                self._utter.append(first.rstrip(" .") + " ")
+                text = text.lstrip()
         if self.task is None:
             return
         self._utter.append(text)
@@ -839,6 +915,11 @@ class LiveSessionManager:
         if not stale:
             self._answered, self._halted = False, False
         self._ui(f"“{said[:60]}”", "", "running")
+
+    def _first_half(self, now: float) -> bool:
+        """The request before this one stopped mid-sentence a moment ago and nothing was done about it: these words finish it."""
+        return bool(self.s.hold_unfinished_s > 0 and not self._turn_calls and unfinished(self.task.utterance)
+                    and now - self._heard_at <= SENTENCE_GAP_S)
 
     def _new_task(self, utterance: str = "") -> None:
         self._log_turn()
@@ -873,7 +954,10 @@ class LiveSessionManager:
     async def _idle(self) -> None:
         if await self._look_again():
             return
-        self._release()
+        if self._held and self._waiting():
+            self._spawn(self._late_release(self._play_gen, self.task))
+        else:
+            self._release()
         self.interaction, self._answered, self._words_closed = "idle", True, True
         self._unspent = False
         if self._cut_heard:                             # the turn that answered those words is over
@@ -886,6 +970,16 @@ class LiveSessionManager:
             return
         await self._finish_turn()
 
+    def _quiet(self) -> bool:
+        """After plain actions that all worked, what the model says about them is not played ("I've opened Chrome for you"): the
+        screen shows it. Answers, anything read for the user, failures and actions nobody was heard asking for are still said."""
+        t = self.task
+        if not (self.s.quiet_actions and self.s.voice_replies and t is not None and t.utterance) or self._failed():
+            return False
+        if not self._turn_tools:                # nothing asked, nothing done: unless it answers a question the model just put
+            return only_acknowledges(t.utterance) and not self._asked_back
+        return self._turn_tools <= DOING and not wants_words(t.utterance)
+
     def _failed(self) -> bool:
         t = self.task
         return bool(self._last_error or (t is not None and (t.denied or t.declined)))
@@ -896,9 +990,14 @@ class LiveSessionManager:
         t, reply = self.task, "".join(self._reply).strip()
         if t is None:
             return
+        quiet = self._quiet()
+        if reply or self._did:
+            self._asked_back = reply.endswith("?") and not quiet    # a "yes" or "okay" after this is an answer, not small talk
         asked = t.utterance[:60].rstrip(".") or "Done"
         failed = self._failed()
         sound = None if (not self.s.voice_replies or (self.s.voice_replies and self._audio_on)) else ("error" if failed else "done")
+        if self._did and quiet:
+            sound = "exec"                                      # the tick that stands for the sentence not said
         if self._did and failed:                                # a failure is never shown as done, whatever was said
             partly = not self._last_error and any(x.endswith(" ok") for x in self._did)     # refused once, something else worked
             self._ui(("Partly refused: " if partly else "Didn't work: ") + asked[:44], (self._last_error or reply)[:400], "error",

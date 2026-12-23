@@ -39,7 +39,8 @@ async def test_a_claim_nothing_checked_is_not_spoken_and_gemini_is_sent_to_look(
     task = r.mgr.task
     await r.push(tool_call("close_tab", {}), said("Closed it."), END)
     assert r.mgr.task is task and task.utterance == "Close it."         # judged by the words that asked for it
-    assert r.s.responses()[0].name == "close_tab" and len(r.spoken()) == 1 and len(r.checks()) == 1
+    assert r.s.responses()[0].name == "close_tab" and len(r.checks()) == 1
+    assert not r.spoken()                                               # closed for real this time: no sentence about it
 
 
 async def test_it_is_asked_once_and_the_second_answer_is_spoken(talk):
@@ -66,9 +67,11 @@ async def test_everything_else_is_answered_as_before(talk, heard, reply):
 async def test_a_real_close_is_neither_held_nor_checked(talk):
     r = talk
     await r.push(server(input_text="Close it."), tool_call("close_tab", {}), said("I've closed the tab."))
-    assert len(r.spoken()) == 1
     await r.push(END)
-    assert not r.checks()
+    assert not r.checks() and not r.mgr._held and not r.spoken()        # nothing kept back; a close that worked is not talked about
+    r.mgr.s.quiet_actions = False
+    await r.push(server(input_text="Close it."), tool_call("close_tab", {}, id="c2"), said("I've closed the tab."), END)
+    assert len(r.spoken()) == 1 and not r.checks()
 
 
 async def test_talking_over_a_held_reply_drops_it(talk):

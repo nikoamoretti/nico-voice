@@ -376,13 +376,15 @@ async def multi_step(r: Rig, rep: Report) -> None:
     rep.check("2", "allowed at once, no question", mine and all(d[3] == Verdict.ALLOW for d in mine)
               and r.o.metrics["confirmed"] + r.o.metrics["declined"] == asked, str([d[3].value for d in mine]))
     rep.metrics["Time to first tool call"] = _ms(out["tool_ms"])
-    n = len(r.decisions)
+    n, played = len(r.decisions), r.mgr.stats.audio_played
     out = await r.request("Now scroll down a bit")
     dys = [a.get("dy") for name, a in out["tools"] if name == "scroll_xy"]
     mine = [d for d in r.decisions[n:] if d[1] == "scroll"]
     rep.check("2", "calls scroll_xy with a negative dy", dys and all(float(v) < 0 for v in dys), str(out["tools"]))
     rep.check("2", "scroll allowed at once", mine and all(d[3] == Verdict.ALLOW for d in mine), str([d[3].value for d in mine]))
-    rep.check("2", "replies, and not slowly", out["ttfa_ms"] is not None and out["ttfa_ms"] < TTFA_SLOW_MS, _ms(out["ttfa_ms"]))
+    # an action that worked is not talked about (quiet_actions): the scroll itself is the answer
+    rep.check("2", "scrolls without a word about it, and not slowly", out["tool_ms"] is not None and out["tool_ms"] < TTFA_SLOW_MS
+              and r.mgr.stats.audio_played == played, f"{_ms(out['tool_ms'])}, {r.mgr.stats.audio_played - played} chunks played")
 
 
 async def barge_in(r: Rig, rep: Report) -> None:
