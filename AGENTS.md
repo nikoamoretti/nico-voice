@@ -137,8 +137,14 @@ What OpenAI says of its own Skydive (ChatGPT voice computer control, 14 Dec 2026
 screenshots; it starts on the first step while the user is still talking; about 2 minutes for a benchmark task instead of 11.
 No API. Not offered on Pro plans in the EEA. Its speed figures are in the "Skydive evaluation video" on its page, a test where
 one square of a grid lights up and a new one appears each time it is clicked, 60 seconds: old ChatGPT computer use 12 hits
-(4,656 ms a click), Skydive Default 210 hits (276 ms), Skydive Fastest 322 hits (178 ms). That is the "17×" and "26×" it quotes,
-and the "330" people remember is clicks a minute on the Fastest tier, not milliseconds.
+(4,656 ms a click), Skydive Default 210 hits (276 ms), Skydive Fastest 322 hits (178 ms). That is the "17×" and "26×" it quotes.
+- Open-source clones (about 190 on GitHub by 23 Dec 2026; 17 read): every figure under half a second is a command the device
+  runs itself with no cloud model (23 to 42 ms after a talk key, 266 ms for a spoken "scroll down", 0.3 to 0.5 s after the last
+  word), or a small local model made for one job (357 to 434 ms to click an unnamed icon). Where a general cloud model looks and
+  clicks they report 1.2 to 2.9 s; one measured gemini-4-live at 1.91 s to a first click. Under 0.3 s for look-and-click needs a
+  model on a large GPU (219 ms a click on a server card). Several name the target and check the point with Accessibility
+  before clicking, because models "name things well but point at them badly" (32 of 64 squares, 58 with the check).
+  Nico's "330 ms" is from one of these clones; which one was not found.
 - The same test here (`evals/click_test.py`, real model, real screen, real clicks inside its own window, 23 Dec 2026): 2 hits in
   60 s when asked once to keep going (45 clicks, one every 1.26 s, 12 aimed outside the window), 1 hit of 11 when every click was
   asked for by voice. Both times the first click was exact (1 unit off) and later ones were not aimed at the new square: the
