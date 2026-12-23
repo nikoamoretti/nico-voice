@@ -81,6 +81,7 @@ live:
   video_burst_window_s: 3.0         # how long burst mode stays active after a UI action or user speech
   video_max_frames_per_minute: 45   # hard sliding-window cap on automatic frames (force=True frames bypass this)
   post_action_settle_ms: 400        # look again this long after an action, and once more 350 ms later if nothing moved
+  chain_settle_ms: 120              # between actions the model asked for together: no picture is waited for, only the screen's reaction
   silence_duration_ms: 500          # the pause that ends your sentence. Longer if it acts on half a sentence; each 100 ms is 100 ms of delay
   start_of_speech_sensitivity: "UNSPECIFIED" # HIGH | LOW | UNSPECIFIED (HIGH gets stuck on room noise)
   inactivity_close_seconds: 90      # no microphone audio at all (the server gives up at 120)

@@ -39,6 +39,10 @@ QUICK_DROP_S, QUICK_DROPS = 5.0, 5      # a connection that keeps dying at once 
 BACKOFF = (0.25, 0.5, 0.9)
 STALE_WORDS_S = 1.5                     # after a takeover, words this soon are the end of the sentence already acted on
 SENTENCE_GAP_S = 4.0                    # words this far apart are two requests, even if the model ignored the first
+# Actions asked for together ("click this, then that"): these find their own place on the screen, so they follow the one before
+# after `chain_settle_ms`, with no picture between. Anything after an app or a page is opened waits for the screen as before.
+FOLLOWS_AT_ONCE = frozenset({"click_text", "click_xy", "scroll_xy", "switch_tab", "close_tab", "highlight_screen"})
+LOADS = frozenset({"open_app", "open_url", "browser_nav", "run_desktop_task"})
 ANSWER_AFTER_S = 1.0                    # words this soon after a question appears are still the request that caused it
 ANSWER_GAP_S = 1.5                      # an answer is said on its own: a pause starts it afresh
 ANSWER_SILENCE_S = 1.2                  # and it is judged only once nothing more has followed it
@@ -177,6 +181,7 @@ class LiveSessionManager:
         self._orphans: set[str] = set()         # calls made in a conversation that could not be resumed
         self._current: Any = None               # the function call being worked on
         self._exec: asyncio.Task[Any] | None = None
+        self._chained = False                   # the action just done was followed at once by the next, with no look between
         self._resume_handle: str | None = None
         self._go_away = False
         self._connected_at = 0.0
@@ -372,11 +377,21 @@ class LiveSessionManager:
         if self.active and self.is_open:
             await self._send_frame()
 
-    async def _settle_frame(self) -> None:
+    async def _settle_frame(self, done: str = "", task: Any = None, ok: bool = False) -> None:
         """App launches and page loads take a moment: look after a pause, and once more if nothing has moved yet. This picture is
-        the answer to a tool call, so the per-minute cap does not apply; an unchanged screen is still not sent."""
+        the answer to a tool call, so the per-minute cap does not apply; an unchanged screen is still not sent.
+
+        Unless the next action of the same request is already here ("click this, then that"): then no picture would decide
+        anything and the wait is only the screen's reaction. The model sends such calls together or a moment apart, so this is
+        looked at twice, before any picture is taken."""
         sent_before = self.stats.frames_sent
-        await self._sleep(self.s.post_action_settle_ms / 1000.0)
+        settle = self.s.post_action_settle_ms / 1000.0
+        first = min(self.s.chain_settle_ms / 1000.0, settle)
+        for pause in (first, settle - first):
+            await self._sleep(pause)
+            if ok and self._next_is_waiting(done, task):
+                self._chained = True
+                return
         if await self._send_frame(capped=False):
             return
         if self.stats.frames_sent > sent_before:        # the burst loop already showed the change: no second wait
@@ -1050,6 +1065,16 @@ class LiveSessionManager:
             if self._finish_due and self.interaction == "idle" and self._calls.empty():
                 await self._finish_turn()
 
+    def _next_is_waiting(self, done: str, task: Any) -> bool:
+        """The next action of this same request is already queued, nobody talked over it, and it can follow at once: it finds
+        its own place on the screen. Typing and reading go to whatever is in front, so they wait for the screen as before, and
+        so does anything after an app or a page was opened."""
+        queued = self._drain(self._calls)
+        for item in queued:
+            self._calls.put_nowait(item)
+        ahead = [fc for fc, t in queued if fc.id not in self._cancelled]
+        return bool(ahead and done not in LOADS and ahead[0].name in FOLLOWS_AT_ONCE and queued[0][1] is task)
+
     async def _respond(self, fc: Any, payload: dict[str, Any]) -> None:
         if fc.id in self._cancelled:
             return
@@ -1101,16 +1126,24 @@ class LiveSessionManager:
             # a long call (run_desktop_task) looks at this before every model turn and every action
             task.should_stop = lambda: bool(self._halted or self.orch.paused or fc.id in self._cancelled
                                             or (task.source != "typed" and not self.active))
-            self._exec = asyncio.ensure_future(execute_tool(self.router, task, fc.name, dict(fc.args or {}), fc.id or fc.name))
-            try:
-                await asyncio.wait({self._exec})
-            except asyncio.CancelledError:              # the session is closing: take the action down with it
-                self._exec.cancel()
-                await asyncio.gather(self._exec, return_exceptions=True)
-                raise
-            if self._exec.cancelled():                  # the user took the mouse; that handler has answered
-                return
-            res = self._exec.result()
+            chained, self._chained = self._chained, False
+            for attempt in (1, 2):
+                self._exec = asyncio.ensure_future(execute_tool(self.router, task, fc.name, dict(fc.args or {}), fc.id or fc.name))
+                try:
+                    await asyncio.wait({self._exec})
+                except asyncio.CancelledError:              # the session is closing: take the action down with it
+                    self._exec.cancel()
+                    await asyncio.gather(self._exec, return_exceptions=True)
+                    raise
+                if self._exec.cancelled():                  # the user took the mouse; that handler has answered
+                    return
+                res = self._exec.result()
+                # the action before this one was not given its usual time on screen; what it opens may only be there now
+                if not (chained and attempt == 1 and res.absent and not res.mutated) or task.should_stop():
+                    break
+                await self._sleep(self.s.post_action_settle_ms / 1000.0)
+                if task.should_stop():
+                    break
             if not res.ok and fc.id in self._cancelled:
                 return                                      # talked over before it started: not a failure of anything
             self._absorb(task)
@@ -1124,7 +1157,7 @@ class LiveSessionManager:
                 self._last_error = ""
             if res.mutated:
                 self._trigger_burst()
-                await self._settle_frame()
+                await self._settle_frame(fc.name, task, res.ok)
             elif res.refresh:
                 await self._send_frame(force=True)
             res.window = await self._window()

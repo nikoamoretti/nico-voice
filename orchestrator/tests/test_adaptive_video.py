@@ -174,7 +174,7 @@ async def test_settling_skips_the_second_wait_when_the_burst_loop_already_saw_th
         await asyncio.sleep(0)
     r.mgr._sleep = sleep
     await r.mgr._settle_frame()
-    assert waits == [r.mgr.s.post_action_settle_ms / 1000.0]          # no settle_retry_ms wait
+    assert round(sum(waits), 3) == r.mgr.s.post_action_settle_ms / 1000.0 and len(waits) == 2   # no settle_retry_ms wait
 
     waits.clear()
 
@@ -183,5 +183,6 @@ async def test_settling_skips_the_second_wait_when_the_burst_loop_already_saw_th
         await asyncio.sleep(0)
     r.mgr._sleep = plain                                              # nothing moved at all: look once more, as before
     await r.mgr._settle_frame()
-    assert waits == [r.mgr.s.post_action_settle_ms / 1000.0, r.mgr.s.settle_retry_ms / 1000.0]
+    assert round(sum(waits[:2]), 3) == r.mgr.s.post_action_settle_ms / 1000.0
+    assert waits[2:] == [r.mgr.s.settle_retry_ms / 1000.0]
     await r.mgr.stop_session()

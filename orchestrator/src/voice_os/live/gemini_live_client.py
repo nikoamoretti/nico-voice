@@ -108,6 +108,7 @@ class LiveSettings:
     video_max_frames_per_minute: int = 45       # sliding 60 s cap on automatic frames; forced frames are not held back
     post_action_settle_ms: int = 400
     settle_retry_ms: int = 350                  # one more look when the screen had not changed yet
+    chain_settle_ms: int = 120                  # between actions asked for together: the next one is already decided
     silence_duration_ms: int = 600              # server VAD: how long a pause ends the user's turn
     start_of_speech_sensitivity: str = "UNSPECIFIED"  # HIGH | LOW | UNSPECIFIED (default works best in real rooms)
     inactivity_close_seconds: float = 90.0      # no microphone audio at all (under the server's 120 s)

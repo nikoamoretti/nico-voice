@@ -128,6 +128,26 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
   notification. `ax.perform` with `expect_label` refuses a control whose number has been handed to another one.
 - If the daemon goes away the orchestrator says so and exits. File locks are held for one step, never for a whole task.
 
+## Speed against OpenAI's Skydive (explored 23 Dec 2026)
+What OpenAI says of its own Skydive (ChatGPT voice computer control, 14 Dec 2026): no time in milliseconds anywhere; "17× faster"
+response time than its old computer use (26× on the Fastest tier), about 2 minutes for a benchmark task instead of 11; a live
+video of the desktop instead of screenshots; it starts on the first step while the user is still talking. No API. Not offered on
+Pro plans in the EEA.
+- Actions asked for together ("click this, then that, then that") came from Gemini as several calls at once or 0.1 s apart, and
+  the host put 0.78 s between them, all its own waiting for a picture nobody needed. Now the next one follows after
+  `chain_settle_ms` (120 ms): 0.13 s between clicks, measured with the real model. Only for actions that find their own place
+  (`FOLLOWS_AT_ONCE`); typing, reading, and anything after an app or page is opened (`LOADS`) wait for the screen as before.
+  Words that are not on screen yet in such a chain are looked for once more after the usual wait (`ToolResult.absent`).
+- First action after a sentence: 0.8 s, of which 0.5 s is waiting to be sure the sentence is over; with Gemini 0.6 s is the floor.
+- Under that, the Mac must recognise and run simple commands itself. Measured on this Mac: the on-device recogniser needs 0.08 to
+  0.12 s for a short command ("scroll down", "next tab", "open Chrome"), 12 of 12 right in an American test voice, 11 in a British
+  one, 9 in a French-accented one ("next tab" → "Next time", "open Claude" → "Open Cloud"). With 0.2 s of silence as the end,
+  that is about 0.3 s from the last sound. In Nico's sessions to 23 Dec, opening an app, scrolling, opening a site and tabs were
+  55% of all actions, and 3 requests in 4 were one action. NOT built: it would be a second listener that acts before Gemini (the
+  rule above says only the conversation acts on speech), Gemini's own call for the same words has to be answered without being
+  run again, and it has never heard Nico's own voice through the conversation's microphone.
+- A step that needs a look at the new screen first costs about 0.4 s of settling plus Gemini's 0.3 to 0.5 s. Not measured closer.
+
 ## Clicking on words (`click_text`, 23 Dec 2026)
 From Nico's sessions: 6 of 12 clicks on words failed, and of the 4 points the model then guessed, one landed. Real sessions never
 called `run_desktop_task` (0 times in activity.log to 23 Dec): the conversation's own clicks are the computer use.

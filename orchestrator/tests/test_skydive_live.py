@@ -386,7 +386,8 @@ async def test_the_new_screen_arrives_before_the_tool_result(rig):
     s.push(tool_call("scroll_xy", {"x": 500, "y": 500, "dy": -300}, id="s1")); await spin(200)
     order = [("video" if k == "realtime" and "video" in kw else k) for k, kw in s.sent]
     assert order.index("tool_response") > max(i for i, k in enumerate(order) if k == "video")
-    assert len(s.realtime("video")) == 2 and r.sleeps[:2] == [0.4, 0.35]      # settle, unchanged, wait once more
+    assert len(s.realtime("video")) == 2
+    assert round(sum(r.sleeps[:2]), 3) == 0.4 and r.sleeps[2] == 0.35       # settle (in two parts), unchanged, wait once more
     resp = s.responses()[0]
     assert resp.response["ok"] and resp.response["front_app"] == "Google Chrome" and resp.response["window_title"] == "Example Domain"
     assert resp.scheduling is None

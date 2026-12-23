@@ -146,6 +146,7 @@ class ToolResult:
     refresh: bool = False                        # send a fresh screen frame before the answer, changed or not
     note: str = ""                               # from the host, not from what was read
     window: dict[str, str] = field(default_factory=dict)      # front_app / window_title after the action, from the host
+    absent: bool = False                         # what was to be clicked is not on screen (yet): nothing was done
 
     def payload(self) -> dict[str, Any]:
         d: dict[str, Any] = {"ok": self.ok}
@@ -391,7 +392,7 @@ class LiveToolRouter:
             return ToolResult(False, error=str(e) or type(e).__name__)
         if not matches:
             return ToolResult(False, error=f"text {query!r} not found in the front app's windows; scroll if it may be further "
-                                           "down, otherwise say you cannot see it")
+                                           "down, otherwise say you cannot see it", absent=True)
         at = pick_match(matches, query, said)
         if at is None:
             lines = "; ".join(f"“{' '.join(str(m.get('text') or '').split())[:60]}”" for m in matches[:4])
