@@ -444,6 +444,9 @@ final class Daemon {
             let rules = perms
             return try await ocr.findText(query: q, pid: p.int("pid").map { pid_t($0) }, hidden: { rules.isAppDenied($0) })
 
+        case "ocr.warm":
+            return try await ocr.warm()
+
         case "hud.update":
             let style = HUDStyle(rawValue: p.string("style") ?? "info") ?? .info
             hud.update(title: p.string("title") ?? "", detail: p.string("detail") ?? "", style: style,

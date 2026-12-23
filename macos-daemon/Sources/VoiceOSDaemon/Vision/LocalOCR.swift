@@ -150,7 +150,7 @@ final class LocalOCR: @unchecked Sendable {
         cache.with { $0 = Cache(hashes: th.hashes, cols: th.cols, rows: th.rows, size: size, lines: lines, pid: pid) }
         return JObj([
             "mode": mode, "pid": Int(pid), "tainted": true,  // anything on screen may be attacker-controlled
-            "window": ["x": Double(win.frame.minX), "y": Double(win.frame.minY),
+            "window": ["id": Int(win.windowID), "x": Double(win.frame.minX), "y": Double(win.frame.minY),
                        "logical_width": Double(win.frame.width), "logical_height": Double(win.frame.height),
                        "width": image.width, "height": image.height],
             "dirty_tiles": dirty.count, "total_tiles": th.hashes.count,
@@ -244,6 +244,51 @@ final class LocalOCR: @unchecked Sendable {
         return scored.sorted { $0.score > $1.score }
     }
 
+    typealias Match = (text: String, x: Double, y: Double, score: Int)
+    struct Shown { let id: CGWindowID; let frame: CGRect }
+
+    /// The app's windows that are on screen, front to back. A menu, a sheet, a dialog and a popover are windows of their own.
+    static func shownWindows(pid: pid_t) -> [Shown] {
+        let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let info = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else { return [] }
+        return info.compactMap { w -> Shown? in
+            guard (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+                  let id = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue, layer >= 0,
+                  ((w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0.05,
+                  let b = w[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: b),
+                  r.width >= 40, r.height >= 16 else { return nil }
+            return Shown(id: id, frame: r)
+        }
+    }
+
+    /// The app's other windows that show something the largest one (`main`, already read) does not: a dialog or a palette in
+    /// front of it, a menu, a second window beside it. A window behind it and inside its frame shows nothing: three browser
+    /// windows of the same size, one on top of the other, are one window to read.
+    static func alsoShowing(_ main: CGWindowID, in shown: [Shown]) -> [Shown] {
+        guard let at = shown.firstIndex(where: { $0.id == main }) else { return [] }
+        let mainFrame = shown[at].frame.insetBy(dx: -2, dy: -2)
+        return shown.enumerated().compactMap { i, w in i < at || (i > at && !mainFrame.contains(w.frame)) ? w : nil }
+    }
+
+    /// What the app shows on the display in `area`, its windows one over the other as on screen, read without the cache.
+    /// Not window by window: the picture of a menu asked for on its own is its parent window, scaled (23 Dec 2026), and words
+    /// under a dialog would be found where a click lands on the dialog.
+    private static func readShown(_ wins: [SCWindow], on display: SCDisplay, area: CGRect, for query: String) async throws -> [Match] {
+        let part = area.intersection(display.frame)
+        guard part.width >= 40, part.height >= 16 else { return [] }
+        let cfg = SCStreamConfiguration()
+        cfg.sourceRect = part.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
+        let scale = min(2.0, 1600.0 / part.width)
+        cfg.width = max(64, Int(part.width * scale))
+        cfg.height = max(64, Int(part.height * scale))
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        cfg.showsCursor = false
+        let image = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(display: display, including: wins), configuration: cfg)
+        let lines = try await recognize(image, crop: nil)
+        return matchText(query, in: lines, windowFrame: part, imageSize: CGSize(width: image.width, height: image.height))
+    }
+
     func findText(query: String, pid wanted: pid_t?,
                   hidden: @Sendable (NSRunningApplication) -> Bool = { _ in false }) async throws -> JObj {
         let t0 = nowMs()
@@ -259,11 +304,38 @@ final class LocalOCR: @unchecked Sendable {
             guard let t = d["text"] as? String, let r = d["rect"] as? [Double] else { return nil }
             return OCRLine(text: t, rect: r)
         }
-        let matches = Self.matchText(query, in: lines,
-                                     windowFrame: CGRect(x: wx, y: wy, width: lw, height: lh),
-                                     imageSize: CGSize(width: iw, height: ih))
+        let mainFrame = CGRect(x: wx, y: wy, width: lw, height: lh)
+        var matches = Self.matchText(query, in: lines, windowFrame: mainFrame, imageSize: CGSize(width: iw, height: ih))
+        var read = "window"
+        // The largest window is not all the app shows: "Don't Save" is in a dialog in front of it, a menu can hang outside it.
+        let shown = Self.shownWindows(pid: pid_t(scan["pid"] as? Int ?? 0))
+        let more = Self.alsoShowing(CGWindowID(w["id"] as? Int ?? 0), in: shown)
+        if !more.isEmpty, let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true),
+           let display = content.displays.first(where: { $0.frame.contains(CGPoint(x: mainFrame.midX, y: mainFrame.midY)) }) ?? content.displays.first {
+            let ids = Set(shown.map(\.id))
+            let wins = content.windows.filter { ids.contains($0.windowID) }
+            let area = more.reduce(mainFrame) { $0.union($1.frame) }
+            if let all = try? await Self.readShown(wins, on: display, area: area, for: query) { matches = all; read = "all \(wins.count) windows" }
+        }
         let top = matches.prefix(5).map { ["text": $0.text, "x": ($0.x * 10).rounded() / 10, "y": ($0.y * 10).rounded() / 10, "score": $0.score] }
-        return JObj(["ok": !top.isEmpty, "matches": top, "count": matches.count, "ms": nowMs() - t0])
+        return JObj(["ok": !top.isEmpty, "matches": top, "count": matches.count, "read": read, "ms": nowMs() - t0])
+    }
+
+    /// Loads the recogniser before the first search needs it, on a picture of our own words: nothing of the screen is read.
+    /// Unloaded, the first search took 3.5 s on a quiet Mac and more than the 8 s a click waits in a conversation (23 Dec 2026).
+    func warm() async throws -> JObj {
+        let t0 = nowMs()
+        guard let ctx = CGContext(data: nil, width: 480, height: 96, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else {
+            throw RPCError.failed("no bitmap")
+        }
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: 480, height: 96))
+        ctx.textPosition = CGPoint(x: 20, y: 34)
+        CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: "Open the first file", attributes: [.font: NSFont.systemFont(ofSize: 36)])), ctx)
+        guard let image = ctx.makeImage() else { throw RPCError.failed("no picture") }
+        let lines = try await Self.recognize(image, crop: nil)
+        return JObj(["ok": true, "read": lines.count, "ms": nowMs() - t0])
     }
 
     /// macOS 15+ Swift-concurrency Vision API (`RecognizeTextRequest`, not `VNRecognizeTextRequest`).

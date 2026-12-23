@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import re
 import shlex
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -43,12 +44,14 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {"name": "ax_action", "description": "Press or set a control by its element id from list_controls. More precise than click_xy.",
      "properties": {"element_id": {"type": "string"}, "action": {"type": "string", "enum": ["press", "set_value"]},
                     "value": {"type": "string"}}, "required": ["element_id", "action"]},
-    {"name": "click_text", "description": "Find visible text on the front window using on-device OCR and click its exact centre. "
-     "Prefer this over click_xy for article headlines, links, buttons, tabs and menu items (pass a distinctive 2-4 word phrase like 'Howard Lutnick' or 'Taylor Swift').",
+    {"name": "click_text", "description": "Click on words: finds them on the front app's windows, menus and dialogs by on-device "
+     "reading and clicks their exact centre. Also finds a button or field by its name when it shows no words (Search, Close, Send). "
+     "Pass 2-5 words as the user said them ('Howard Lutnick', 'Plugging into AC power'), not one common word. If several lines "
+     "have them the answer lists the lines and nothing is clicked: call again with more words.",
      "properties": {"text": {"type": "string"}, "button": {"type": "string", "enum": ["left", "right"]},
                     "clicks": {"type": "integer"}}, "required": ["text"]},
     {"name": "click_xy", "description": "Click a point on the screenshot you were shown. x,y are 0..1000 (0,0 top-left; 1000,1000 bottom-right). "
-     "Use for icons, images or controls without readable text, or if click_text didn't match.",
+     "For icons, images and controls with no words and no name. Not a second try for words click_text did not find.",
      "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "button": {"type": "string", "enum": ["left", "right"]},
                     "clicks": {"type": "integer"}}, "required": ["x", "y"]},
     {"name": "drag_xy", "description": "Drag from one screenshot point to another (both 0..1000).",
@@ -157,6 +160,92 @@ class ToolResult:
 
 
 NEEDS_LABELS = {"ax_action", "click_text", "click_xy", "drag_xy", "type_text", "press_hotkey"}
+
+
+# -- clicking on words ---------------------------------------------------------------------------------
+# Words that say how to click, not what: they are in every such sentence and on half the screens.
+FILLER = frozenset("""
+    the this that these those and but then now here there with from for about over
+    can could would will you your please just yeah yes okay cool hey well let get its our
+    click press tap hit open select choose pick push show put
+    button link article tab item option one box field menu icon thing page
+    sur les des une que qui est pour dans avec cette ces
+    clique cliquer ouvre ouvrir appuie appuyer bouton lien onglet
+    """.split())
+EXACT, PHRASE, CLEARLY = 1000, 600, 100        # the daemon's scores: the whole line, a line with the phrase in it, and a real lead
+HALF = 300                                     # under it, at most half the words asked for are in the line (1 of 2 scores 260)
+FIND_TEXT_S = 8.0
+
+
+def _words(text: str) -> list[str]:
+    """Lower case, accents gone: speech recognition writes "presidentielle" where the page says "Présidentielle"."""
+    plain = "".join(c for c in unicodedata.normalize("NFKD", text.lower()) if not unicodedata.combining(c))
+    return re.findall(r"[a-z0-9]+", plain)
+
+
+def spoken_words(said: str) -> list[str]:
+    """What the user's sentence says to click on, in the order said."""
+    out: list[str] = []
+    for w in _words(said):
+        if len(w) >= 3 and w not in FILLER and w not in out:
+            out.append(w)
+    return out
+
+
+def pick_match(matches: list[dict[str, Any]], query: str, said: str) -> int | None:
+    """Which of the places found is meant; None when nothing tells them apart, since a guess here is a wrong click.
+
+    The model often asks for one word of what the user said ("Recommended" for "Recommended, plugging into AC power now"):
+    the rest of the user's sentence chooses. After that, a line that is exactly the words beats one that contains them.
+    """
+    if len(matches) <= 1:
+        return 0 if matches else None
+    asked = set(_words(query))
+    rest = [w for w in spoken_words(said) if w not in asked]
+    lines = [_words(str(m.get("text") or "")) for m in matches]
+
+    def more(i: int) -> int:
+        joined = " ".join(lines[i])
+        return sum(1 for w in rest if w in lines[i] or (len(w) >= 4 and w in joined))
+
+    def score(i: int) -> float:
+        try:
+            return float(matches[i].get("score") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def kind(i: int) -> int:
+        return 2 if score(i) >= EXACT else 1 if score(i) >= PHRASE else 0
+
+    order = sorted(range(len(matches)), key=lambda i: (-more(i), -score(i), i))
+    best, second = order[0], order[1]
+    if more(best) > more(second) or lines[best] == lines[second] or kind(best) > kind(second):
+        return best
+    if kind(best) == 0 and score(best) - score(second) >= CLEARLY:
+        return best
+    return None
+
+
+def named_controls(world: dict[str, Any], query: str) -> list[dict[str, Any]]:
+    """Controls whose accessibility name is the words asked for: a magnifier, a cross or an arrow shows no words to read."""
+    asked = _words(query)
+    out: list[dict[str, Any]] = []
+    if not asked:
+        return out
+    for el in world.get("tree", []) or []:
+        f = el.get("frame") or []
+        name = _words(str(el.get("label") or ""))
+        if not el.get("enabled", True) or len(f) != 4 or not name or min(f[2], f[3]) <= 0:
+            continue
+        if name == asked:
+            score = EXACT
+        elif f" {' '.join(asked)} " in f" {' '.join(name)} ":
+            score = 800 - min(200, len(name) - len(asked))
+        else:
+            continue
+        out.append({"text": str(el.get("label")), "x": round(f[0] + f[2] / 2, 1), "y": round(f[1] + f[3] / 2, 1), "score": score})
+    return out
+
 
 
 async def _find_app(name: str) -> str | None:
@@ -278,8 +367,42 @@ class LiveToolRouter:
                 return str(el.get("label") or "")
         return None
 
+    async def _find_words(self, query: str, world: dict[str, Any], task: Any) -> dict[str, Any] | ToolResult:
+        """Where the words are: read off the front app's windows, else a control by that name, else what the user said.
+
+        Never a guess. Of Nico's four clicks at a guessed point after words were not found (16 to 23 Dec 2026), one landed.
+        """
+        said = str(getattr(task, "utterance", "") or "")
+
+        async def read(words: str) -> list[dict[str, Any]]:
+            got = await self.orch.daemon.call("ocr.find_text", query=words, timeout=FIND_TEXT_S)
+            return [m for m in (got or {}).get("matches") or [] if not isinstance(m.get("score"), (int, float)) or m["score"] >= HALF]
+
+        try:
+            matches = await read(query) or named_controls(world, query)
+            if not matches:
+                theirs = spoken_words(said)
+                if len(theirs) >= 2 and theirs != _words(query):
+                    query = " ".join(theirs[:8])
+                    matches = await read(query)
+        except asyncio.TimeoutError:
+            return ToolResult(False, error="reading the screen took too long, so nothing was clicked; call click_text again")
+        except Exception as e:  # noqa: BLE001
+            return ToolResult(False, error=str(e) or type(e).__name__)
+        if not matches:
+            return ToolResult(False, error=f"text {query!r} not found in the front app's windows; scroll if it may be further "
+                                           "down, otherwise say you cannot see it")
+        at = pick_match(matches, query, said)
+        if at is None:
+            lines = "; ".join(f"“{' '.join(str(m.get('text') or '').split())[:60]}”" for m in matches[:4])
+            if task is not None and getattr(task, "ctx", None) is not None:
+                task.ctx.mark_tainted(lines, "screen_frame")          # words off the screen, like the picture of it
+            return ToolResult(False, error=f"several lines have {query!r}: {lines}. Nothing was clicked. Call click_text again "
+                                           "with more of the words of the one the user means, or ask which one")
+        return matches[at]
+
     # -- call -> step ----------------------------------------------------------------------------------
-    async def to_step(self, name: str, a: dict[str, Any], call_id: str) -> Step | ToolResult:
+    async def to_step(self, name: str, a: dict[str, Any], call_id: str, task: Any = None) -> Step | ToolResult:
         sid = "live_" + hashlib.sha1(call_id.encode()).hexdigest()[:20]     # the model's ids are too long and too alike to cut short
         # element ids mean something only in the tree the model was read; labels under a point must be of this moment
         world = await self._world(tree=name in NEEDS_LABELS, fresh=name in NEEDS_LABELS and name != "ax_action")
@@ -346,17 +469,12 @@ class LiveToolRouter:
                 return ToolResult(False, error="text is required")
             if not self.orch.daemon:
                 return ToolResult(False, error="daemon not connected")
-            try:
-                found = await self.orch.daemon.call("ocr.find_text", query=query, timeout=8)
-            except Exception as e:  # noqa: BLE001
-                return ToolResult(False, error=str(e))
-            matches = found.get("matches") or []
-            if not matches:
-                return ToolResult(False, error=f"text {query!r} not found in the front window; try scrolling or click_xy")
-            top = matches[0]
-            px, py = float(top["x"]), float(top["y"])
+            found = await self._find_words(query, world, task)
+            if isinstance(found, ToolResult):
+                return found
+            px, py = float(found["x"]), float(found["y"])
             ax_label = self.label_at(world, px, py)
-            ocr_label = str(top.get("text") or query)
+            ocr_label = str(found.get("text") or query)
             label = f"{ax_label} {ocr_label}".strip() if ax_label and ax_label.lower() != ocr_label.lower() else (ax_label or ocr_label)
             return Step(id=sid, driver="hid", op="click", args={"x": px, "y": py, "button": str(a.get("button", "left")),
                         "clicks": int(a.get("clicks", 1)), "target_label": label, "window_title": title},
@@ -435,7 +553,7 @@ async def execute_tool(router: LiveToolRouter, task: Any, name: str, args: dict[
         ms = min(max(ms, 0), WAIT_MAX_MS)
         await router.sleep(ms / 1000.0)
         return ToolResult(True, f"waited {ms} ms; the newest screen was just sent", refresh=True)
-    step = await router.to_step(name, args, call_id)
+    step = await router.to_step(name, args, call_id, task)
     if isinstance(step, ToolResult):
         return step
     try:

@@ -459,6 +459,7 @@ class LiveSessionManager:
             if epoch != self._epoch:
                 return False
             self._start_tasks(video=True)
+            self._spawn(self._wake_reader())
             if self.s.voice_replies:
                 self._ui("Skydive live", "talk normally", "running", earcon="ack")
             else:
@@ -472,6 +473,16 @@ class LiveSessionManager:
         finally:
             if epoch == self._epoch:
                 self._starting = False
+
+    async def _wake_reader(self) -> None:
+        """Load the on-device reader before the first click needs it: unloaded, that search took 3.5 s on a quiet Mac and more
+        than the 8 s a click waits in a conversation (23 Dec 2026), and the model clicked on a guess instead."""
+        if not self.daemon:
+            return
+        try:
+            await self.daemon.call("ocr.warm", timeout=30.0)
+        except Exception:  # noqa: BLE001  an older daemon has no such call; the first search is slow, as before
+            pass
 
     async def stop_session(self, reason: str = "user", quiet: bool = False) -> None:
         """End the conversation, or the short session of a typed request. Nothing in flight survives."""

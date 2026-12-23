@@ -2,11 +2,11 @@
 to the real Gemini as a live microphone inside one Skydive conversation. A question is answered by playing "confirm" or "cancel"
 to the daemon's on-device recogniser. The real microphone and speaker are never opened.
 Every action that would touch an app is recorded, not performed. The screen is a synthetic image, never the user's.
-    key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close|tour|smooth [-v]
+    key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close|tour|smooth|clicks [-v]
 """
 from __future__ import annotations
 
-import array, asyncio, base64, io, json, os, shutil, subprocess, sys, tempfile, time, wave
+import array, asyncio, base64, io, json, os, re, shutil, subprocess, sys, tempfile, time, wave
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "orchestrator", "src"))
@@ -143,6 +143,46 @@ def tour_call(method: str, kw: dict):
     return {"ok": True, "output": "(dry)"}
 
 
+CARD: dict = {}                                 # set by the clicks replay: an agent's question card, as in Nico's Antigravity
+CARD_LINES = [("Which base model should we fine-tune?", 80, 120), ("(Recommended) Small model, fastest to train", 110, 165),
+              ("Llama 4 Mini", 110, 205), ("Which training preset?", 80, 280), ("(Recommended) Full preset: 400 steps overnight", 110, 325),
+              ("Quick preset: 50 steps", 110, 365), ("Your Mac is on battery. What now?", 80, 440),
+              ("(Recommended) Plugging into AC power now", 110, 485), ("Continue on battery", 110, 525)]
+SEARCH_BOX = [900, 40, 300, 36]                 # a magnifier and no words: only its accessibility name says what it is
+
+
+def card_boxes() -> dict:
+    from PIL import ImageFont
+    f = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 22)
+    return {t: (x, y, f.getlength(t), 26) for t, x, y in CARD_LINES}
+
+
+def card_frame() -> dict:
+    from PIL import Image, ImageDraw, ImageFont
+    im = Image.new("RGB", (1280, 800), "#1e1f22"); d = ImageDraw.Draw(im)
+    f = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 22)
+    d.rectangle((0, 0, 1280, 30), fill="#2b2d30"); d.text((560, 4), "Antigravity", fill="#bbb", font=f)
+    x, y, w, h = SEARCH_BOX
+    d.rounded_rectangle((x, y, x + w, y + h), 8, fill="#2b2d30", outline="#555"); d.ellipse((x + 12, y + 9, x + 26, y + 23), outline="#ccc", width=2); d.line((x + 24, y + 22, x + 31, y + 29), fill="#ccc", width=2)
+    for t, x, y in CARD_LINES:
+        d.text((x, y), t, fill="white" if x == 80 else "#9cdcfe", font=f)
+    b = io.BytesIO(); im.save(b, "JPEG", quality=80)
+    return {**synthetic_frame(), "frame_hash": "card", "jpeg_b64": base64.b64encode(b.getvalue()).decode()}
+
+
+def card_find(query: str) -> dict:
+    """The daemon's own scoring (LocalOCR.matchText), on the card's lines."""
+    norm = lambda t: " ".join(re.findall(r"\w+", t.lower()))
+    q = norm(query); words = q.split(); out = []
+    for t, (x, y, w, h) in card_boxes().items():
+        n = norm(t); hits = sum(1 for k in words if k in n.split() or (len(k) >= 4 and k in n))
+        score = 1000 if n == q else 800 - min(200, len(n) - len(q)) if q in n else hits * 100 // len(words) * 5 + hits * 10 if hits and hits * 2 >= len(words) else 0
+        if score:
+            out.append({"text": t, "x": round(x + w / 2, 1), "y": y + h / 2, "score": score})
+    out.sort(key=lambda m: -m["score"])
+    return {"ok": bool(out), "matches": out[:5], "count": len(out)}
+
+
 def clip(text: str, voice: str = "Samantha") -> str:
     os.makedirs(WS, exist_ok=True)
     p = os.path.join(WS, f"{abs(hash((text, voice)))}.wav")
@@ -164,12 +204,15 @@ class Rig:
             if method == "speech.start": kw["mic"] = False
             if method == "system.status":           # nothing here looks at the screen: a locked Mac is no reason to stop
                 return {**await real(method, timeout=timeout, **kw), "screen_locked": False}
+            if CARD and method in ("ocr.find_text", "ocr.scan_window"):          # never the real screen
+                self.acts.append((round(time.time() - self.t0, 2), method, kw))
+                return card_find(kw["query"]) if method == "ocr.find_text" else {"text": "\n".join(t for t, _, _ in CARD_LINES)}
             if TOUR and method != "app.list" and (out := tour_call(method, kw)) is not None:
                 if method != "jxa.run" or "activeTabIndex" in kw["script"]:
                     self.acts.append((round(time.time() - self.t0, 2), method, kw if method != "jxa.run" else "SWITCHED to " + TOUR["tabs"][TOUR["at"]][0]))
                 return out
             if method == "screen.capture_frame":
-                f = tour_frame() if TOUR else browser_frame() if SCENE["front"] == "Google Chrome" else dict(frame)
+                f = card_frame() if CARD else tour_frame() if TOUR else browser_frame() if SCENE["front"] == "Google Chrome" else dict(frame)
                 if kw.get("only_if_changed") and f["frame_hash"] == seen[0]:
                     return {k: v for k, v in f.items() if k != "jpeg_b64"} | {"changed": False}
                 seen[0] = f["frame_hash"]
@@ -219,7 +262,7 @@ class Rig:
         self.p.terminate(); shutil.rmtree(self.tmp, ignore_errors=True); shutil.rmtree(WS, ignore_errors=True)
 
     def real_acts(self):
-        return [a for a in self.acts if a[1] not in ("hud.update", "earcon.play") and not a[1].startswith(("live_audio.", "takeover."))]
+        return [a for a in self.acts if a[1] not in ("hud.update", "earcon.play") and not a[1].startswith(("live_audio.", "takeover.", "ocr."))]
 
     def huds(self):
         return [(a[2].get("style"), a[2].get("title"), a[2].get("detail")) for a in self.acts if a[1] == "hud.update"]
@@ -308,7 +351,8 @@ async def one(r: Rig, mic: Mic, text: str, replies: list, ends: list, answers: l
           f"    result {answers}\n    said   {''.join(replies)!r}\n    hud    {r.huds()[-1:]}  "
           + (f"action {first:.1f}s after you stop talking" if first is not None else "no action"), flush=True)
     played = [a[0] for a in r.acts if a[1] == "live_audio.play_chunk"]
-    return {"acted": bool(r.real_acts()), "did": [a[1] for a in r.real_acts()], "played": len(played), "over_you": sum(1 for x in played if r.t0 + x < spoken), "first": first}
+    return {"acted": bool(r.real_acts()), "did": [a[1] for a in r.real_acts()], "played": len(played), "asked": [a[2].get("query") for a in r.acts if a[1] == "ocr.find_text"],
+            "clicks": [(a[2]["x"], a[2]["y"]) for a in r.real_acts() if a[1] == "hid.click"], "over_you": sum(1 for x in played if r.t0 + x < spoken), "first": first}
 
 
 async def conversation(r: Rig, lines):
@@ -406,6 +450,31 @@ async def smooth(r: Rig):
     print(f"{good} of {len(SMOOTH)}")
 
 
+CLICKS = [("Click on recommended, plugging into AC power now", "(Recommended) Plugging into AC power now"),      # 23 Dec 2026, 14:30
+          ("Click on Continue on battery", "Continue on battery"), ("Click on quick preset", "Quick preset: 50 steps"),
+          ("Click on the recommended one", None),                   # three of them: ask, or more words; never a guess
+          ("Click on the Nvidia scandal article", None),            # not on screen: nothing to click
+          ("Click on the search box", SEARCH_BOX), ("Select Llama 4 Mini", "Llama 4 Mini"),      # not in French: the test voice is English
+          ("Choose the full preset", "(Recommended) Full preset: 400 steps overnight")]
+
+
+async def clicks(r: Rig):
+    """Clicking on words in an app window: the right line, and no click at all when the words do not say which or are not there."""
+    CARD["on"] = True; SCENE.clear()
+    SCENE.update(front="Antigravity", title="Antigravity", tree=[{"id": "e1", "role": "AXTextField", "label": "Search", "enabled": True, "focused": False, "frame": SEARCH_BOX}])
+    await conversation(r, [(lambda: None, text) for text, _ in CLICKS])
+    print()
+    boxes, good = card_boxes(), 0
+    for (text, want), x in zip(CLICKS, r.results):
+        box = boxes[want] if isinstance(want, str) else want
+        inside = [c for c in x["clicks"] if box and box[0] - 6 <= c[0] <= box[0] + box[2] + 6 and box[1] - 6 <= c[1] <= box[1] + box[3] + 6]
+        ok = not x["clicks"] if box is None else bool(inside) and len(inside) == len(x["clicks"])
+        good += ok
+        speed = f"{x['first']:.2f}s" if x["first"] is not None else "-"
+        print(f"{'ok  ' if ok else 'MISS'} {text!r:<52} asked for {x['asked']} clicked {x['clicks']} spoke={x['played'] > 0} {speed}  want: {want or 'no click'}")
+    print(f"{good} of {len(CLICKS)}")
+
+
 TOUR_LINES = ["Go on Le Monde and tell me the news", "Go on my X.com tabs", "Go on the other one", "Go on the one on the right",
               "Okay, go on the tab that is right to this tab", "Okay, do the next tab", "Go back to the previous tab", "Open Claude Code",
               "Can you find the monkey thread for me", "No, go back to Chrome", "What are they doing with those monkeys",
@@ -424,7 +493,7 @@ async def tour(r: Rig):
 async def main():
     r = Rig(); await r.up()
     try:
-        await {"handsfree": handsfree, "talk": talk, "close": close, "tour": tour, "smooth": smooth}[sys.argv[1]](r)
+        await {"handsfree": handsfree, "talk": talk, "close": close, "tour": tour, "smooth": smooth, "clicks": clicks}[sys.argv[1]](r)
     finally:
         log = open(os.path.join(r.tmp, "log")).read().splitlines()[-6:]
         await r.down()

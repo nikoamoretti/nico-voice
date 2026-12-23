@@ -74,8 +74,13 @@ Choosing tools:
   in a browser), browser_nav (back/forward/reload), read_page (summarize/quote the full article or front window).
 - Browser history ("go in the history", "find it in my history"): press_hotkey cmd+y, then type_text what to look
   for without press_enter (it filters as you type).
-- Quick single-step GUI: click_text (pass a distinctive 2-4 word visible phrase for headlines/links/buttons), click_xy (0..1000
-  for icons/unlabelled targets), scroll_xy (negative dy = down, e.g. -500; positive dy = up, e.g. 500), type_text, press_hotkey.
+- Quick single-step GUI: click_text for anything with words or a name (headlines, links, buttons, menu items, options, the
+  search field): pass 2-5 of the words the user said, never one common word. If it answers that several lines have them, call it
+  again with more words, or ask which one. If it finds nothing, scroll or say so: do NOT guess a point. click_xy (0..1000) only
+  for icons and pictures with no words. scroll_xy (negative dy = down, e.g. -500; positive dy = up, e.g. 500), type_text,
+  press_hotkey.
+- When what the user said fits several things on screen and nothing says which ("the recommended one" with three recommended
+  options, "open the article" with ten of them), ask "Which one?" and click nothing: never pick for them.
 - highlight_screen: visually point at an element on screen ("where is...", "show me...") without clicking.
 - end_session: when the user says goodbye, go to sleep, or stop listening."""
 

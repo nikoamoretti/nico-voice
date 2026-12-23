@@ -128,6 +128,26 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
   notification. `ax.perform` with `expect_label` refuses a control whose number has been handed to another one.
 - If the daemon goes away the orchestrator says so and exits. File locks are held for one step, never for a whole task.
 
+## Clicking on words (`click_text`, 23 Dec 2026)
+From Nico's sessions: 6 of 12 clicks on words failed, and of the 4 points the model then guessed, one landed. Real sessions never
+called `run_desktop_task` (0 times in activity.log to 23 Dec): the conversation's own clicks are the computer use.
+- The reader (Vision) is loaded when a conversation starts (`ocr.warm`, on a picture of our own words, nothing of the screen).
+  Unloaded, the first search took 3.5 s on a quiet Mac and more than the 8 s a click waits in a conversation, and came back as an
+  empty error. Loaded: 0.1 to 0.5 s, still 0.5 s after four idle minutes. A search that runs out of time now says so.
+- Which line (`pick_match`): the model often asks for one word of what was said ("Recommended" for "Recommended, plugging into AC
+  power now"). The rest of the user's sentence chooses between the lines that have it; after that a line that is exactly the words
+  wins. With nothing to choose by nothing is clicked: the answer names the lines, and the model gives more words or asks which.
+  A line with at most half the words asked for (score under 300: "Howard Stern" for "Howard Lutnick") is not a match.
+- Not found by reading: a control with that accessibility name (`named_controls`: a magnifier shows no words), then the user's own
+  words. Then "not found", and the answer no longer suggests click_xy. Never a guessed point.
+- `ocr.find_text` reads the largest window (cached) and, when the app shows other windows that are not hidden behind it (a dialog,
+  a menu, a second window), one picture of all of them as they overlap on the display (`readShown`), so words under a dialog are
+  not found and the dialog's own are. Never a menu window on its own: its picture is its parent window, scaled, and the points
+  come out wrong. Three browser windows of the same size on top of each other are one window (`alsoShowing`).
+- `evals/live_e2e.py clicks` replays it on a pretend question card with the real model: 7, 8 and 7 of 8. The misses: it picked
+  one of three "recommended" options (before the prompt rule to ask), and a French line read by the English test voice, where
+  nothing was clicked.
+
 ## Layout
 `macos-daemon/` Swift 6 package. `orchestrator/` Python 3.12 (uv). `config/` YAML. `scripts/` bootstrap, cert, build, run. `evals/` tasks, injections, runner.
 
@@ -142,7 +162,7 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - Never call `send_context_update(system_instruction=...)`: it replaces the rules. Screen state goes in the turn as labelled, untrusted text.
 - In `--local-only` an abort keeps the microphone on, so "resume" works. In Skydive it closes it; the toggle starts again.
 - `~/.voice-os/activity.log` (0600) has one line per thing heard: commands in full, other speech as a word count.
-- `key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close|tour|smooth` (from `orchestrator/`) tests the real audio and Gemini path with actions recorded, not performed. Run it after any voice change. Add misheard sentences to `tests/hands_free_samples.py`.
+- `key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close|tour|smooth|clicks` (from `orchestrator/`) tests the real audio and Gemini path with actions recorded, not performed. Run it after any voice change. Add misheard sentences to `tests/hands_free_samples.py`.
 - A web site the user names out loud opens without a question (`safety/spoken_site.py` compares the address with the transcript, in host code). In strict mode a plain home page nobody named is asked and an address that could carry screen data is refused; in interactive mode any http(s) address opens. `allowed_domains` is for the background browser and searches, not for this.
 - While a question is on screen, only "confirm"/Return accepts and only "cancel"/"no"/"stop" drops it. Talk in the room does neither.
 - A conversation does not hold tools back for the transcript. In real runs the words arrive first; when they do not, the check that asks before an unlabelled delete/send/pay click has nothing to read.
