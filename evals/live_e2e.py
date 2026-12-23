@@ -292,10 +292,13 @@ TALK = [a for a in sys.argv[2:] if not a.startswith("-")] or ["click the export 
 ANSWERS = ["confirm", "cancel"]                 # what is said on this Mac to the first and second question
 
 
+PAUSE = 0.35 if sys.argv[1] == "quick" else 0.8     # the silence at a "|" in a sentence
+
+
 class Mic:
     """A microphone that hears silence until a clip is queued: 40 ms chunks in real time, as the daemon sends them."""
     def __init__(self, live):
-        self.live, self.speech = live, b""
+        self.live, self.speech, self.last_sound = live, b"", 0.0
         self.task = asyncio.ensure_future(self._run())
 
     def say(self, text: str) -> None:
@@ -305,8 +308,9 @@ class Mic:
         with wave.open(p) as w:
             self.speech += w.readframes(w.getnframes())
 
-    def say_with_pause(self, text: str, gap: float = 0.8) -> None:
+    def say_with_pause(self, text: str, gap: float = 0.0) -> None:
         """"Open|the New York Times": the two halves with a silence between them, each trimmed to where the voice is."""
+        gap = gap or PAUSE
         for i, part in enumerate(text.split("|")):
             before, self.speech = self.speech, b""
             self.say(part)
@@ -317,6 +321,8 @@ class Mic:
     async def _run(self):
         while True:
             data, self.speech = self.speech[:1280], self.speech[1280:]
+            if data and max(abs(x) for x in array.array("h", data[:len(data) - len(data) % 2])) > 400:
+                self.last_sound = time.time()
             self.live.on_mic_chunk({"pcm_b64": base64.b64encode(data.ljust(1280, b"\0")).decode()})
             await asyncio.sleep(0.04)
 
@@ -352,7 +358,9 @@ async def one(r: Rig, mic: Mic, text: str, replies: list, ends: list, answers: l
           + (f"action {first:.1f}s after you stop talking" if first is not None else "no action"), flush=True)
     played = [a[0] for a in r.acts if a[1] == "live_audio.play_chunk"]
     return {"acted": bool(r.real_acts()), "did": [a[1] for a in r.real_acts()], "played": len(played), "asked": [a[2].get("query") for a in r.acts if a[1] == "ocr.find_text"],
-            "clicks": [(a[2]["x"], a[2]["y"]) for a in r.real_acts() if a[1] == "hid.click"], "over_you": sum(1 for x in played if r.t0 + x < spoken), "first": first}
+            "clicks": [(a[2]["x"], a[2]["y"]) for a in r.real_acts() if a[1] == "hid.click"], "over_you": sum(1 for x in played if r.t0 + x < spoken), "first": first,
+            "after_sound": (r.t0 + r.real_acts()[0][0] - mic.last_sound) if r.real_acts() else None,
+            "moves": [a[1] if a[1] != "jxa.run" else str(a[2])[:8] for a in r.real_acts() if a[1] in ("hid.scroll", "app.open", "hid.hotkey") or str(a[2]).startswith("SWITCHED")]}
 
 
 async def conversation(r: Rig, lines):
@@ -450,6 +458,50 @@ async def smooth(r: Rig):
     print(f"{good} of {len(SMOOTH)}")
 
 
+# The few commands the Mac runs itself, each said twice: once with the Mac allowed to, once left to Gemini alone. Then a
+# sentence that goes on after a pause, and a remark. Each thing asked for must be done once, with nothing said.
+# (Never "to the bottom of the page" here: the pretend page does not move, and Gemini kept scrolling for the next three sentences.)
+QUICK = ["Scroll down", "Next tab", "Open Safari", "Scroll up", "Previous tab"]
+AFTER = [("Scroll down|and open Safari", ["hid.scroll", "app.open"]), ("This weather is terrible today", [])]
+
+
+def moves(x) -> list:
+    """What was done to the pretend Mac. Switching a tab also brings its browser forward: that is one move, not two."""
+    out = []
+    for m in x["moves"]:
+        if not (m == "app.open" and out and out[-1] == "SWITCHED"):
+            out.append(m)
+    return out
+
+
+async def quick(r: Rig):
+    s = r.o.live
+    ear = s._ear
+
+    def scene(on):
+        def reset():
+            TOUR.update(tabs=list(TOUR_TABS), at=16); SCENE.clear(); SCENE.update(tour_scene("Google Chrome"))
+            s._ear = ear if on else None
+        return reset
+    plan = [("mac", t, None) for t in QUICK] + [("gemini", t, None) for t in QUICK] + [("mac", t, want) for t, want in AFTER]
+    if "after" in sys.argv:
+        plan = plan[-len(AFTER):]
+    scene(True)()
+    await conversation(r, [(scene(who == "mac"), t) for who, t, _ in plan])
+    print()
+    for (who, text, want), x in zip(plan, r.results):
+        t = f"{x['after_sound']:.2f}s" if x["after_sound"] is not None else "-"
+        ok = (moves(x) == want if want is not None else len(moves(x)) == 1) and not x["played"]
+        print(f"{'ok  ' if ok else 'MISS'} {who:<7}{text!r:<34} first action {t:>6} after the last sound   did={moves(x)}   played={x['played']}")
+    for who in ("mac", "gemini"):
+        got = [x for (w, t, want), x in zip(plan, r.results) if w == who and want is None]
+        ts = sorted(x["after_sound"] for x in got if x["after_sound"] is not None)
+        if ts:
+            print(f"{who:<7} done once and in silence: {sum(1 for x in got if len(moves(x)) == 1 and not x['played'])} of {len(got)}; "
+                  f"first action {ts[0]:.2f} to {ts[-1]:.2f}s after the last sound, median {ts[len(ts) // 2]:.2f}s")
+    print(f"by the Mac: {s.stats.quick}, of which Gemini then asked for the same and was told it was done: {s.stats.quick_matched}")
+
+
 CLICKS = [("Click on recommended, plugging into AC power now", "(Recommended) Plugging into AC power now"),      # 23 Dec 2026, 14:30
           ("Click on Continue on battery", "Continue on battery"), ("Click on quick preset", "Quick preset: 50 steps"),
           ("Click on the recommended one", None),                   # three of them: ask, or more words; never a guess
@@ -493,7 +545,7 @@ async def tour(r: Rig):
 async def main():
     r = Rig(); await r.up()
     try:
-        await {"handsfree": handsfree, "talk": talk, "close": close, "tour": tour, "smooth": smooth, "clicks": clicks}[sys.argv[1]](r)
+        await {"handsfree": handsfree, "talk": talk, "close": close, "tour": tour, "smooth": smooth, "clicks": clicks, "quick": quick}[sys.argv[1]](r)
     finally:
         log = open(os.path.join(r.tmp, "log")).read().splitlines()[-6:]
         await r.down()

@@ -33,7 +33,8 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 3. OCR uses the macOS 15+ `RecognizeTextRequest`, not `VNRecognizeTextRequest`.
 4. Silent outside a conversation. Earcons (`ack`, `exec`, `done`, `error`, `confirm`) plus the HUD; a Skydive conversation talks
    to answer, not to report an action that worked. TTS in the offline pipeline is only for disambiguation or confirmation, ducked on VAD speech onset.
-5. Pre-EOU speculation is read-only Tier-0 prefetch. A mutating call never runs before confirmed end of utterance.
+5. Pre-EOU speculation is read-only Tier-0 prefetch. A mutating call never runs before confirmed end of utterance. For the quick
+   commands of a conversation (below) the end is 0.2 s of quiet and nobody speaking again by the time the clip has been read.
 
 ## Security (enforced in host code, outside any LLM)
 - IPC: Unix socket `~/Library/Application Support/VoiceOS/daemon.sock`, mode 0600, newline-delimited JSON-RPC 2.0. No TCP or WebSocket server is ever bound. The only loopback port is the Tier-1 llama-server on 127.0.0.1:8089 (a client of it, not ours to expose) and CDP in the isolated profile.
@@ -47,7 +48,7 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - Mouse takeover (`Takeover.swift`): while the agent is operating the desktop (or `takeover.arm` is on), moving the real mouse more than 90 points or clicking cancels what is running and refuses new actuation until 1.5 s after the mouse stops. Not a pause: listening continues. Every event the daemon synthesizes goes through `emit` and carries the `VOS1` tag; a confirmation Return must be untagged and from the keyboard.
 
 ## Run modes (`scripts/run.sh`, `main.py`)
-- Default is Skydive (`run_skydive`): no microphone is open until the toggle (or `--autostart`), and nothing but the conversation acts on speech. The on-device recogniser is loaded with `mic: false`, only to hear the answer to a question; the daemon plays it that audio instead of the model. If it will not load, `model_hears_answers` lets the conversation's transcript answer (exact words, said after a second, on their own, and judged only once 1.2 s pass with nothing following: "confirm the booking" is not a confirmation).
+- Default is Skydive (`run_skydive`): no microphone is open until the toggle (or `--autostart`), and nothing but the conversation acts on speech, except the few quick commands the Mac runs itself (see "Quick commands"). The on-device recogniser is loaded with `mic: false`, only to hear the answer to a question; the daemon plays it that audio instead of the model. If it will not load, `model_hears_answers` lets the conversation's transcript answer (exact words, said after a second, on their own, and judged only once 1.2 s pass with nothing following: "confirm the booking" is not a confirmation).
 - `--local-only` is the old on-device hands-free loop (Tier 0/1, llama-server). Skydive starts no llama-server. A missing key is an error, never a silent fall back to an always-open microphone.
 - While a question is up no new tool call runs. A conversation ends by the toggle, "goodbye" / "go to sleep" / "stop listening" as a whole sentence, or the `end_session` tool.
 - Gemini is not offered the hidden CDP browser. `close_tab` works on Chrome, Safari, Brave and Arc (`drivers/tabs.py`), only those the gate allows. If the browser in front cannot be read, nothing is closed elsewhere.
@@ -158,14 +159,41 @@ one square of a grid lights up and a new one appears each time it is clicked, 60
   (`FOLLOWS_AT_ONCE`); typing, reading, and anything after an app or page is opened (`LOADS`) wait for the screen as before.
   Words that are not on screen yet in such a chain are looked for once more after the usual wait (`ToolResult.absent`).
 - First action after a sentence: 0.8 s, of which 0.5 s is waiting to be sure the sentence is over; with Gemini 0.6 s is the floor.
-- Under that, the Mac must recognise and run simple commands itself. Measured on this Mac: the on-device recogniser needs 0.08 to
-  0.12 s for a short command ("scroll down", "next tab", "open Chrome"), 12 of 12 right in an American test voice, 11 in a British
-  one, 9 in a French-accented one ("next tab" → "Next time", "open Claude" → "Open Cloud"). With 0.2 s of silence as the end,
-  that is about 0.3 s from the last sound. In Nico's sessions to 23 Dec, opening an app, scrolling, opening a site and tabs were
-  55% of all actions, and 3 requests in 4 were one action. NOT built: it would be a second listener that acts before Gemini (the
-  rule above says only the conversation acts on speech), Gemini's own call for the same words has to be answered without being
-  run again, and it has never heard Nico's own voice through the conversation's microphone.
+- Under that, the Mac recognises and runs simple commands itself: built 24 Dec 2026, see "Quick commands". What led to it: the
+  on-device recogniser needs 0.08 to 0.12 s for a short command, 12 of 12 right in an American test voice, 11 in a British one, 9
+  in a French-accented one ("next tab" → "Next time", "open Claude" → "Open Cloud"). In Nico's sessions to 23 Dec, opening an app,
+  scrolling, opening a site and tabs were 55% of all actions, and 3 requests in 4 were one action.
 - A step that needs a look at the new screen first costs about 0.4 s of settling plus Gemini's 0.3 to 0.5 s. Not measured closer.
+
+## Quick commands (`live/quick.py`, 24 Dec 2026)
+"Scroll down/up", "next/previous tab", "go back/forward" and "open <app>" are run by the Mac about 0.3 s after the last sound; Gemini
+alone needs 0.8 to 1.1 s. Nico's own design: the Tier-0 alias list and the on-device recogniser, now also used in a conversation.
+- `ShortUtterance` finds the end of a short sentence (0.24 to 2.5 s of speech, then `quick_silence_ms` = 200 ms of quiet) in the
+  conversation's own 40 ms microphone chunks, by loudness. Loudness is the level or the sample-to-sample change, whichever is
+  larger: by level alone "open notes" ended at "note" and "next tab" fell in two. The room's level is learnt only from what is
+  not speech (learnt from the first word, it raised the bar for the rest of the sentence).
+- The clip goes to the daemon (`speech.transcribe_pcm`, base64 PCM over the socket, never a file) and is read in about 70 ms.
+- `quick_command`: the whole sentence must be one of those aliases in `config/aliases.yaml`, exactly; an app only by "open" or
+  "launch" plus its exact name or a synonym. No fuzzy phrase, no app that sounds alike, no site, nothing that closes, deletes or
+  sends. "Chrome" alone, "scroll down to the", and anything the gate would refuse are not quick commands. Keep the list to
+  actions that are harmless when done too early: it acts on the first half of a sentence if the pause after it is over 0.3 s.
+- Nothing is done if the user is speaking again by the time the clip is read, while a question is on screen, while an action is
+  running or queued, after a takeover or the kill switch, after a bare "stop", or during a typed request.
+- It runs as a call in the same queue, through the same gate, as the same request Gemini's words then join (`_quick_words`).
+- Gemini hears the same words and asks for the same action 0.5 s later: `_done_already` answers that call "already done" with
+  the screen as it is now, and nothing is run twice. One answer per thing done, for 5 s. A scroll further than 1,000 is another
+  request ("to the bottom") and is run. If the Mac's try fails it leaves no trace and Gemini's call runs as before.
+- What Gemini says about it is not played (quiet actions); the tick comes when the Mac has done it, not again at the end.
+- activity.log: the request's line says "on the Mac N ms after the last sound"; a short sentence the Mac read that was no command
+  is a `quick` line with a word count.
+- Measured with the real model and a pretend Chrome (`evals/live_e2e.py quick`, 24 Dec 2026): by the Mac 0.27 to 0.38 s after the
+  last sound, 5 of 5 done once and in silence, and Gemini's own call answered 6 of 6 times; left to Gemini 0.82 to 1.15 s, 4 of 5
+  (it scrolled twice once, by itself). "Scroll down | and open Safari" with a 0.35 s pause: scrolled once at the pause, Safari
+  opened by Gemini. `smooth`: 14 of 14. Made-up voices only: not yet heard with Nico's voice through the real microphone, where
+  the room's noise and his accent decide how often the Mac recognises the command (a miss costs nothing: Gemini does it).
+- Seen in the same runs, not fixed: with a 0.8 s pause in "Scroll down and then | open Safari" Gemini scrolled at the pause and
+  again with the second half (Gemini's own two calls; the Mac's path was not involved). And never say "to the bottom of the
+  page" to a pretend page that does not move: Gemini kept scrolling through the next three sentences.
 
 ## Clicking on words (`click_text`, 23 Dec 2026)
 From Nico's sessions: 6 of 12 clicks on words failed, and of the 4 points the model then guessed, one landed. Real sessions never
@@ -201,7 +229,7 @@ called `run_desktop_task` (0 times in activity.log to 23 Dec): the conversation'
 - Never call `send_context_update(system_instruction=...)`: it replaces the rules. Screen state goes in the turn as labelled, untrusted text.
 - In `--local-only` an abort keeps the microphone on, so "resume" works. In Skydive it closes it; the toggle starts again.
 - `~/.voice-os/activity.log` (0600) has one line per thing heard: commands in full, other speech as a word count.
-- `key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close|tour|smooth|clicks` (from `orchestrator/`) tests the real audio and Gemini path with actions recorded, not performed. Run it after any voice change. Add misheard sentences to `tests/hands_free_samples.py`.
+- `key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close|tour|smooth|clicks|quick` (from `orchestrator/`) tests the real audio and Gemini path with actions recorded, not performed. Run it after any voice change. Add misheard sentences to `tests/hands_free_samples.py`.
 - A web site the user names out loud opens without a question (`safety/spoken_site.py` compares the address with the transcript, in host code). In strict mode a plain home page nobody named is asked and an address that could carry screen data is refused; in interactive mode any http(s) address opens. `allowed_domains` is for the background browser and searches, not for this.
 - While a question is on screen, only "confirm"/Return accepts and only "cancel"/"no"/"stop" drops it. Talk in the room does neither.
 - A conversation does not hold tools back for the transcript. In real runs the words arrive first; when they do not, the check that asks before an unlabelled delete/send/pay click has nothing to read.

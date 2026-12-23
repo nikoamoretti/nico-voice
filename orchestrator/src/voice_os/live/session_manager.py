@@ -29,6 +29,7 @@ from ..brain.tier0_aliases import normalize
 from .coord_mapper import DisplayGeometry
 from .frames import FrameGate
 from .gemini_live_client import GeminiLiveClient, LiveSettings
+from .quick import ALREADY, QuickCommand, ShortUtterance, quick_command, same_action, starts_like
 from .tools import LiveToolRouter, execute_tool
 
 TOOK_OVER = "cancelled: user took control of the mouse"
@@ -43,6 +44,8 @@ SENTENCE_GAP_S = 4.0                    # words this far apart are two requests,
 # after `chain_settle_ms`, with no picture between. Anything after an app or a page is opened waits for the screen as before.
 FOLLOWS_AT_ONCE = frozenset({"click_text", "click_xy", "scroll_xy", "switch_tab", "close_tab", "highlight_screen"})
 LOADS = frozenset({"open_app", "open_url", "browser_nav", "run_desktop_task"})
+QUICK_KEEP_S = 5.0                      # Gemini's own call for words the Mac already acted on comes within about a second
+QUICK_READ_S = 1.5                      # the Mac's recogniser answers in about 0.1 s; past this the moment has gone
 ANSWER_AFTER_S = 1.0                    # words this soon after a question appears are still the request that caused it
 ANSWER_GAP_S = 1.5                      # an answer is said on its own: a pause starts it afresh
 ANSWER_SILENCE_S = 1.2                  # and it is judged only once nothing more has followed it
@@ -143,8 +146,23 @@ class LiveStats:
     audio_played: int = 0
     audio_bytes_discarded: int = 0      # replies not played (muted, or a typed request)
     rechecks: int = 0                       # answers from memory that were sent back to be checked
+    quick_read: int = 0                     # short sentences the Mac's own recogniser was given
+    quick: int = 0                          # commands the Mac ran itself, before Gemini had answered
+    quick_matched: int = 0                  # of those, how often Gemini then asked for the same thing and was told it was done
+    quick_ms: float = 0.0                   # the last one: from the last sound to the action done
     tool_calls: int = 0
     tokens: int = 0
+
+
+@dataclass
+class QuickCall:
+    """A command the Mac recognised itself, queued like a call from Gemini. Nothing about it is ever sent to Gemini as an answer."""
+    id: str
+    name: str
+    args: dict[str, Any]
+    cmd: QuickCommand
+    last_sound: float
+    quick: bool = True
 
 
 class LiveSessionManager:
@@ -182,6 +200,8 @@ class LiveSessionManager:
         self._current: Any = None               # the function call being worked on
         self._exec: asyncio.Task[Any] | None = None
         self._chained = False                   # the action just done was followed at once by the next, with no look between
+        self._ear = ShortUtterance(silence_ms=settings.quick_silence_ms) if settings.quick_commands else None
+        self._quick_n = self._quick_errors = 0
         self._resume_handle: str | None = None
         self._go_away = False
         self._connected_at = 0.0
@@ -225,6 +245,9 @@ class LiveSessionManager:
         self._held: list[bytes] = []            # speech kept back until it is known whether anything was looked at
         self._rechecked = False
         self._turn_began = self.clock()
+        self._quick_done: deque[tuple[QuickCommand, dict[str, Any], float]] = deque()    # what the Mac did itself for these words
+        self._quick_words = False               # these words are the Mac's own hearing; Gemini's transcript of them is on its way
+        self._ticked = 0                        # how many actions the tick has already been played for
 
     # -- state ---------------------------------------------------------------------------------------------
     @property
@@ -525,6 +548,8 @@ class LiveSessionManager:
         self.task, self.interaction, self._halted, self._finish_due = None, "idle", False, False
         self._words_closed, self._ledger, self._unsent, self._unsent_note = False, None, [], False
         self._unspent = self._cut_short = False
+        if self._ear is not None:                       # the next conversation starts from a quiet room
+            self._ear = ShortUtterance(silence_ms=self.s.quick_silence_ms)
         self._cut_off = self._cut_heard = self._stopped = False
         self._reset_turn()
         self._burst_until = 0.0
@@ -629,7 +654,69 @@ class LiveSessionManager:
         while self._mic.full():
             self._mic.get_nowait()
             self.stats.audio_dropped += 1
-        self._mic.put_nowait(base64.b64decode(p["pcm_b64"]))
+        pcm = base64.b64decode(p["pcm_b64"])
+        self._mic.put_nowait(pcm)
+        if self._ear is not None:
+            clip = self._ear.feed(pcm, self._last_audio)
+            if clip is not None and self._quick_ready():
+                self._spawn(self._quick(clip, self._ear.last_loud_at, self._ear.onsets))
+
+    # -- commands the Mac runs itself ----------------------------------------------------------------------
+    def _quick_ready(self) -> bool:
+        """Only when nothing else is going on: no question on screen, no action running or queued, no hand on the mouse, no
+        "stop" just said, no typed request. Otherwise the sentence is Gemini's alone, as before."""
+        return bool(self._ear is not None and self.active and self._quick_errors < 2 and getattr(self.orch, "tier0", None) is not None
+                    and not self._asking() and not self._halted and not self.orch.paused and not self._stopped and not self._cut_off
+                    and not self.inflight and self._calls.empty() and self._turn_done is None)
+
+    async def _quick(self, clip: bytes, last_sound: float, mark: int) -> None:
+        """A short sentence has just ended. The Mac's own recogniser reads it, and if the whole of it is one of the quick commands
+        it is queued now, for the same loop and the same gate as a call from Gemini, which is still half a second from answering."""
+        epoch = self._epoch
+        try:
+            heard = await self.daemon.call("speech.transcribe_pcm", timeout=QUICK_READ_S, pcm_b64=base64.b64encode(clip).decode())
+        except Exception:  # noqa: BLE001  an older daemon, or a recogniser that will not load: Gemini does it all, as before
+            self._quick_errors += 1
+            return
+        self._quick_errors = 0
+        self.stats.quick_read += 1
+        said = str((heard or {}).get("text") or "").strip()
+        cmd = None if unfinished(said) else quick_command(self.orch.tier0, said)    # "scroll down to the": more is coming
+        if cmd is not None and cmd.name == "open_app" and self.orch.gate.is_denied_app(cmd.args["app_name"]):
+            cmd = None                                  # the gate would refuse it: let that happen once, on Gemini's call
+        if cmd is None and said and hasattr(self.orch, "note"):
+            self.orch.note("quick", said, why="read on the Mac: not one of its own commands")   # a word count, never the words
+        # the user went on talking: it was a pause in a longer sentence, and that one is Gemini's
+        if cmd is None or epoch != self._epoch or self._ear is None or self._ear.onsets != mark or not self._quick_ready():
+            return
+        now, t = self.clock(), self.task
+        if t is not None and t.utterance and not self._answered and now - self._heard_at <= SENTENCE_GAP_S:
+            if not starts_like(t.utterance, said):      # Gemini's words so far are another sentence, or more of one
+                return
+        else:
+            self._new_task(said)
+            self.task.ctx.utterance = said
+            self._heard_at = self._last_words = now
+            self._unspent = self._quick_words = True
+            self._ui(f"“{said[:60]}”", "", "running")
+        self._quick_n += 1
+        self._calls.put_nowait((QuickCall(f"quick-{self._quick_n}", cmd.name, dict(cmd.args), cmd, last_sound), self.task))
+
+    async def _done_already(self, fc: Any) -> bool:
+        """Gemini asks for what the Mac has just done for the same words: it is told so, with the screen as it is now, and
+        nothing is done twice. A second scroll or a second "next tab" would not be harmless."""
+        now, mine = self.clock(), getattr(self.router, "phonetic", None)
+        while self._quick_done and now - self._quick_done[0][2] > QUICK_KEEP_S:
+            self._quick_done.popleft()
+        done = next((d for d in self._quick_done if same_action(d[0], fc.name, dict(fc.args or {}), mine)), None)
+        if done is None or getattr(fc, "quick", False):
+            return False
+        self._quick_done.remove(done)                   # each thing the Mac did answers one call, never two
+        self._chained = False
+        self.stats.quick_matched += 1
+        await self._send_frame(force=True)
+        await self._respond(fc, {**done[1], **(await self._window()), "note": ALREADY})
+        return True
 
     async def _uplink_loop(self) -> None:
         while True:
@@ -923,7 +1010,9 @@ class LiveSessionManager:
         now = self.clock()
         stale = self._halted and now - self._halted_at < STALE_WORDS_S
         ignored = self.task is not None and bool(self.task.utterance) and not self._answered and now - self._heard_at > SENTENCE_GAP_S
-        if not stale and (self.task is None or ignored or (self._answered and self.task.utterance)):
+        # the Mac heard this sentence first and has begun on it: these are the same words as Gemini heard them, not a new request
+        mine, self._quick_words = self._quick_words and self.task is not None and now - self._heard_at <= SENTENCE_GAP_S, False
+        if not stale and not mine and (self.task is None or ignored or (self._answered and self.task.utterance)):
             first = self.task.utterance if self.task is not None and self._first_half(now) else ""
             self._new_task()
             if first:                               # "Delete" ... "the first email": one request, and the gate reads all of it
@@ -1023,7 +1112,7 @@ class LiveSessionManager:
         failed = self._failed()
         sound = None if (not self.s.voice_replies or (self.s.voice_replies and self._audio_on)) else ("error" if failed else "done")
         if self._did and quiet:
-            sound = "exec"                                      # the tick that stands for the sentence not said
+            sound = "exec" if len(self._did) > self._ticked else None   # the tick that stands for the sentence not said
         if self._did and failed:                                # a failure is never shown as done, whatever was said
             partly = not self._last_error and any(x.endswith(" ok") for x in self._did)     # refused once, something else worked
             self._ui(("Partly refused: " if partly else "Didn't work: ") + asked[:44], (self._last_error or reply)[:400], "error",
@@ -1076,7 +1165,7 @@ class LiveSessionManager:
         return bool(ahead and done not in LOADS and ahead[0].name in FOLLOWS_AT_ONCE and queued[0][1] is task)
 
     async def _respond(self, fc: Any, payload: dict[str, Any]) -> None:
-        if fc.id in self._cancelled:
+        if fc.id in self._cancelled or getattr(fc, "quick", False):     # the Mac's own command: Gemini never asked for it
             return
         if fc.id in self._orphans:                          # its name and outcome only: what it read stays untrusted data
             self._orphans.discard(fc.id)
@@ -1101,8 +1190,9 @@ class LiveSessionManager:
             await self._respond(fc, payload)
 
     async def _run_call(self, fc: Any, task: Any) -> None:
-        if fc.id in self._cancelled:
+        if fc.id in self._cancelled or await self._done_already(fc):
             return
+        quick = getattr(fc, "quick", False)
         if self._halted or self.orch.paused:
             await self._respond(fc, {"ok": False, "error": TOOK_OVER + "; do nothing more until they speak"})
             return
@@ -1144,13 +1234,23 @@ class LiveSessionManager:
                 await self._sleep(self.s.post_action_settle_ms / 1000.0)
                 if task.should_stop():
                     break
-            if not res.ok and fc.id in self._cancelled:
+            if not res.ok and (quick or fc.id in self._cancelled):
                 return                                      # talked over before it started: not a failure of anything
+                                                            # (or the Mac's own try: Gemini's call for these words still comes)
             self._absorb(task)
             self._inherit(self.task)
             line = f"{fc.name}({_brief(fc.args)})"
             self.recent.append(line + ("" if res.ok else " failed"))
-            self._did.append(line + (" ok" if res.ok else f" FAILED: {res.error[:80]}"))
+            if quick:
+                self.stats.quick += 1
+                self.stats.quick_ms = (self.clock() - fc.last_sound) * 1000
+                self._turn_calls += 1
+                self._turn_tools.add(fc.name)
+                self._did.append(f"{line} on the Mac {self.stats.quick_ms:.0f} ms after the last sound, ok")
+                self._ticked = len(self._did)
+                self._ui((task.utterance[:60].rstrip(".") or "Done"), "", "done", earcon="exec")
+            else:
+                self._did.append(line + (" ok" if res.ok else f" FAILED: {res.error[:80]}"))
             if not res.ok:
                 self._last_error, self._failed_tool = res.error, fc.name
             elif res.mutated or fc.name == self._failed_tool:   # it was done after all; a mere look around proves nothing
@@ -1161,12 +1261,17 @@ class LiveSessionManager:
             elif res.refresh:
                 await self._send_frame(force=True)
             res.window = await self._window()
+            if quick:
+                self._quick_done.append((fc.cmd, res.payload(), self.clock()))
+                if self._calls.empty():
+                    await self._arm(False)                  # done: a hand on the mouse now is not taking anything over
             await self._respond(fc, res.payload())
             if res.ok and fc.id in self._cancelled and task.confirmations:
                 await self._send_note(f"[Host note, not the user speaking] The user confirmed, and {fc.name} was done.")
         except Exception as e:  # noqa: BLE001
-            self._last_error = f"{type(e).__name__}: {e}"[:200]
-            await self._respond(fc, {"ok": False, "error": self._last_error})
+            if not quick:
+                self._last_error = f"{type(e).__name__}: {e}"[:200]
+                await self._respond(fc, {"ok": False, "error": self._last_error})
         finally:
             self.inflight -= 1
             self._current = self._exec = None

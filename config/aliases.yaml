@@ -143,6 +143,18 @@ aliases:
     phrases: ["go back"]
     steps: [{driver: hid, op: hotkey, args: {keys: "cmd+["}, reversibility: 1, mutating: true}]
 
+  - id: go_forward
+    phrases: ["go forward"]
+    steps: [{driver: hid, op: hotkey, args: {keys: "cmd+]"}, reversibility: 1, mutating: true}]
+
+  - id: next_tab
+    phrases: ["next tab", "the next tab", "go to the next tab", "switch to the next tab"]
+    steps: [{driver: app, op: switch_tab, args: {name: "", direction: next}, reversibility: 1, mutating: true}]
+
+  - id: previous_tab
+    phrases: ["previous tab", "the previous tab", "go to the previous tab", "switch to the previous tab"]
+    steps: [{driver: app, op: switch_tab, args: {name: "", direction: previous}, reversibility: 1, mutating: true}]
+
   - id: copy
     phrases: ["copy that", "copy this", "copy selection"]
     steps: [{driver: hid, op: hotkey, args: {keys: "cmd+c"}, reversibility: 1, mutating: true}]

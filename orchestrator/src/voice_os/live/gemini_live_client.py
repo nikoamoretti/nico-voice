@@ -127,6 +127,8 @@ class LiveSettings:
     post_action_settle_ms: int = 400
     settle_retry_ms: int = 350                  # one more look when the screen had not changed yet
     chain_settle_ms: int = 120                  # between actions asked for together: the next one is already decided
+    quick_commands: bool = True                 # scroll, next tab, back, open an app: the Mac runs them itself, Gemini is told
+    quick_silence_ms: int = 200                 # this much quiet after a short sentence and the Mac's recogniser reads it
     silence_duration_ms: int = 600              # server VAD: how long a pause ends the user's turn
     start_of_speech_sensitivity: str = "UNSPECIFIED"  # HIGH | LOW | UNSPECIFIED (default works best in real rooms)
     inactivity_close_seconds: float = 90.0      # no microphone audio at all (under the server's 120 s)

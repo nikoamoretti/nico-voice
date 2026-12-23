@@ -587,6 +587,15 @@ final class Daemon {
             if speech == nil { speech = makeSpeech(p) }
             return try await speech!.transcribe(file: path)
 
+        case "speech.transcribe_pcm":   // a short clip of the conversation's own microphone (16 kHz, 16-bit, mono), never written to disk
+            guard let b64 = p.string("pcm_b64"), let data = Data(base64Encoded: b64), data.count >= 2 else { throw RPCError.invalid("pcm_b64 required") }
+            guard data.count <= 16000 * 2 * 6 else { throw RPCError.invalid("at most 6 s") }
+            if speech == nil { speech = makeSpeech(p) }
+            let samples: [Float] = data.withUnsafeBytes { raw in
+                (0..<(data.count / 2)).map { Float(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: $0 * 2, as: Int16.self))) / 32768.0 }
+            }
+            return try await speech!.transcribe(samples: samples)
+
         case "speech.feed_file":     // test hook: play a clip through the live audio path (no microphone)
             guard let path = p.string("path") else { throw RPCError.invalid("path required") }
             guard pathAllowedForRead(path) else { throw RPCError.denied("path is outside allowed_paths or denied") }
