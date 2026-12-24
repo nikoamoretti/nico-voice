@@ -134,6 +134,17 @@ async def test_a_nonsense_key_code_is_refused_not_fatal(daemon):
     assert (await c.call("system.ping"))["pong"] and p.poll() is None
 
 
+async def test_the_status_is_only_what_was_asked_for(daemon):
+    _, _, c = daemon
+    full = await c.call("system.status")
+    assert {"mic", "screen_recording", "screen_locked", "speech_running", "reply_mode"} <= set(full) and len(full) > 20
+    one = await c.call("system.status", only=["screen_locked"])
+    assert one == {"screen_locked": full["screen_locked"]}                   # nothing else was worked out, or sent
+    some = await c.call("system.status", only=["speech_running", "paused", "no_such_field"])
+    assert set(some) == {"speech_running", "paused"}                          # a name it does not know is left out
+    assert set(await c.call("system.status", only="screen_locked")) == set(full)     # not a list: as if not given
+
+
 async def test_a_picture_is_new_or_not_for_the_one_who_asks(daemon):
     _, _, c = daemon
     st = await c.call("system.status")
