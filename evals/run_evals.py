@@ -174,7 +174,7 @@ async def section_ipc(sv: Services) -> None:
 
     lat: list[float] = []
     for _ in range(100):
-        await c.call("world.get_snapshot", include_tree=False)           # warm
+        await c.call("world.get_snapshot")                               # warm
     for _ in range(600):
         t = time.perf_counter(); snap = await c.call("world.get_snapshot"); lat.append((time.perf_counter() - t) * 1000)
     lat.sort()

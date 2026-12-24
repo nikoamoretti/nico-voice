@@ -44,28 +44,44 @@ struct WorldState: Sendable {
     var treeComplete = false    // every control on show was reached before a limit ended the walk
     var treeTs = 0.0
     var updatedMs = 0.0
+    var changes = 1             // counts what may have altered the controls
+    var treeChanges = 0         // `changes` as the walk behind `tree` began; 0 after a walk that failed
+    var treePid: Int32 = 0      // whose controls `tree` holds
+    var walks = 0               // walks begun
+    var treeWalk = 0            // which of them `tree` came from
+    var keepWarm = false        // walk at every change, so that the next command finds the tree read
+    var stale: Bool { treeChanges != changes || treePid != pid }
 }
 
-/// Keeps desktop state warm so `world.get_snapshot` is a lock + dictionary build (well under 5 ms).
+/// Keeps app, window and battery warm so `world.get_snapshot` is a lock + dictionary build (well under 5 ms). The tree of controls
+/// is not: apps send notifications all day (70 to 90 title changes a minute from one browser), so a notification only marks the
+/// tree out of date and the next caller that asks for it walks it.
 @MainActor
 final class WorldStateDaemon {
     let ax: AXTreeBridge
-    private let state = Locked<WorldState>(WorldState())
+    let state = Locked<WorldState>(WorldState())    // internal for the self-test
+    typealias Walk = @Sendable (pid_t) -> (nodes: [AXNode], complete: Bool)
+    private let build: Walk
     private let axQueue = DispatchQueue(label: "voiceos.ax", qos: .userInitiated)
     private var observer: AXObserver?
     private var observedPid: pid_t = 0
     private var pending: DispatchWorkItem?
     private var timer: Timer?
     private var lastPasteboardCount = -1
+    private var primed: Set<pid_t> = []
     var onChange: (@Sendable (_ reason: String) -> Void)?
     var isPaused: @Sendable () -> Bool = { false }
     var isHidden: @Sendable (NSRunningApplication) -> Bool = { _ in false }
 
-    nonisolated init(ax: AXTreeBridge) { self.ax = ax }
+    nonisolated init(ax: AXTreeBridge, build: Walk? = nil) {
+        self.ax = ax
+        self.build = build ?? { ax.buildTree(pid: $0) }
+    }
 
     /// Cheap, thread-safe read used by the RPC layer.
     nonisolated func snapshot(includeTree: Bool, paused: Bool) -> JObj {
         let s = state.value
+        let ours = s.treePid == s.pid                       // another app's controls are never handed out as this one's
         var o: [String: Any] = [
             "seq": s.seq,
             "ts_ms": s.updatedMs,
@@ -77,10 +93,10 @@ final class WorldStateDaemon {
             "ax_trusted": AXTreeBridge.isTrusted(),
             "paused": paused,
             "tree_ts_ms": s.treeTs,
-            "tree_complete": s.treeComplete,
+            "tree_complete": s.treeComplete && (includeTree ? ours : !s.stale),
         ]
-        if includeTree { o["tree"] = s.hidden ? [] : s.tree.map(\.json) }
-        else { o["tree_count"] = s.hidden ? 0 : s.tree.count }
+        if includeTree { o["tree"] = s.hidden || !ours ? [] : s.tree.map(\.json) }
+        else if !s.stale { o["tree_count"] = s.hidden ? 0 : s.tree.count }   // out of date: no count rather than an old one
         return JObj(o)
     }
 
@@ -130,7 +146,12 @@ final class WorldStateDaemon {
         }
         attachObserver(pid: app.processIdentifier)
         refreshWindowOnly()
-        scheduleTreeRebuild(reason: "frontmost")
+        changed("frontmost")
+        // Chromium builds its tree when it is first asked: ask once per process, so that the first command finds it built.
+        if chromium, primed.insert(app.processIdentifier).inserted {
+            let st = state, walk = build
+            axQueue.asyncAfter(deadline: .now() + 0.12) { Self.read(st, walk) }
+        }
     }
 
     /// Only that it changed. What was copied is nobody's business here, and reading a large copy held the main thread up.
@@ -221,43 +242,67 @@ final class WorldStateDaemon {
         observedPid = 0
     }
 
-    private func axNotification(_ name: String) {
+    func axNotification(_ name: String) {
         refreshWindowOnly()
-        scheduleTreeRebuild(reason: name)
+        changed(name)
     }
 
-    /// Debounced (120 ms) rebuild on the AX queue so bursts of notifications cost one tree walk.
-    private func scheduleTreeRebuild(reason: String) {
+    /// A burst of notifications says `world.changed` once, 120 ms after its last one.
+    private func changed(_ reason: String) {
         pending?.cancel()
-        let pid = state.value.pid
-        let bridge = ax
-        let st = state
-        let cb = onChange
+        let st = state, walk = build, cb = onChange
+        st.with { $0.changes += 1 }
         let item = DispatchWorkItem { @Sendable in
-            let read = bridge.buildTree(pid: pid)
-            st.with {
-                if $0.pid == pid { $0.tree = read.nodes; $0.treeComplete = read.complete; $0.treeTs = nowMs(); $0.seq += 1; $0.updatedMs = nowMs() }
-            }
+            st.with { $0.changes += 1 }             // what was read while the app was still settling is read again
+            if st.value.keepWarm { Self.read(st, walk) }
             cb?(reason)
         }
         pending = item
         axQueue.asyncAfter(deadline: .now() + 0.12, execute: item)
     }
 
-    /// Force a synchronous rebuild (used right after an actuation to verify the effect).
-    func rebuildNow() async {
-        let pid = state.value.pid
-        let bridge = ax
-        let read = await withCheckedContinuation { (c: CheckedContinuation<(nodes: [AXNode], complete: Bool), Never>) in
-            axQueue.async { c.resume(returning: bridge.buildTree(pid: pid)) }
+    /// Something of our own acted: a press may change the controls without a word from the app.
+    func touched() {
+        state.with { $0.changes += 1 }
+        if state.value.keepWarm { Task { await readTree() } }
+    }
+
+    /// While this Mac's recogniser hears the room, the first command should not pay for a walk.
+    func keepWarm(_ on: Bool) {
+        state.with { $0.keepWarm = on }
+        if on { Task { await readTree() } }
+    }
+
+    /// Walks the tree if something may have changed it since it was read, or if it is older than `maxAgeMs` (for a caller about
+    /// to act on what it says). Callers who wait together share one walk.
+    func readTree(maxAgeMs: Double? = nil) async {
+        let st = state, walk = build, asked = state.value.walks
+        let good: @Sendable (WorldState) -> Bool = { s in
+            (s.treeWalk > asked && s.treePid == s.pid)          // walked since this caller asked
+                || (!s.stale && maxAgeMs.map { nowMs() - s.treeTs <= $0 } ?? true)
         }
-        state.with {                                    // another app may have come to the front while this one was read
-            if $0.pid == pid { $0.tree = read.nodes; $0.treeComplete = read.complete; $0.treeTs = nowMs(); $0.seq += 1; $0.updatedMs = nowMs() }
+        if good(st.value) { return }
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            axQueue.async {
+                if !good(st.value) { Self.read(st, walk) }
+                c.resume()
+            }
         }
     }
 
-    /// A tree no older than this, for a caller about to act on what it says.
-    func freshen(maxAgeMs: Double) async {
-        if nowMs() - state.value.treeTs > maxAgeMs { await rebuildNow() }
+    /// Only on the AX queue, so walks come one after another.
+    private nonisolated static func read(_ st: Locked<WorldState>, _ walk: Walk) {
+        for _ in 0..<2 {                            // once more if another app came to the front while this one was read
+            let (pid, changes, n) = st.with { s in s.walks += 1; return (s.pid, s.changes, s.walks) }
+            let got = walk(pid)
+            let kept = st.with { s -> Bool in
+                guard s.pid == pid else { return false }
+                s.tree = got.nodes; s.treeComplete = got.complete; s.treePid = pid; s.treeWalk = n
+                s.treeChanges = got.nodes.isEmpty && !got.complete ? 0 : changes      // a failed walk is tried again
+                s.treeTs = nowMs(); s.seq += 1; s.updatedMs = nowMs()
+                return true
+            }
+            if kept { return }
+        }
     }
 }

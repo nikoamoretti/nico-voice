@@ -7,7 +7,7 @@ into a few deterministic calls. The sections on tiers and speed below describe t
 ## Why it is fast
 1. **Abstraction compression**: 15 to 100 GUI clicks become 1 to 4 CLI, API, JXA, LSP, Accessibility (DMI) or extension-free CDP calls.
 2. **Parallel concurrency**: several spoken tasks queue and run in isolated background workers without taking foreground focus.
-3. **Tiered latency**: warm world state (IPC lookup 5 ms or less), Tier-0 aliases and compiled DAGs (under 10 ms), Tier-1 local router (200 ms or less), Tier-2 cloud with 5 to 10 speculative steps (TTFT 750 ms or less). Mutations are verified by OS events (AXObserver, CDP DOM observers, FSEvents, tile hashes), not by screenshots.
+3. **Tiered latency**: warm app and window state (IPC lookup 5 ms or less; the tree of controls is read when asked for), Tier-0 aliases and compiled DAGs (under 10 ms), Tier-1 local router (200 ms or less), Tier-2 cloud with 5 to 10 speculative steps (TTFT 750 ms or less). Mutations are verified by OS events (AXObserver, CDP DOM observers, FSEvents, tile hashes), not by screenshots.
 
 ## Processes and budget (all voice-os processes: 1.5 GB active, 2.0 GB peak)
 | Process | Budget |
@@ -134,6 +134,16 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - The daemon starts one client's requests in the order they were sent (`UnixSocketServer.begin`); answers go out through the outbox.
 - Clicks, typing and hotkeys are judged on controls read at that moment (`world.get_snapshot fresh`), since scrolling sends no
   notification. `ax.perform` with `expect_label` refuses a control whose number has been handed to another one.
+- The tree of controls is walked when a caller asks for it and something may have changed it, not at every notification (25 Dec
+  2026). Before, a Chromium app in front gave 70 to 90 walks a minute with no conversation open: daemon 1.6 to 2.1 s of CPU a
+  minute, and about 96 ms of the front app's per walk. A notification now only marks the tree out of date (`world.changed` comes
+  as before); `get_snapshot` without the tree never walks, and then gives no `tree_count` if the tree is out of date. The mark is
+  made again 120 ms after the last notification, so what was read while an app was settling is read again: keep that. Callers who
+  wait together share one walk, `ax.perform` reads first (element numbers are those of the tree as it is), and with the on-device
+  recogniser listening to the room (`--local-only`) it is walked at every change as before. The price: the first read after a
+  change waits for the walk (tens of ms; a hung front app, up to about 0.5 s). A Chromium process is still walked once when it
+  first comes to the front. `--selftest` counts the walks. `evals/world_idle.py OLD NEW` measures it on the real screen; it has
+  not yet run with an app at work (the screen was locked).
 - The daemon leaves only when no picture is being taken (`Capturing.finish`). Stopped in the middle of one, macOS cannot tell who
   asked and shows the user "allow … to record the screen" (24 Dec 2026).
 - If the daemon goes away the orchestrator says so and exits. File locks are held for one step, never for a whole task.
