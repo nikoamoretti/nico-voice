@@ -407,12 +407,17 @@ class LiveSessionManager:
             await self._send_frame()
 
     async def _settle_frame(self, done: str = "", task: Any = None, ok: bool = False) -> None:
+        before = self.router.seen
+        if await self._settle(done, task, ok) and done == "click_xy" and ok:
+            await self._nothing_moved(task, before)
+
+    async def _settle(self, done: str = "", task: Any = None, ok: bool = False) -> bool:
         """App launches and page loads take a moment: look after a pause, and once more if nothing has moved yet. This picture is
         the answer to a tool call, so the per-minute cap does not apply; an unchanged screen is still not sent.
 
         Unless the next action of the same request is already here ("click this, then that"): then no picture would decide
         anything and the wait is only the screen's reaction. The model sends such calls together or a moment apart, so this is
-        looked at twice, before any picture is taken."""
+        looked at twice, before any picture is taken. False then: the screen was not looked at."""
         sent_before = self.stats.frames_sent
         settle = self.s.post_action_settle_ms / 1000.0
         first = min(self.s.chain_settle_ms / 1000.0, settle)
@@ -420,24 +425,25 @@ class LiveSessionManager:
             await self._sleep(pause)
             if ok and self._next_is_waiting(done, task):
                 self._chained = True
-                return
+                return False
         if await self._send_frame(capped=False):
-            return
+            return True
         if self.stats.frames_sent > sent_before:        # the burst loop already showed the change: no second wait
-            return
+            return True
         await self._sleep(self.s.settle_retry_ms / 1000.0)
         await self._send_frame(capped=False)
-        if done == "click_xy" and ok and self.stats.frames_sent == sent_before:
-            await self._nothing_moved(task)
+        return True
 
-    async def _nothing_moved(self, task: Any) -> None:
-        """A click on a point the model chose, and the screen is as it was: say so in that click's answer, once a request,
-        with the screen as it is. Only on proof (two pictures with nothing different in them), never because a picture is
-        missing: told "nothing changed" after a click that did work, a model clicks Send again."""
-        if not self.s.click_snap or task is None or getattr(task, "told_still", False):
+    async def _nothing_moved(self, task: Any, before: bytes | None) -> None:
+        """A click on a point the model chose, and the window in front is as it was: say so in that click's answer, once a
+        request, with the screen as it is. Only on proof (two pictures with nothing different in the window; the menu bar's
+        clock moves every second), never because a picture is missing: told "nothing changed" after a click that did work, a
+        model clicks Send again."""
+        if not self.s.click_recheck or task is None or getattr(task, "told_still", False):
             return
-        before, now = self.router.seen, await self._picture()
-        if unchanged(pixels(before), pixels(now)):
+        now = self.router.seen if self.router.seen is not before else await self._picture()
+        window = ((await self.router._world(tree=False, fresh=False)).get("window") or {}).get("bounds")
+        if unchanged(pixels(before), pixels(now), self.router.geometry, window):
             task.told_still = True
             self._still = now
 
@@ -459,7 +465,7 @@ class LiveSessionManager:
         self._cm, self.session, self._go_away = cm, session, False
         self.opened_at = self._connected_at = self._last_audio = self._last_words = self.clock()
         self.gate.reset()
-        self.router.snap = self.s.click_snap
+        self.router.snap, self.router.recheck = self.s.click_snap, self.s.click_recheck
         self.stats.connects += 1
 
     @staticmethod

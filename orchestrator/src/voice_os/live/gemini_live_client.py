@@ -128,7 +128,8 @@ class LiveSettings:
     settle_retry_ms: int = 350                  # one more look when the screen had not changed yet
     chain_settle_ms: int = 120                  # between actions asked for together: the next one is already decided
     quick_commands: bool = True                 # scroll, next tab, back, open an app: the Mac runs them itself, Gemini is told
-    click_snap: bool = True                     # a point beside one control is clicked on it; a point clicked before is looked at again
+    click_recheck: bool = True                  # a place clicked before is looked at again before it is clicked again (live/aim.py)
+    click_snap: bool = False                    # a point on nothing beside one control is clicked on that control
     picture_in_answer: bool = False             # experiment: the screen after an action also goes inside that action's answer
     quick_silence_ms: int = 200                 # this much quiet after a short sentence and the Mac's recogniser reads it
     silence_duration_ms: int = 600              # server VAD: how long a pause ends the user's turn

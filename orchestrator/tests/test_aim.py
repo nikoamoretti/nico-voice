@@ -33,8 +33,8 @@ def units(px, py):
 
 class Screen:
     """A display with round buttons on it, one of them blue; `words` are drawn but are no control."""
-    def __init__(self, boxes, lit=0, words=()):
-        self.boxes, self.lit, self.words, self.n = list(boxes), lit, list(words), 0
+    def __init__(self, boxes, lit=0, words=(), clock=None):
+        self.boxes, self.lit, self.words, self.n, self.clock = list(boxes), lit, list(words), 0, clock
 
     def jpeg(self):
         im = Image.new("RGB", (W, H), "#f4f4f6")
@@ -44,13 +44,16 @@ class Screen:
             d.ellipse((x * k, y * k, (x + w) * k, (y + h) * k), fill="#1f6feb" if i == self.lit else "#b9bdc6")
         for x, y in self.words:
             d.text((x * k, y * k), "Report 2026", fill="black")
+        if self.clock is not None:                  # the menu bar's clock, above the window: another second in every picture
+            self.clock += 1
+            d.rectangle((1180, 2, 1180 + 8 * (self.clock % 9 + 1), 18), fill="black")
         b = io.BytesIO()
         im.save(b, "JPEG", quality=80)
         return b.getvalue()
 
     def meta(self, since=None):
         """As the daemon answers: a screen that is as the caller last saw it comes back without its pixels."""
-        h = f"s{self.lit}-{len(self.boxes)}-{len(self.words)}"
+        h = f"s{self.lit}-{len(self.boxes)}-{len(self.words)}-{self.clock}"
         m = {"changed": h != since, "frame_hash": h, "width": W, "height": H, "dirty_tiles": 9 if h != since else 0, "total_tiles": 100,
              "display": {"x": 0, "y": 0, "width": 1440, "height": 900, "scale": 2.0}}
         return {**m, "jpeg_b64": base64.b64encode(self.jpeg()).decode()} if h != since else m
@@ -60,6 +63,10 @@ class Daemon(FakeDaemon):
     def __init__(self, screen, **kw):
         super().__init__(**kw)
         self.screen = screen
+
+    def snap(self):
+        w = super().snap()
+        return {**w, "window": {**w["window"], "bounds": [0, 40, 1440, 860]}}
 
     async def call(self, method, timeout=10.0, **params):
         if method == "screen.capture_frame":
@@ -73,11 +80,11 @@ BOXES = [(200, 300, 44, 44), (600, 300, 44, 44), (1000, 300, 44, 44)]
 
 @pytest.fixture
 def palette(cfg, tmp_path, monkeypatch):
-    async def make(boxes=BOXES, words=(), tree=None, snap=True):
-        screen = Screen(boxes, words=words)
+    async def make(boxes=BOXES, words=(), tree=None, snap=True, recheck=True, clock=None):
+        screen = Screen(boxes, words=words, clock=clock)
         tree = tree if tree is not None else [button(i + 1, *b) for i, b in enumerate(boxes)]
         r = make_rig(cfg, tmp_path, monkeypatch, daemon=Daemon(screen, front="Palette", title="Palette", tree=tree))
-        r.mgr.s.click_snap = snap
+        r.mgr.s.click_snap, r.mgr.s.click_recheck = snap, recheck
         assert await r.mgr.start_session()
         await spin()
         await r.mgr._send_frame(force=True)          # the model has seen the screen
@@ -91,7 +98,11 @@ def clicks(r):
     return [(round(p["x"]), round(p["y"])) for m, p in r.daemon.calls if m == "hid.click"]
 
 
-async def click(r, s, px, py, id):
+async def click(r, s, px, py, id, same=False):
+    """A click the model asks for: for a new request of the user's, unless it belongs to the one before (`same`)."""
+    if not same:
+        s.push(server(turn_complete=True)); await spin(60)
+        s.push(server(input_text="click the blue button")); await spin(60)
     s.push(tool_call("click_xy", units(px, py), id=id))
     await spin(200)
     return s.responses()[-1]
@@ -278,7 +289,7 @@ async def test_a_click_the_screen_did_not_react_to_says_so_with_the_screen_as_it
     answer = await click(r, s, 622, 322, "a")                       # a grey button
     assert clicks(r) == [(622, 322)] and answer.response["ok"]
     assert "did not change" in answer.response["note"] and answer.parts[0].inline_data.mime_type == "image/jpeg"
-    answer = await click(r, s, 1022, 322, "b")                      # its second try, the same request: said once
+    answer = await click(r, s, 1022, 322, "b", same=True)           # its second try, the same request: said once
     assert clicks(r)[-1] == (1022, 322) and "note" not in answer.response and not answer.parts
     await r.mgr.stop_session()
 
@@ -374,12 +385,84 @@ async def test_a_refused_point_is_not_a_finished_request(palette):
 
 
 async def test_switched_off_every_point_is_clicked_as_given(palette):
-    r, s, screen = await palette(snap=False)
+    r, s, screen = await palette(snap=False, recheck=False)
     await click(r, s, 188, 322, "a")
     await click(r, s, 222, 322, "b")
     screen.lit = 2
     await click(r, s, 222, 322, "c")
     assert clicks(r) == [(188, 322), (222, 322), (222, 322)]
+    await r.mgr.stop_session()
+
+
+async def test_the_snap_is_off_unless_asked_for_and_the_second_look_is_on(cfg):
+    """On the real screen the snap fired twice, both times onto a wrong button (24 Dec 2026)."""
+    from voice_os.live.gemini_live_client import LiveSettings
+    from voice_os.live.tools import LiveToolRouter
+    assert LiveSettings().click_snap is False and LiveSettings().click_recheck is True
+    assert LiveToolRouter(None).snap is False and LiveToolRouter(None).recheck is True
+
+
+async def test_without_the_snap_a_near_miss_is_clicked_where_it_was_put_and_old_numbers_are_still_stopped(palette):
+    r, s, screen = await palette(snap=False)
+    await click(r, s, 188, 322, "a")
+    await click(r, s, 222, 322, "b")
+    screen.lit = 2
+    answer = await click(r, s, 222, 322, "c")
+    assert clicks(r) == [(188, 322), (222, 322)] and "NOT clicked" in answer.response["error"]
+    await r.mgr.stop_session()
+
+
+async def test_a_clock_outside_the_window_is_not_a_place_that_changed(palette):
+    """Measured on the real screen: the menu bar's clock was among the places, and the model clicked at its x."""
+    r, s, screen = await palette(clock=0)
+    await click(r, s, 222, 322, "a")
+    screen.lit = 2
+    answer = await click(r, s, 222, 322, "b")
+    assert "NOT clicked" in answer.response["error"]
+    assert "x=7" in answer.response["note"] and "x=9" not in answer.response["note"], answer.response["note"]
+    await r.mgr.stop_session()
+
+
+async def test_with_a_clock_ticking_a_click_that_did_nothing_in_the_window_still_says_so(palette):
+    r, s, screen = await palette(clock=0)
+    answer = await click(r, s, 622, 322, "a")                       # a grey button; the clock moves on, the window does not
+    assert answer.response["ok"] and "did not change" in answer.response["note"] and answer.parts
+    answer = await click(r, s, 622, 322, "b")                       # and the same place again is stopped
+    assert clicks(r) == [(622, 322)] and "changed nothing" in answer.response["error"]
+    await r.mgr.stop_session()
+
+
+def test_places_and_unchanged_look_only_inside_the_window_when_given_one():
+    a, b = pixels(Screen(BOXES, lit=0, clock=0).jpeg()), pixels(Screen(BOXES, lit=2, clock=4).jpeg())
+    window = [0, 40, 1440, 860]
+    assert len(changed_places(a, b)) == 3 and len(changed_places(a, b, G, window)) == 2
+    same = pixels(Screen(BOXES, lit=0, clock=6).jpeg())
+    assert not unchanged(a, same) and unchanged(a, same, G, window)
+    assert unchanged(a, same, G, [0, 40, 1440, 860]) and not unchanged(a, b, G, window)
+
+
+async def test_once_a_request_has_clicked_its_later_points_are_not_questioned(palette):
+    """Seen with the real model: the same call again after a hit, and "click where the screen changed" sent it on through
+    ten buttons. What the click has just changed is not somewhere the user asked to click."""
+    r, s, screen = await palette()
+    await click(r, s, 222, 322, "a")                                # the request's click
+    screen.lit = 2
+    answer = await click(r, s, 222, 322, "b", same=True)            # sent again by itself: as before this code, clicked
+    assert clicks(r) == [(222, 322), (222, 322)] and answer.response["ok"] and not answer.parts
+    await r.mgr.stop_session()
+
+
+async def test_a_request_is_questioned_twice_at_most(palette):
+    r, s, screen = await palette()
+    await click(r, s, 222, 322, "a")
+    await click(r, s, 622, 322, "b")
+    screen.lit = 2
+    one = await click(r, s, 222, 322, "c")                          # changed there: stopped
+    screen.lit = 0
+    two = await click(r, s, 622, 322, "d", same=True)               # as it was before that click: stopped
+    three = await click(r, s, 1022, 322, "e", same=True)
+    assert "NOT clicked" in one.response["error"] and "NOT clicked" in two.response["error"] and three.response["ok"]
+    assert clicks(r)[2:] == [(1022, 322)]
     await r.mgr.stop_session()
 
 

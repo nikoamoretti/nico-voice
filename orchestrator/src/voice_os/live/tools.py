@@ -171,6 +171,14 @@ STILL = ("The screen did not change after this click: it may have hit nothing. T
 STALE = ("NOT clicked: an earlier click went to this same place, and {}. The attached picture is the screen now. "
          "Find what the user asked for in it and call click_xy again now, with its position in this picture.")
 FRESH = "Do not reuse the numbers of an earlier click."
+QUESTIONS = 2       # points of one request the host will question; after that, and after its first click, they are clicked as given
+
+
+def _count(task: Any) -> None:
+    try:
+        task.points_questioned = getattr(task, "points_questioned", 0) + 1
+    except AttributeError:
+        pass
 
 NEEDS_LABELS = {"ax_action", "click_text", "click_xy", "drag_xy", "type_text", "press_hotkey"}
 
@@ -278,7 +286,8 @@ class LiveToolRouter:
     find_app: Any = _find_app
     computer_use: Any = None                    # ComputerUseWorker for run_desktop_task (None: not offered)
     look: Any = None                            # async () -> JPEG of the display now; None: a point is clicked as it was given
-    snap: bool = True
+    recheck: bool = True                        # a place clicked before is looked at again before it is clicked again
+    snap: bool = False                          # a point beside one control is clicked on that control
     clock: Any = time.monotonic
     spots: Spots = field(default_factory=Spots)
     seen: bytes | None = None                   # the last picture the model was sent
@@ -373,14 +382,21 @@ class LiveToolRouter:
                     best = (area, str(el.get("label") or ""))             # a role is not a name: unlabelled stays unlabelled
         return best[1] if best else ""
 
-    async def _aim(self, world: dict[str, Any], px: float, py: float, sid: str) -> tuple[float, float] | ToolResult:
+    async def _aim(self, world: dict[str, Any], px: float, py: float, sid: str, task: Any = None) -> tuple[float, float] | ToolResult:
         """A point the model gave, checked against the screen (`aim.py`): the same point, the control right beside it, or
-        no click at all when it is where an earlier click went and the screen there is not what it was."""
+        no click at all when it is where an earlier click went and the screen there is not what it was.
+
+        Only until a request's first click, and twice a request at most. After a click the model sometimes sends the same
+        call again; told then to "click where the screen changed", it clicked on through ten buttons in one request
+        (24 Dec 2026). What a click has just changed is not somewhere the user asked to click."""
         g, tree, now = self.geometry, world.get("tree", []) or [], self.clock()
-        if not self.snap or self.look is None or g is None:
+        if not (self.snap or self.recheck) or self.look is None or g is None:
             return px, py
-        before = self.spots.at(px, py, now, control_at(tree, px, py))
-        beside = nearest(tree, px, py) if before is None else None
+        window = (world.get("window") or {}).get("bounds")      # only what the app in front shows counts as a change
+        asked = getattr(task, "points_questioned", 0)
+        open_to_question = self.recheck and not getattr(task, "point_clicked", False) and asked < QUESTIONS
+        before = self.spots.at(px, py, now, control_at(tree, px, py)) if open_to_question else None
+        beside = nearest(tree, px, py) if before is None and self.snap else None
         if before is None and beside is None:
             self.spots.add(px, py, self.seen, now)
             return px, py
@@ -395,15 +411,17 @@ class LiveToolRouter:
                 self.spots.forget(before)           # told a moment ago: the same place again is the model's answer
             elif img is not None and moved(patch(was, g, px, py, 10), patch(img, g, px, py, 10)):
                 before.told = now
-                places = [p for p in changed_places(was, img)
+                _count(task)
+                places = [p for p in (changed_places(was, img, g, window) if window else [])
                           if math.hypot(*(a - b for a, b in zip(g.to_points(*p), (px, py)))) > 2 * SAME
                           and math.hypot(*(a - b for a, b in zip(g.to_points(*p), (before.x, before.y)))) > 2 * SAME]
                 return ToolResult(False, picture=True, error=STALE.format("the screen there has changed since"), note=(
                     "The screen changed at: " + ", ".join(f"x={x} y={y}" for x, y in places) + ". " if places else "") + FRESH)
-            elif unchanged(was, img):
+            elif unchanged(was, img, g, window):
                 before.told = now
+                _count(task)
                 return ToolResult(False, picture=True, error=STALE.format("that click changed nothing on the screen"), note=FRESH)
-            beside = nearest(tree, px, py)
+            beside = nearest(tree, px, py) if self.snap else None
         if beside is not None and flat(patch(img, g, px, py, 5)):
             self.notes[sid] = (f"the point was on nothing; clicked the control {beside.by:.0f} points from it"
                                + (f", “{beside.label[:40]}”" if beside.label else ""))
@@ -550,7 +568,7 @@ class LiveToolRouter:
             except (KeyError, TypeError, ValueError):
                 return ToolResult(False, error="x and y must be numbers in 0..1000")
             if name == "click_xy":
-                aimed = await self._aim(world, px, py, sid)
+                aimed = await self._aim(world, px, py, sid, task)
                 if isinstance(aimed, ToolResult):
                     return aimed
                 px, py = aimed
@@ -633,4 +651,9 @@ async def execute_tool(router: LiveToolRouter, task: Any, name: str, args: dict[
     # The page's language is the last thing the model sees before it speaks: a rule in the prompt lost to it one time in three.
     note = f"Answer in the language the user spoke, not the page's. They said: “{task.utterance[:120]}”" if name == "read_page" and task.utterance else ""
     note = note or router.notes.pop(step.id, "")
+    if name == "click_xy" and task is not None:
+        try:
+            task.point_clicked = True               # this request has clicked: its later points are not questioned
+        except AttributeError:
+            pass
     return ToolResult(True, str(out), mutated=name in UI_MUTATING, cap=LONG_OUTPUT.get(name, 600), note=note)

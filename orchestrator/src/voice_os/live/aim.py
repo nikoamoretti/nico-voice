@@ -5,6 +5,7 @@ conversation is within 2 points of its target. After that the model sends the nu
 pictures it has been sent since, and once told that it missed it lands about 30 points beside the target. So:
 
 - `nearest`: a point on nothing, with nothing drawn under it, right beside one control: the click goes onto that control.
+  Off unless `click_snap` is set: on the real screen it fired twice and both times onto a wrong button (24 Dec 2026).
 - `Spots`: a point clicked before (or another point of the same control), where the screen has changed since: not clicked.
   The answer carries the screen as it is now and the places that changed, in the model's own units; it copies numbers far
   better than it reads them off a picture. The same when that earlier click changed nothing anywhere on the screen.
@@ -109,23 +110,34 @@ def nearest(tree: list[dict[str, Any]], px: float, py: float) -> Snap | None:
     return Snap(round(cx, 2), round(cy, 2), str(found[0][1].get("label") or ""), round(math.hypot(cx - px, cy - py), 1))
 
 
-def _cells(before: np.ndarray, after: np.ndarray) -> np.ndarray:
+def _cells(before: np.ndarray, after: np.ndarray, g: Any = None, window: Any = None) -> np.ndarray:
+    """The 16-pixel cells in which two pictures of the display differ; with a window (x, y, width, height in points), only
+    the cells that lie wholly inside it. The menu bar's clock changes every second, and so does a spinner in another app."""
     h, w = before.shape[0] // CELL, before.shape[1] // CELL
     d = np.abs(before[: h * CELL, : w * CELL] - after[: h * CELL, : w * CELL]).max(axis=2)
-    return d.reshape(h, CELL, w, CELL).mean(axis=(1, 3)) > MOVED
+    cells = d.reshape(h, CELL, w, CELL).mean(axis=(1, 3)) > MOVED
+    if window is not None and g is not None and len(window) == 4 and g.width and g.height:
+        sx, sy = before.shape[1] / g.width / CELL, before.shape[0] / g.height / CELL
+        x0, y0 = math.ceil((window[0] - g.x) * sx), math.ceil((window[1] - g.y) * sy)
+        x1, y1 = math.floor((window[0] + window[2] - g.x) * sx), math.floor((window[1] + window[3] - g.y) * sy)
+        inside = np.zeros_like(cells)
+        inside[max(0, y0): max(0, y1), max(0, x0): max(0, x1)] = True
+        cells &= inside
+    return cells
 
 
-def unchanged(before: np.ndarray | None, after: np.ndarray | None) -> bool:
-    """Two pictures of the display with nothing different in them anywhere. Unknown is not unchanged."""
-    return before is not None and after is not None and before.shape == after.shape and not _cells(before, after).any()
+def unchanged(before: np.ndarray | None, after: np.ndarray | None, g: Any = None, window: Any = None) -> bool:
+    """Two pictures with nothing different in them, anywhere or (given one) in the window. Unknown is not unchanged."""
+    return before is not None and after is not None and before.shape == after.shape and not _cells(before, after, g, window).any()
 
 
-def changed_places(before: np.ndarray | None, after: np.ndarray | None, limit: int = 4) -> list[tuple[int, int]]:
-    """Middles of the few small places where two pictures of the display differ, in 0..1000 units. None when the whole
-    screen moved (a page loaded, a window opened): then there is nothing short to say."""
+def changed_places(before: np.ndarray | None, after: np.ndarray | None, g: Any = None, window: Any = None,
+                   limit: int = 4) -> list[tuple[int, int]]:
+    """Middles of the few small places where two pictures of the display differ, in 0..1000 units; given a window, only
+    inside it. None when the whole of it moved (a page loaded): then there is nothing short to say."""
     if before is None or after is None or before.shape != after.shape:
         return []
-    cells = _cells(before, after)
+    cells = _cells(before, after, g, window)
     h, w = cells.shape
     if not cells.any() or cells.mean() > 0.08:
         return []

@@ -7,7 +7,8 @@ only inside the test window this opens; a click aimed anywhere else is recorded 
 `run` says it once ("keep clicking until I say stop"), `each` says "click the blue square" again for every click, `probe` only
 checks that the daemon sees the window (no model). Uses the same balance as the other live evals: do not loop it.
 `--buttons`: a window of real buttons with no words instead of the canvas (click_test_buttons.swift), so the host's checks
-on a clicked point (live/aim.py) have controls to work with; `--nosnap` runs it without them. It needs the Mac to itself:
+on a clicked point (live/aim.py) have controls to work with; `--nosnap` runs it without them, `--snap` adds the move onto
+a nearby control. 24 Dec 2026, 40 s: without, 1 hit and five clicks on its old spot. It needs the Mac to itself:
 it stops at once if another app is in front, and a hand on the mouse cancels what is running.
 
 OpenAI's video (openai.com/index/meet-skydive, "Skydive evaluation video", 60 s each): ChatGPT computer use 12 hits, 4,656 ms a
@@ -82,13 +83,13 @@ async def main():
             return
         if TITLE not in str((w.get("window") or {}).get("title")):
             print("the test window is not in front (someone is using another app): nothing was run"); return
-        r.mgr.s.click_snap = "--nosnap" not in FLAGS
+        r.mgr.s.click_recheck, r.mgr.s.click_snap = "--nosnap" not in FLAGS, "--snap" in FLAGS
         r.told = []                                         # what the host said about a click, beyond "ok"
         plain = r.mgr._respond
 
         async def noted(fc, payload, *more):
             if payload.get("note") or not payload.get("ok"):
-                r.told.append(str(payload.get("error") or payload.get("note"))[:60])
+                r.told.append((str(payload.get("error") or "")[:40], str(payload.get("note") or "")[:110]))
             await plain(fc, payload, *more)
         r.mgr._respond = noted
         r.mgr.s.picture_in_answer = "--picture" in FLAGS
@@ -155,7 +156,7 @@ async def main():
         win = next(e for e in g if e["kind"] == "window")
         if BUTTONS:
             print("blue buttons were at:", [(round(e["at"][0]), round(e["at"][1])) for e in g if e["kind"] == "shown"][:40])
-            print("misses:", [(e["on"], e.get("button")) for e in misses], "| checks", "on" if r.mgr.s.click_snap else "off")
+            print("misses:", [(e["on"], e.get("button")) for e in misses], "| second look", "on" if r.mgr.s.click_recheck else "off", "| snap", "on" if r.mgr.s.click_snap else "off")
             print("told:", r.told[:30])
         else:
             print("squares were at:", [(win["x"] + e["cell"][0] * 40 + 20, win["y"] + e["cell"][1] * 40 + 20) for e in g if e["kind"] == "shown"][:40])

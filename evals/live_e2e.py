@@ -201,11 +201,12 @@ def aim_frame() -> dict:
     im = Image.new("RGB", (1280, 800), "#f4f4f6"); d = ImageDraw.Draw(im)
     f = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 22)
     d.rectangle((0, 0, 1280, 30), fill="#dcdcdf"); d.text((600, 3), "Palette", fill="#333", font=f)
+    d.text((1150, 3), time.strftime("%H:%M:%S"), fill="#333", font=f)       # as on the real screen: a clock that is not the app's
     for i, (x, y, w, h) in enumerate(AIM_BOXES):
         d.ellipse((x, y, x + w, y + h), fill="#1f6feb" if i == aim_lit() else "#b9bdc6")
         d.ellipse((x + 16, y + 16, x + w - 16, y + h - 16), fill="white")
     b = io.BytesIO(); im.save(b, "JPEG", quality=80)
-    return {**synthetic_frame(), "frame_hash": f"aim{AIM['n']}", "jpeg_b64": base64.b64encode(b.getvalue()).decode()}
+    return {**synthetic_frame(), "frame_hash": f"aim{AIM['n']}-{int(time.time())}", "jpeg_b64": base64.b64encode(b.getvalue()).decode()}
 
 
 def aim_click(kw: dict) -> None:
@@ -255,7 +256,8 @@ class Rig:
                 seen[0] = f["frame_hash"]
                 return f
             if method == "world.get_snapshot":
-                return {"seq": 1, "frontmost": {"name": SCENE["front"], "pid": 1}, "window": {"title": SCENE["title"]}, "paused": False,
+                return {"seq": 1, "frontmost": {"name": SCENE["front"], "pid": 1}, "paused": False,
+                        "window": {"title": SCENE["title"], **({"bounds": [0, 30, 1280, 770]} if AIM else {})},
                         "battery": {"percent": 90, "on_ac": True, "bypass_local_gpu": False}, "tree": SCENE["tree"]}
             if method == "app.open" and CHROME: SCENE.update(browser_scene(kw["name"]))
             if method == "jxa.run" and "tabs" in kw["script"]:          # a pretend Chrome: list, or close by id
@@ -565,11 +567,12 @@ async def clicks(r: Rig):
 
 
 async def aim(r: Rig):
-    """Clicking a control that shows no words, twelve times, the blue one moving after each hit. `--nosnap`: as Gemini aims."""
+    """Clicking a control that shows no words, twelve times, the blue one moving after each hit. `--nosnap`: as Gemini aims,
+    without the host's second look; `--snap`: with the move onto a nearby control as well."""
     AIM.update(n=0, log=[], asked=[]); SCENE.clear()
     SCENE.update(front="Palette", title="Palette", tree=[{"id": f"e{i + 1}", "role": "AXButton", "label": AIM_NAMES[i], "enabled": True, "focused": False,
                                                            "frame": list(b)} for i, b in enumerate(AIM_BOXES)])
-    r.o.live.s.click_snap = "--nosnap" not in sys.argv
+    r.o.live.s.click_recheck, r.o.live.s.click_snap = "--nosnap" not in sys.argv, "--snap" in sys.argv
     to_step = r.o.live.router.to_step
 
     async def asked(name, a, *more, **kw):
@@ -603,7 +606,7 @@ async def aim(r: Rig):
         pts = [(n, round(float(a["x"]) * 1.279), round(float(a["y"]) * 0.799)) if n == "click_xy" and "x" in a and "y" in a else (n, a.get("text")) for n, a, _ in calls]
         print(f"{'ok  ' if ok else 'MISS'} {kind:<8} blue at ({x + w // 2},{y + h // 2})  asked {pts}  clicked {[(c[0], c[1], c[3]) for c in clicks]}")
     print(f"first click on the blue button: {good['apart']} of {of['apart']} standing apart, {good['toolbar']} of {of['toolbar']} in the toolbar"
-          f"  (snap {'on' if r.o.live.s.click_snap else 'off'}; pictures sent again after an answer: {AIM.get('resent', '-')})")
+          f"  (second look {'on' if r.o.live.s.click_recheck else 'off'}, snap {'on' if r.o.live.s.click_snap else 'off'}; pictures sent again after an answer: {AIM.get('resent', '-')})")
 
 
 TOUR_LINES = ["Go on Le Monde and tell me the news", "Go on my X.com tabs", "Go on the other one", "Go on the one on the right",

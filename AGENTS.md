@@ -229,38 +229,41 @@ called `run_desktop_task` (0 times in activity.log to 23 Dec): the conversation'
 ## Clicking on a point (`live/aim.py`, 24 Dec 2026)
 gemini-4-live's first point in a conversation is exact. After that it sends an earlier click's numbers again, whatever it has
 been shown since: on a pretend palette of 19 buttons with no words, the blue one moving after each hit (`evals/live_e2e.py aim`,
-"Click the blue button" twelve times), 1 of 12, the other eleven on the first button's spot. Sending the picture again after
-every answer (`--resend`) changed nothing, so it is not when the picture arrives. The host checks every click_xy point:
+"Click the blue button" twelve times), 1 of 12, the other eleven on the first button's spot; on the real screen with real
+buttons (`evals/click_test.py each 40 --buttons --nosnap`) 1 hit, then five clicks on that spot. Sending the picture again
+after every answer (`--resend`) changed nothing, so it is not when the picture arrives. The host looks again (`click_recheck`):
 - The same place again (within 8 points, or on the same control) where the screen has changed since that click: not clicked.
   The answer carries the screen as it is now and the few small places that changed, in the model's 0..1000. It copies numbers
-  far better than it reads a picture: 17 of 18 such answers were followed by another click in the same request, and the ones
-  aimed at the new place were within 20 points of its middle. It cannot tell an old number from a right one: twice a correct
-  click was stopped once, on a button that had turned blue since a wrong click on it (the model sent it again and it went).
-- The same place again where that earlier click changed nothing anywhere on the screen: not clicked, same answer.
-- Told once: the same place again within 20 s is the model's answer and is clicked (a switch pressed twice costs one round trip).
-- A click after which the screen is exactly as it was says so in its own answer, with the picture, once a request. Only on
-  proof (two readable pictures, no 16-pixel cell different), never because a picture is missing: told "nothing changed" after a
-  click that worked, a model clicks Send again.
-- The snap: a point on no control, with nothing drawn under it, one enabled control within 24 points and the next one at least
-  10 further away: the click goes onto that control (its middle up to 64 points, else its nearest point), the gate is given
-  that control's name and the answer says so. Two toolbar buttons 8 points apart, or words under the point: clicked as given.
-  "Nothing drawn" is judged by brightness: a saturated edge 10 points away bleeds 30 levels into a JPEG's blue.
-- Measured with the real model: first click on the blue button 11 of 12 and 9 of 12, the click of the request ending on it 11
-  and 12 of 12. Earlier versions the same day: 7 and 4 of 12 (a place was forgotten once the model had been told, and a wrong
-  first click was not followed by anything). The snap itself never fired in those runs: told where the screen changed, the
-  model's second point was on the button each time. It is tested without the model (`tests/test_aim.py`).
+  far better than it reads a picture: nearly every such answer was followed by another click in the same request, and the
+  ones aimed at the new place were within 20 points of its middle.
+- Only places inside the front window count. On the real screen the menu bar's clock changes every second, was among the
+  places, and the model clicked at the clock's x with the button's y, six times, outside the window.
+- The same place again where that earlier click changed nothing in the window, and nothing has since: not clicked, same answer.
+- Told once: the same place again within 20 s is the model's answer and is clicked (a switch pressed twice costs a round trip).
+- A click after which the window is exactly as it was says so in its own answer, with the picture, once a request. Only on
+  proof (two readable pictures, no 16-pixel cell of the window different), never because a picture is missing: told "nothing
+  changed" after a click that worked, a model clicks Send again.
+- A request's points are questioned only until its first click, and twice at most. After a hit the model sometimes sends the
+  same call again; told then to click where the screen changed, it clicked on through ten buttons in one request. What a
+  click has just changed is not somewhere the user asked to click.
+- It cannot tell an old number from a right one: a correct click on a place that changed since an earlier click there is
+  stopped once too (the model sends it again and it goes).
+- Measured with the real model on the pretend palette, four runs as the code grew: first click on the blue button 11, 9, 11
+  and 6 of 12; the request ending on it 11, 12, 12 and 9 of 12. What is left is a wrong point never clicked before (nothing
+  tells the host it is wrong) and requests where the model does nothing.
+- The snap (`click_snap`, off): a point on no control, nothing drawn under it, one enabled control within 24 points and the
+  next at least 10 further: the click goes onto that control, and the gate is given its name. It never fired on the pretend
+  palette and fired twice on the real screen, both times onto a wrong button: the model's point was not a near miss of its
+  target, it was nowhere. Leave it off until a run shows it landing right. "Nothing drawn" is judged by brightness: a
+  saturated edge 10 points away bleeds 30 levels into a JPEG's blue.
 - A look is 115 ms on this Mac (capture) plus 7 ms (reading it), taken only on those paths.
-- Not covered: a wrong point that was never clicked before and whose click does change something.
-- The same test with real clicks on the real screen: `evals/click_test.py each 40 --buttons` (`--nosnap` without the checks),
-  a window of real buttons (`click_test_buttons.swift`, compiled when run). Checked without the model: the Mac sees its 19
-  buttons exactly where they are, a real click on the blue one is a hit and on a grey one a miss. With the model it needs the
-  Mac to itself for a minute: two runs on 24 Dec measured nothing, the first because Nico was typing in another app and the
-  window was not in front (it now stops at once then), the second because his hand on the mouse cancelled it, as it should.
-  In both, Gemini's first point was 2 points from the blue button's middle.
-- `click_snap: false` turns all of it off. Do not make the host choose a point by itself from the places that changed.
-- A screen that keeps moving (a spinner, a video) is never "unchanged": the last two checks then do nothing, and
+- `evals/click_test.py each 40 --buttons` is the real screen: a window of real buttons (`click_test_buttons.swift`), real
+  clicks let through only inside it. It needs the Mac to itself: it stops at once if another app is in front, and a hand on
+  the mouse cancels what runs. With the checks, before the clock was kept out: 2 hits in 40 s, then the clicks at the clock's x.
+- `click_recheck: false` turns the second look off. Do not make the host choose a point by itself from the places that changed.
+- A screen that keeps moving (a spinner, a video) is never "unchanged" for the daemon:
   `test_a_still_screen_is_still_at_the_size_the_conversation_uses` and skydive_e2e's "an unchanged screen is not sent again"
-  fail, with or without this code (seen 24 Dec with an app animating on screen).
+  then fail, with or without this code (seen 24 Dec with an app animating on screen).
 
 ## Layout
 `macos-daemon/` Swift 6 package. `orchestrator/` Python 3.12 (uv). `config/` YAML. `scripts/` bootstrap, cert, build, run. `evals/` tasks, injections, runner.
