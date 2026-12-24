@@ -256,11 +256,17 @@ after every answer (`--resend`) changed nothing, so it is not when the picture a
   palette and fired twice on the real screen, both times onto a wrong button: the model's point was not a near miss of its
   target, it was nowhere. Leave it off until a run shows it landing right. "Nothing drawn" is judged by brightness: a
   saturated edge 10 points away bleeds 30 levels into a JPEG's blue.
-- A look is 115 ms on this Mac (capture) plus 7 ms (reading it), taken only on those paths.
+- A look is 115 ms on this Mac (capture) plus 7 ms (reading it): one before each click on a point, one after it.
 - `evals/click_test.py each 40 --buttons` is the real screen: a window of real buttons (`click_test_buttons.swift`), real
   clicks let through only inside it. It needs the Mac to itself: it stops at once if another app is in front, and a hand on
   the mouse cancels what runs. With the checks, before the clock was kept out: 2 hits in 40 s, then the clicks at the clock's x.
-  The corrected code has not had a real-click run yet (the Mac was in use, then locked): run this once before relying on it.
+  With the clock kept out and the snap off: 4 hits and 4 misses in 40 s (a wrong neighbour three times, nothing once), no
+  click outside the window, and the second look never had to act: no point was sent twice in that run, so those four hits
+  are the model's own. One run each; without the second look it was 1 hit.
+- The host's own looks are taken without the mouse pointer (`shows_cursor: false`), one before every click on a point. With
+  the pointer in them, that run found no click to have "changed nothing", four misses included: after a click the pointer
+  rests on the very place that is compared. Tested on drawn screens only; three real clicks to check it on the real screen
+  were cancelled by Nico's hand on the mouse. The pictures sent to the model still show the pointer.
 - `click_recheck: false` turns the second look off. Do not make the host choose a point by itself from the places that changed.
 - A screen that keeps moving (a spinner, a video) is never "unchanged" for the daemon:
   `test_a_still_screen_is_still_at_the_size_the_conversation_uses` and skydive_e2e's "an unchanged screen is not sent again"

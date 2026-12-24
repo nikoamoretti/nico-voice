@@ -285,12 +285,12 @@ class LiveToolRouter:
     sleep: Any = asyncio.sleep
     find_app: Any = _find_app
     computer_use: Any = None                    # ComputerUseWorker for run_desktop_task (None: not offered)
-    look: Any = None                            # async () -> JPEG of the display now; None: a point is clicked as it was given
+    look: Any = None                            # async () -> JPEG of the display now, no pointer in it; None: a point is clicked as given
     recheck: bool = True                        # a place clicked before is looked at again before it is clicked again
     snap: bool = False                          # a point beside one control is clicked on that control
     clock: Any = time.monotonic
     spots: Spots = field(default_factory=Spots)
-    seen: bytes | None = None                   # the last picture the model was sent
+    clicked_from: bytes | None = None           # the screen, without the pointer, just before the last click on a point
     notes: dict[str, str] = field(default_factory=dict)
 
     def set_geometry(self, g: DisplayGeometry | None) -> None:
@@ -397,13 +397,16 @@ class LiveToolRouter:
         open_to_question = self.recheck and not getattr(task, "point_clicked", False) and asked < QUESTIONS
         before = self.spots.at(px, py, now, control_at(tree, px, py)) if open_to_question else None
         beside = nearest(tree, px, py) if before is None and self.snap else None
-        if before is None and beside is None:
-            self.spots.add(px, py, self.seen, now)
-            return px, py
         try:
+            # One look per click on a point, taken without the mouse pointer: after a click the pointer sits on the very
+            # place that is compared (seen on the real screen: no click was ever found to have "changed nothing").
             jpeg = await self.look()
         except Exception:  # noqa: BLE001  no picture: the point stands
             jpeg = None
+        self.clicked_from = jpeg
+        if before is None and beside is None:
+            self.spots.add(px, py, jpeg, now)
+            return px, py
         img = pixels(jpeg)
         if before is not None:
             was = pixels(before.seen)
@@ -426,7 +429,7 @@ class LiveToolRouter:
             self.notes[sid] = (f"the point was on nothing; clicked the control {beside.by:.0f} points from it"
                                + (f", “{beside.label[:40]}”" if beside.label else ""))
             px, py = beside.x, beside.y
-        self.spots.add(px, py, jpeg or self.seen, now)
+        self.spots.add(px, py, jpeg, now)
         return px, py
 
     @staticmethod

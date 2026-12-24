@@ -390,8 +390,7 @@ class LiveSessionManager:
                     self.router.set_geometry(DisplayGeometry.from_frame_meta(meta))
                 if self.task is not None:
                     self.task.ctx.mark_tainted("", "screen_frame")
-                self.router.seen = base64.b64decode(meta["jpeg_b64"])
-                await session.send_realtime_input(video=types.Blob(data=self.router.seen, mime_type="image/jpeg"))
+                await session.send_realtime_input(video=types.Blob(data=base64.b64decode(meta["jpeg_b64"]), mime_type="image/jpeg"))
                 self.stats.frames_sent += 1
                 self._last_frame_sent_at = now = self.clock()
                 self._frame_times.append(now)
@@ -407,7 +406,7 @@ class LiveSessionManager:
             await self._send_frame()
 
     async def _settle_frame(self, done: str = "", task: Any = None, ok: bool = False) -> None:
-        before = self.router.seen
+        before, self.router.clicked_from = self.router.clicked_from, None
         if await self._settle(done, task, ok) and done == "click_xy" and ok:
             await self._nothing_moved(task, before)
 
@@ -441,7 +440,7 @@ class LiveSessionManager:
         model clicks Send again."""
         if not self.s.click_recheck or task is None or getattr(task, "told_still", False):
             return
-        now = self.router.seen if self.router.seen is not before else await self._picture()
+        now = await self._picture() if before else None
         window = ((await self.router._world(tree=False, fresh=False)).get("window") or {}).get("bounds")
         if unchanged(pixels(before), pixels(now), self.router.geometry, window):
             task.told_still = True
@@ -572,7 +571,7 @@ class LiveSessionManager:
         # everything the next session could touch is reset here, before the first await
         self.gate.reset()
         self.router.spots.clear()
-        self.router.seen = None
+        self.router.clicked_from = None
         self.router.notes.clear()
         self.task, self.interaction, self._halted, self._finish_due = None, "idle", False, False
         self._words_closed, self._ledger, self._unsent, self._unsent_note = False, None, [], False
@@ -1194,10 +1193,11 @@ class LiveSessionManager:
         return bool(ahead and done not in LOADS and ahead[0].name in FOLLOWS_AT_ONCE and queued[0][1] is task)
 
     async def _picture(self) -> bytes | None:
-        """The screen as it is now: to go inside an action's answer, or for the host to check a point against (`aim.py`)."""
+        """The screen as it is now, without the mouse pointer: to go inside an action's answer, or for the host to check a
+        point against (`aim.py`). The pointer rests where the last click went, which is the place being compared."""
         try:
             meta = await self.daemon.call("screen.capture_frame", max_width=self.s.frame_max_width, quality=self.s.jpeg_quality,
-                                          only_if_changed=False, min_dirty_tiles=1, timeout=8)
+                                          only_if_changed=False, min_dirty_tiles=1, shows_cursor=False, timeout=8)
             if "display" in meta:
                 self.router.set_geometry(DisplayGeometry.from_frame_meta(meta))
             return base64.b64decode(meta["jpeg_b64"]) if meta.get("jpeg_b64") else None
@@ -1310,7 +1310,6 @@ class LiveSessionManager:
             if still and res.ok and fc.name == "click_xy":
                 res.note = (res.note + ". " if res.note else "") + STILL
             seen = still or (await self._picture() if (res.picture or self.s.picture_in_answer and res.mutated) and not quick else None)
-            self.router.seen = seen or self.router.seen     # the model's newest picture, for the next point it gives
             await self._respond(fc, res.payload(), seen)
             if res.ok and fc.id in self._cancelled and task.confirmations:
                 await self._send_note(f"[Host note, not the user speaking] The user confirmed, and {fc.name} was done.")

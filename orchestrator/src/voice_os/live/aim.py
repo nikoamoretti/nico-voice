@@ -169,7 +169,7 @@ def changed_places(before: np.ndarray | None, after: np.ndarray | None, g: Any =
 class Spot:
     x: float
     y: float
-    seen: bytes | None      # the picture the model had when it clicked there
+    seen: bytes | None      # the screen just before that click, taken without the mouse pointer
     at: float
     told: float | None = None       # when the model was last told that this place is not what it was
 

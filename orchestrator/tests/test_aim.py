@@ -234,9 +234,11 @@ async def test_a_click_on_a_button_or_far_from_any_is_left_where_it_was_put(pale
     await click(r, s, 210, 310, "a")
     await click(r, s, 400, 600, "b")
     assert clicks(r) == [(210, 310), (400, 600)]
-    order = [m if m == "hid.click" else "look" for m, p in r.daemon.calls
+    looks = [p for m, p in r.daemon.calls if m == "screen.capture_frame" and "since_hash" not in p]
+    assert looks and all(p.get("shows_cursor") is False for p in looks)     # its own looks never have the pointer in them:
+    order = [m if m == "hid.click" else "look" for m, p in r.daemon.calls   # it rests on the place that is compared
              if m == "hid.click" or m == "screen.capture_frame" and "since_hash" not in p]
-    assert order[0] == "hid.click"                                  # no picture was taken to decide it, only to see what it did
+    assert order[:2] == ["look", "hid.click"]                       # one look before a click on a point, to know it by later
     await r.mgr.stop_session()
 
 
@@ -479,4 +481,4 @@ async def test_a_new_conversation_knows_nothing_of_the_last_ones_clicks(palette)
     r, s, screen = await palette()
     await click(r, s, 222, 322, "a")
     await r.mgr.stop_session()
-    assert not r.mgr.router.spots.all and r.mgr.router.seen is None
+    assert not r.mgr.router.spots.all and r.mgr.router.clicked_from is None
