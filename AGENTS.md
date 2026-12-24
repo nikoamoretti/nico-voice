@@ -20,6 +20,10 @@ Skydive runs only the daemon and the orchestrator: about 100 to 120 MB resident 
 
 ## Tiers
 - **Tier 0**: `config/aliases.yaml`, trie plus fuzzy match, compiled DAGs.
+  App names are cleaned and sound-encoded once, when the index is built (`PhoneticAppIndex._form`, keyed by the string, so never
+  out of date): do not call `_clean` or `phrase_codes` per name per request. Same answers, 5 to 11 times faster (24 Dec 2026,
+  `evals/app_match_bench.py`, load 17, 288 apps): "open safary" 6.1 to 1.2 ms, "open" plus 100 words 52 to 4.9 ms; index build
+  0.4 to 4.9 ms. Still over 10 ms at 1,500 apps for a long sentence (13 ms at 30 words, 26 at 100). An exact name never scanned.
 - **Tier 1**: local router, `json_schema` constrained decoding, calibrated confidence. Escalate to Tier 2 if confidence < 0.92 or the JSON fails validation.
 - **Tier 2**: cloud (Anthropic `claude-sonnet-5-5`, or OpenAI-compatible endpoint). Emits 5 to 10 steps with preconditions.
 - **Tier 3**: escalation to `claude-opus-5-5` when Tier 2 fails or a precondition breaks.

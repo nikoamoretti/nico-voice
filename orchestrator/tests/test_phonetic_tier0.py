@@ -1,8 +1,11 @@
+import random
 import socket
 import time
 
 import pytest
+from rapidfuzz import fuzz
 
+from voice_os.brain import phonetic as P
 from voice_os.brain.phonetic import PhoneticAppIndex, installed_apps, phonetic_score
 from voice_os.brain.tier0_aliases import Tier0
 from voice_os.config import load_config
@@ -79,3 +82,74 @@ def test_phonetic_score_is_symmetric_enough_and_bounded():
 def test_installed_app_scan_finds_real_apps():
     apps = installed_apps()
     assert any(a in apps for a in ("Safari", "Finder"))
+
+
+# The names are worked out once, when the index is built: the answers must be what working them out on every call gave.
+def test_app_names_are_not_cleaned_and_encoded_again_on_every_request(monkeypatch):
+    idx = PhoneticAppIndex([f"{a} {n}" for a in APPS for n in ("Alpha", "Beta", "Gamma")])
+    calls = []
+    real = P._clean
+    monkeypatch.setattr(P, "_clean", lambda s: calls.append(s) or real(s))
+    for ask in (idx.resolve, idx.suggest):
+        calls.clear()
+        ask("safary browser thing")
+        assert len(calls) <= 3, f"{len(calls)} cleanings for one request over {len(idx.variants)} names"
+
+
+def _plain_score(spoken, target):
+    """The score worked out from the two strings alone, nothing kept."""
+    sa, sb = P.phrase_codes(spoken)
+    ta, tb = P.phrase_codes(target)
+    if not (sa and ta):
+        return 0.0
+    code = max(fuzz.ratio(x, y) for x in {sa, sb} for y in {ta, tb}) / 100.0
+    if sa[0] != ta[0] and sb[0] != tb[0] and sa[0] != tb[0] and sb[0] != ta[0]:
+        code *= 0.6
+    score = 0.75 * code + 0.25 * (fuzz.ratio(P._clean(spoken), P._clean(target)) / 100.0)
+    for x in {sa, sb}:
+        for y in {ta, tb}:
+            if len(P._clean(spoken).replace(' ', '')) >= 4 and len(x) >= 2 and len(y) == len(x) + 1 and x[0] == y[0] and P._is_subseq(x, y):
+                score = max(score, 0.74)
+    return score
+
+
+def _plain_best(idx, spoken, skip_parts):
+    s = " ".join(t for t in P._clean(spoken).split() if t not in P._STOP)
+    said, best = s.split(), {}
+    for text, app in idx.variants:
+        if skip_parts and text != P._clean(app) and text in said and len(said) > 1:
+            continue
+        sc = _plain_score(s, text)
+        if not skip_parts and set(said) & set(text.split()):
+            sc = max(sc, 0.7)
+        if sc > best.get(app, 0.0):
+            best[app] = sc
+    return s, best
+
+
+def test_scores_are_the_same_as_working_every_name_out_afresh():
+    r = random.Random(3)
+    words = "Safari Chrome Café Zoë Studio Code Pro 2 3D X OmniPlan iTerm Note Mail Photo Desk Ürün Kit".split()
+    apps = APPS + ["", "X", "7", "OmniPlan 3", "Café Zoë", "ÉcranNoir", "Safari"] + [" ".join(r.sample(words, r.randint(1, 3))) for _ in range(40)]
+    idx = PhoneticAppIndex(apps, {"crumb": "Google Chrome"}, {"browser": "Safari"})
+    idx.apps.append("Added Later")
+    idx.variants.append(("added later", "Added Later"))             # added after building: still scored
+    asked = ["", "a", "7", "the app", "added layter", "browzer", "kafe zoe"]
+    for _ in range(300):
+        s = list(" ".join(r.choice(apps + words) for _ in range(r.choice((1, 1, 2, 30)))))
+        for _ in range(r.randint(0, 3)):
+            if s:
+                s[r.randrange(len(s))] = r.choice("aeiouckmnrstéh ")
+        asked.append("".join(s))
+    for q in asked:
+        s, best = _plain_best(idx, q, skip_parts=False)
+        ranked = [a for a, sc in sorted(best.items(), key=lambda kv: (-kv[1], len(kv[0]))) if sc >= 0.58]
+        assert idx.suggest(q) == (ranked[:5] if s else []), q
+        s, best = _plain_best(idx, q, skip_parts=True)
+        hit = idx.resolve(q)
+        if hit is None or hit.how == "phonetic":
+            top = sorted(best.items(), key=lambda kv: kv[1], reverse=True)
+            second = top[1][1] if len(top) > 1 else 0.0
+            sure = len(s.replace(" ", "")) >= 2 and top and top[0][1] >= idx.THRESHOLD and top[0][1] - second >= idx.MARGIN
+            assert (hit and (hit.app, hit.score, hit.runner_up)) == ((top[0][0], top[0][1], second) if sure else None), q
+    assert idx.resolve("added layter").app == "Added Later"
