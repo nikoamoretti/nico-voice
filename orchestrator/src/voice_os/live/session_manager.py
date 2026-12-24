@@ -28,7 +28,7 @@ from google.genai import types
 from ..brain.tier0_aliases import normalize
 from .coord_mapper import DisplayGeometry
 from .frames import FrameGate
-from .gemini_live_client import GeminiLiveClient, LiveSettings
+from .gemini_live_client import GeminiLiveClient, LiveSettings, ping_behind
 from .quick import ALREADY, QuickCommand, ShortUtterance, quick_command, same_action, starts_like
 from .aim import pixels, unchanged
 from .tools import STILL, LiveToolRouter, execute_tool
@@ -37,6 +37,7 @@ TOOK_OVER = "cancelled: user took control of the mouse"
 TAKEOVER_NOTE = ("[Host note, not the user speaking] The user took control of the mouse, so your pending actions were cancelled. "
                  "Do nothing more until they ask.")
 MIC_QUEUE = 25                          # 40 ms chunks: one second at most
+FRAME_ACK_S = 10.0                      # a frame whose pong is not back by then is not waited for any longer
 QUICK_DROP_S, QUICK_DROPS = 5.0, 5      # a connection that keeps dying at once is given up on
 BACKOFF = (0.25, 0.5, 0.9)
 STALE_WORDS_S = 1.5                     # after a takeover, words this soon are the end of the sentence already acted on
@@ -173,6 +174,7 @@ class LiveStats:
     frames_sent: int = 0
     frames_suppressed: int = 0
     frames_rate_limited: int = 0        # automatic frames held back by the per-minute cap
+    frames_held: int = 0                # automatic frames not taken while the one before was still on its way
     audio_chunks: int = 0               # microphone chunks sent
     audio_dropped: int = 0              # stale microphone chunks thrown away
     audio_played: int = 0
@@ -216,6 +218,7 @@ class LiveSessionManager:
         self._burst_until = 0.0                 # clock time until which the video loop polls at the burst rate
         self._frame_times: deque[float] = deque()  # when each frame of the last 60 s was sent
         self._last_frame_sent_at = 0.0
+        self._frame_ack: tuple[Any, asyncio.Future[Any], float] | None = None    # the last frame: its socket, pong, and when
         self.interaction = "idle"               # "busy" from the model's IN_PROGRESS until it says IDLE
         self.task: Any = None                   # the user's current request: what the gate judges actions against
         self.inflight = 0
@@ -405,6 +408,9 @@ class LiveSessionManager:
             if capped and not force and len(self._frame_times) >= self.s.video_max_frames_per_minute:
                 self.stats.frames_rate_limited += 1          # the cap: not even a capture is asked for
                 return False
+            if capped and not force and self._frame_on_its_way(session):
+                self.stats.frames_held += 1     # not even a capture: the newest screen is taken once the line is free
+                return False
             try:
                 meta = await self.daemon.call("screen.capture_frame", max_width=self.s.frame_max_width, quality=self.s.jpeg_quality,
                                               only_if_changed=not force, min_dirty_tiles=1, timeout=8,
@@ -425,12 +431,22 @@ class LiveSessionManager:
                 self.stats.frames_sent += 1
                 self._last_frame_sent_at = now = self.clock()
                 self._frame_times.append(now)
+                pong = await ping_behind(session)
+                self._frame_ack = (session, pong, now) if pong is not None else None
                 return True
             except Exception as e:  # noqa: BLE001  e.g. Screen Recording not granted: carry on with voice only
                 if not self._capture_failed:
                     self._capture_failed = True
                     self._ui("No screenshot", str(e)[:100], "error")
                 return False
+
+    def _frame_on_its_way(self, session: Any) -> bool:
+        """Video and voice share one socket, and a send returns once the bytes are buffered: on a slow uplink pictures piled up
+        in front of the voice. So the next automatic frame waits until the other end has read the last one."""
+        if self._frame_ack is None:
+            return False
+        sent_on, pong, at = self._frame_ack
+        return sent_on is session and not pong.done() and self.clock() - at < FRAME_ACK_S
 
     async def _with_numbers(self, jpeg: bytes) -> bytes:
         """The picture with a number beside each control of the window in front, for the answer to click_control."""

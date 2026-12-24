@@ -13,6 +13,7 @@ Rules enforced here, because the API rejects or breaks on the alternatives:
 """
 from __future__ import annotations
 
+import asyncio
 import os
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
@@ -116,6 +117,20 @@ def dial_both_routes() -> None:
         return dial(*a, **kw)
     both.both_routes = True  # type: ignore[attr-defined]
     live.ws_connect = both  # type: ignore[assignment]
+
+
+async def ping_behind(session: Any) -> "asyncio.Future[Any] | None":
+    """A ping sent right behind a video frame: its pong says the other end has read the frame. The socket is private to
+    google-genai; without it (a stand-in in a test, another SDK) the answer is None and no frame is ever held back."""
+    ping = getattr(getattr(session, "_ws", None), "ping", None)
+    if ping is None:
+        return None
+    try:
+        pong = await ping()
+        pong.add_done_callback(lambda f: f.cancelled() or f.exception())    # a closed socket fails it: nobody else reads that
+        return pong
+    except Exception:  # noqa: BLE001  a closed socket: the receive loop notices and reconnects
+        return None
 
 MAX_BURST_FPS = 5.0                             # above this the frames would crowd the microphone's uplink
 
