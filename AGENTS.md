@@ -132,6 +132,10 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 
 ## Daemon and orchestrator (each was a real defect, 22 Dec 2026)
 - The daemon starts one client's requests in the order they were sent (`UnixSocketServer.begin`); answers go out through the outbox.
+- A request is read in pieces of 8 KB at most, and `readLoop` searches only the piece that has just arrived for its newline (24 Dec
+  2026). Searching all it had kept after each piece made a request cost its square: the daemon's CPU for 115 KB (a 2.7 s quick-command
+  clip) 4.2 ms, for 900 KB 198 ms; now 0.5 and 3.7 ms (`evals/ipc_bench.py`, on a busy Mac). A line that passes 1 MiB without its
+  newline still ends the connection. `tests/test_ipc_framing.py` has the framing and the growth.
 - Clicks, typing and hotkeys are judged on controls read at that moment (`world.get_snapshot fresh`), since scrolling sends no
   notification. `ax.perform` with `expect_label` refuses a control whose number has been handed to another one.
 - The daemon leaves only when no picture is being taken (`Capturing.finish`). Stopped in the middle of one, macOS cannot tell who
