@@ -42,6 +42,8 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - Two policy modes. **Interactive** (`policy_mode: interactive` and a session started by `voice-os run`/`say`, i.e. `supervised`): any app but `denied_apps` can be controlled, what is on screen (frames, AX tree) does not taint the turn, any http(s) address opens in the user's browser, and `rm` asks. **Strict** (everything else, including the injection evals): `allowed_apps`, `allowed_domains`, everything seen is untrusted. The Swift daemon only knows the config mode.
 - Denied in both modes: `denied_paths`, `denied_apps` (password managers, Keychain Access, Passwords; their windows and controls are also left out of screenshots and the AX tree), non-http(s) addresses, JS exfiltration, `key` and `security`, typing while secure input is on.
 - Model-written JXA and terminal input run unasked only in recognised harmless shapes (`harmless_script`, `risky_shell_line`). Do not turn either back into a list of bad patterns.
+- Commands run through `sandbox-exec` (`cli_driver.py`: denied paths, no network unless allowed). There is no check beforehand and no
+  way round it: if the sandbox cannot start, the command does not run. Only `CLIDriver(sandbox=False)`, used by tests, goes without.
 - Browser automation: isolated profile `~/.voice-os/chrome-profile`, debugging pipe or loopback port for that profile only.
 - What macOS itself asks (`ActionExecutor.askers`: permissions, passwords, "open this download?") is the user's to answer. The
   daemon refuses a click on such a window, and any key while one is on the screen: it takes the keyboard without being the app in
