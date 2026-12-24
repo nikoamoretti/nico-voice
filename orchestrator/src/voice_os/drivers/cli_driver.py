@@ -1,10 +1,10 @@
 """Sandboxed subprocess runner. Never uses a shell: argv only, minimal env, own process group, output caps,
-hard timeout, and (when available) a macOS sandbox-exec profile that blocks denied paths and the network."""
+hard timeout, and a macOS sandbox-exec profile that blocks denied paths and the network. A command that should be sandboxed and
+cannot be is refused, never run bare."""
 from __future__ import annotations
 
 import asyncio
 import os
-import shutil
 import signal
 import subprocess
 import time
@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 # The real developer tools come before /usr/bin: /usr/bin/git is only a launcher, and whenever its cache is stale it reads
 # /System, which the sandbox denies ("unable to determine the version of the host OS").
 SAFE_PATH = "/opt/homebrew/bin:/usr/local/bin:/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 OUT_CAP = 64 * 1024
 FLOOD_CAP = 16 * 1024 * 1024
 
@@ -37,11 +38,9 @@ class CLIResult:
 
 
 def sandbox_available() -> bool:
-    exe = shutil.which("sandbox-exec")
-    if not exe:
-        return False
+    """For tests that need a working sandbox. The driver does not ask: a slow answer must not decide that it runs without one."""
     try:
-        r = subprocess.run([exe, "-p", "(version 1)(allow default)", "/usr/bin/true"], capture_output=True, timeout=5)
+        r = subprocess.run([SANDBOX_EXEC, "-p", "(version 1)(allow default)", "/usr/bin/true"], capture_output=True, timeout=5)
         return r.returncode == 0
     except Exception:  # noqa: BLE001
         return False
@@ -63,14 +62,6 @@ class CLIDriver:
     default_cwd: str = "~/.voice-os/workspace"
     sandbox: bool = True
     _live: set[asyncio.subprocess.Process] = field(default_factory=set)
-    _sandbox_ok: bool | None = None
-
-    def _use_sandbox(self) -> bool:
-        if not self.sandbox:
-            return False
-        if self._sandbox_ok is None:
-            self._sandbox_ok = sandbox_available()
-        return self._sandbox_ok
 
     def env(self) -> dict[str, str]:
         return {"PATH": SAFE_PATH, "HOME": os.path.expanduser("~"), "LANG": "en_US.UTF-8", "TERM": "dumb",
@@ -81,14 +72,16 @@ class CLIDriver:
         argv = [os.path.expanduser(a) if a.startswith("~") else a for a in argv]
         cwd = os.path.expanduser(cwd or self.default_cwd)
         os.makedirs(cwd, exist_ok=True)
-        sandboxed = await asyncio.to_thread(self._use_sandbox)       # the first call tries sandbox-exec out
-        full = ["/usr/bin/sandbox-exec", "-p", sbpl_profile(self.deny_paths, allow_network), *argv] if sandboxed else argv
+        sandboxed = self.sandbox                                     # if sandbox-exec cannot start, neither does the command
+        full = [SANDBOX_EXEC, "-p", sbpl_profile(self.deny_paths, allow_network), *argv] if sandboxed else argv
         t0 = time.perf_counter()
         try:
             proc = await asyncio.create_subprocess_exec(
                 *full, cwd=cwd, env=self.env(), stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
         except FileNotFoundError:
+            if sandboxed:
+                return CLIResult(126, "", f"not run: the macOS sandbox ({SANDBOX_EXEC}) is missing", (time.perf_counter() - t0) * 1000)
             return CLIResult(127, "", f"command not found: {argv[0]}", (time.perf_counter() - t0) * 1000, sandboxed=sandboxed)
         self._live.add(proc)
         timed_out = flooded = False
