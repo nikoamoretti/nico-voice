@@ -168,9 +168,9 @@ class Rig:
         mgr._on_message = spy
         respond = mgr._respond
 
-        async def timed_respond(fc, payload):
+        async def timed_respond(fc, payload, *more):
             self.events.append((time.monotonic(), "answered", (fc.name, payload.get("ok"))))
-            await respond(fc, payload)
+            await respond(fc, payload, *more)
         mgr._respond = timed_respond
 
         trigger, send_frame = mgr._trigger_burst, mgr._send_frame

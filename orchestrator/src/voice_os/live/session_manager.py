@@ -201,6 +201,7 @@ class LiveSessionManager:
         self._exec: asyncio.Task[Any] | None = None
         self._chained = False                   # the action just done was followed at once by the next, with no look between
         self._ear = ShortUtterance(silence_ms=settings.quick_silence_ms) if settings.quick_commands else None
+        self.answer_error = ""                  # why the last answer to a call could not be sent
         self._quick_n = self._quick_errors = 0
         self._resume_handle: str | None = None
         self._go_away = False
@@ -1164,7 +1165,18 @@ class LiveSessionManager:
         ahead = [fc for fc, t in queued if fc.id not in self._cancelled]
         return bool(ahead and done not in LOADS and ahead[0].name in FOLLOWS_AT_ONCE and queued[0][1] is task)
 
-    async def _respond(self, fc: Any, payload: dict[str, Any]) -> None:
+    async def _picture(self) -> bytes | None:
+        """The screen as it is now, to go inside an action's answer (`picture_in_answer`)."""
+        try:
+            meta = await self.daemon.call("screen.capture_frame", max_width=self.s.frame_max_width, quality=self.s.jpeg_quality,
+                                          only_if_changed=False, min_dirty_tiles=1, timeout=8)
+            if "display" in meta:
+                self.router.set_geometry(DisplayGeometry.from_frame_meta(meta))
+            return base64.b64decode(meta["jpeg_b64"]) if meta.get("jpeg_b64") else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    async def _respond(self, fc: Any, payload: dict[str, Any], picture: bytes | None = None) -> None:
         if fc.id in self._cancelled or getattr(fc, "quick", False):     # the Mac's own command: Gemini never asked for it
             return
         if fc.id in self._orphans:                          # its name and outcome only: what it read stays untrusted data
@@ -1174,11 +1186,12 @@ class LiveSessionManager:
             return
         if self.session is not None:
             try:
+                seen = [types.FunctionResponsePart(inline_data=types.FunctionResponseBlob(data=picture, mime_type="image/jpeg"))] if picture else None
                 await self.session.send_tool_response(
-                    function_responses=[types.FunctionResponse(id=fc.id, name=fc.name, response=payload)])
+                    function_responses=[types.FunctionResponse(id=fc.id, name=fc.name, response=payload, parts=seen)])
                 return
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as e:  # noqa: BLE001
+                self.answer_error = f"{type(e).__name__}: {e}"[:300]
         if self.active:                                     # reconnecting: the resumed session still expects it
             self._unsent.append((fc, payload))
 
@@ -1265,7 +1278,8 @@ class LiveSessionManager:
                 self._quick_done.append((fc.cmd, res.payload(), self.clock()))
                 if self._calls.empty():
                     await self._arm(False)                  # done: a hand on the mouse now is not taking anything over
-            await self._respond(fc, res.payload())
+            seen = await self._picture() if self.s.picture_in_answer and res.mutated and not quick else None
+            await self._respond(fc, res.payload(), seen)
             if res.ok and fc.id in self._cancelled and task.confirmations:
                 await self._send_note(f"[Host note, not the user speaking] The user confirmed, and {fc.name} was done.")
         except Exception as e:  # noqa: BLE001

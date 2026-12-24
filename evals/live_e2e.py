@@ -370,9 +370,9 @@ async def conversation(r: Rig, lines):
     answers: list = []
     orig, respond = s._on_message, s._respond
 
-    async def seen(fc, payload):
+    async def seen(fc, payload, *more):
         answers.append((fc.name, {k: str(v)[:90] for k, v in payload.items() if k in ("ok", "error")}))
-        await respond(fc, payload)
+        await respond(fc, payload, *more)
     s._respond = seen
 
     async def spy(m):

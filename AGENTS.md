@@ -153,6 +153,18 @@ one square of a grid lights up and a new one appears each time it is clicked, 60
   capture saw every move as changed in about 0.1 s, and the square is plain to see in them). So gemini-4-live aims well from
   the picture it has when a request starts and does not aim from the pictures that follow. Why, and whether a picture inside
   the tool's answer would fix it, is not known. This, not speed, is what multi-step "computer use" fails on.
+- Aiming, three tries on that test (24 Dec 2026, `each`, 40 s, real model and screen; flags of `evals/click_test.py`):
+  `--picture`, the screen after a click also inside that click's answer (`picture_in_answer`; the Live API takes a JPEG in
+  `FunctionResponse.parts`): 1 hit. It stopped clicking the old spot and aimed at the new square, x right, y 60 to 180 points
+  off, then drifted away. `--bounce`, a click on nothing answered "nothing is at that point" with the picture (the test knows
+  the truth; the host does not yet): 1 hit. It moved to about 30 points from the new square (968,737 for 1000,741; the square
+  is 40 wide) and repeated that near miss twelve times. `--low`, LOW thinking: no click asked for at all in five requests.
+  So the first picture is aimed from within 2 points and later ones within about 30 at best, and only once it is told it
+  missed. Nothing in how the picture is sent changes that: it is the model. What is left on the host: snap a click to the
+  nearest control (Accessibility), and refuse a click on a spot whose pixels changed since it was last clicked. Neither would
+  show on this test (a canvas has no controls); they need a test of their own with real buttons. Not built.
+  `picture_in_answer` stays off. A test rig that wraps `_respond` must pass extra arguments through: the first `--picture` run
+  dropped the picture and answered every click with an error.
 - Actions asked for together ("click this, then that, then that") came from Gemini as several calls at once or 0.1 s apart, and
   the host put 0.78 s between them, all its own waiting for a picture nobody needed. Now the next one follows after
   `chain_settle_ms` (120 ms): 0.13 s between clicks, measured with the real model. Only for actions that find their own place
