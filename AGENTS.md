@@ -260,6 +260,7 @@ after every answer (`--resend`) changed nothing, so it is not when the picture a
 - `evals/click_test.py each 40 --buttons` is the real screen: a window of real buttons (`click_test_buttons.swift`), real
   clicks let through only inside it. It needs the Mac to itself: it stops at once if another app is in front, and a hand on
   the mouse cancels what runs. With the checks, before the clock was kept out: 2 hits in 40 s, then the clicks at the clock's x.
+  The corrected code has not had a real-click run yet (the Mac was in use, then locked): run this once before relying on it.
 - `click_recheck: false` turns the second look off. Do not make the host choose a point by itself from the places that changed.
 - A screen that keeps moving (a spinner, a video) is never "unchanged" for the daemon:
   `test_a_still_screen_is_still_at_the_size_the_conversation_uses` and skydive_e2e's "an unchanged screen is not sent again"
