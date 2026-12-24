@@ -84,6 +84,7 @@ live:
   chain_settle_ms: 120              # between actions the model asked for together: no picture is waited for, only the screen's reaction
   quick_commands: true              # "scroll down", "next tab", "go back", "open Chrome": done by the Mac about 0.3 s after you stop, not by Gemini at 0.8 s
   quick_silence_ms: 200             # quiet after a short sentence before the Mac's recogniser reads it; if you go on talking, nothing is done
+  click_snap: true                  # a point beside one control is clicked on it; a point clicked before is looked at again (live/aim.py)
   silence_duration_ms: 500          # the pause that ends your sentence. Longer if it acts on half a sentence; each 100 ms is 100 ms of delay
   start_of_speech_sensitivity: "UNSPECIFIED" # HIGH | LOW | UNSPECIFIED (HIGH gets stuck on room noise)
   inactivity_close_seconds: 90      # no microphone audio at all (the server gives up at 120)

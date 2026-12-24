@@ -160,9 +160,8 @@ one square of a grid lights up and a new one appears each time it is clicked, 60
   the truth; the host does not yet): 1 hit. It moved to about 30 points from the new square (968,737 for 1000,741; the square
   is 40 wide) and repeated that near miss twelve times. `--low`, LOW thinking: no click asked for at all in five requests.
   So the first picture is aimed from within 2 points and later ones within about 30 at best, and only once it is told it
-  missed. Nothing in how the picture is sent changes that: it is the model. What is left on the host: snap a click to the
-  nearest control (Accessibility), and refuse a click on a spot whose pixels changed since it was last clicked. Neither would
-  show on this test (a canvas has no controls); they need a test of their own with real buttons. Not built.
+  missed. Nothing in how the picture is sent changes that: it is the model. What the host does about it, with a test of
+  its own on real controls, is in "Clicking on a point".
   `picture_in_answer` stays off. A test rig that wraps `_respond` must pass extra arguments through: the first `--picture` run
   dropped the picture and answered every click with an error.
 - Actions asked for together ("click this, then that, then that") came from Gemini as several calls at once or 0.1 s apart, and
@@ -227,6 +226,37 @@ called `run_desktop_task` (0 times in activity.log to 23 Dec): the conversation'
   one of three "recommended" options (before the prompt rule to ask), and a French line read by the English test voice, where
   nothing was clicked.
 
+## Clicking on a point (`live/aim.py`, 24 Dec 2026)
+gemini-4-live's first point in a conversation is exact. After that it sends an earlier click's numbers again, whatever it has
+been shown since: on a pretend palette of 19 buttons with no words, the blue one moving after each hit (`evals/live_e2e.py aim`,
+"Click the blue button" twelve times), 1 of 12, the other eleven on the first button's spot. Sending the picture again after
+every answer (`--resend`) changed nothing, so it is not when the picture arrives. The host checks every click_xy point:
+- The same place again (within 8 points, or on the same control) where the screen has changed since that click: not clicked.
+  The answer carries the screen as it is now and the few small places that changed, in the model's 0..1000. It copies numbers
+  far better than it reads a picture: 17 of 18 such answers were followed by another click in the same request, and the ones
+  aimed at the new place were within 20 points of its middle. It cannot tell an old number from a right one: twice a correct
+  click was stopped once, on a button that had turned blue since a wrong click on it (the model sent it again and it went).
+- The same place again where that earlier click changed nothing anywhere on the screen: not clicked, same answer.
+- Told once: the same place again within 20 s is the model's answer and is clicked (a switch pressed twice costs one round trip).
+- A click after which the screen is exactly as it was says so in its own answer, with the picture, once a request. Only on
+  proof (two readable pictures, no 16-pixel cell different), never because a picture is missing: told "nothing changed" after a
+  click that worked, a model clicks Send again.
+- The snap: a point on no control, with nothing drawn under it, one enabled control within 24 points and the next one at least
+  10 further away: the click goes onto that control (its middle up to 64 points, else its nearest point), the gate is given
+  that control's name and the answer says so. Two toolbar buttons 8 points apart, or words under the point: clicked as given.
+  "Nothing drawn" is judged by brightness: a saturated edge 10 points away bleeds 30 levels into a JPEG's blue.
+- Measured with the real model: first click on the blue button 11 of 12 and 9 of 12, the click of the request ending on it 11
+  and 12 of 12. Earlier versions the same day: 7 and 4 of 12 (a place was forgotten once the model had been told, and a wrong
+  first click was not followed by anything). The snap itself never fired in those runs: told where the screen changed, the
+  model's second point was on the button each time. It is tested without the model (`tests/test_aim.py`).
+- A look is 115 ms on this Mac (capture) plus 7 ms (reading it), taken only on those paths.
+- Not covered: a wrong point that was never clicked before and whose click does change something. Not run: real clicks on a
+  real screen (`evals/click_test.py` draws on a canvas, which has no controls; Nico was at the Mac).
+- `click_snap: false` turns all of it off. Do not make the host choose a point by itself from the places that changed.
+- A screen that keeps moving (a spinner, a video) is never "unchanged": the last two checks then do nothing, and
+  `test_a_still_screen_is_still_at_the_size_the_conversation_uses` and skydive_e2e's "an unchanged screen is not sent again"
+  fail, with or without this code (seen 24 Dec with an app animating on screen).
+
 ## Layout
 `macos-daemon/` Swift 6 package. `orchestrator/` Python 3.12 (uv). `config/` YAML. `scripts/` bootstrap, cert, build, run. `evals/` tasks, injections, runner.
 
@@ -241,7 +271,7 @@ called `run_desktop_task` (0 times in activity.log to 23 Dec): the conversation'
 - Never call `send_context_update(system_instruction=...)`: it replaces the rules. Screen state goes in the turn as labelled, untrusted text.
 - In `--local-only` an abort keeps the microphone on, so "resume" works. In Skydive it closes it; the toggle starts again.
 - `~/.voice-os/activity.log` (0600) has one line per thing heard: commands in full, other speech as a word count.
-- `key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close|tour|smooth|clicks|quick` (from `orchestrator/`) tests the real audio and Gemini path with actions recorded, not performed. Run it after any voice change. Add misheard sentences to `tests/hands_free_samples.py`.
+- `key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close|tour|smooth|clicks|quick|aim` (from `orchestrator/`) tests the real audio and Gemini path with actions recorded, not performed. Run it after any voice change. Add misheard sentences to `tests/hands_free_samples.py`.
 - A web site the user names out loud opens without a question (`safety/spoken_site.py` compares the address with the transcript, in host code). In strict mode a plain home page nobody named is asked and an address that could carry screen data is refused; in interactive mode any http(s) address opens. `allowed_domains` is for the background browser and searches, not for this.
 - While a question is on screen, only "confirm"/Return accepts and only "cancel"/"no"/"stop" drops it. Talk in the room does neither.
 - A conversation does not hold tools back for the transcript. In real runs the words arrive first; when they do not, the check that asks before an unlabelled delete/send/pay click has nothing to read.

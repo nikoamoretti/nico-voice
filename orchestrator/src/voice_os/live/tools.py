@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
 import re
 import shlex
+import time
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
@@ -19,6 +21,7 @@ from google.genai import types
 from ..brain.phonetic import PhoneticAppIndex
 from ..plan import Step
 from ..safety.policy_gate import BUTTON_ROLES
+from .aim import ANSWER_S, SAME, Spots, changed_places, control_at, flat, moved, nearest, patch, pixels, unchanged
 from .coord_mapper import DisplayGeometry
 
 APP_NAME = re.compile(r"^[\w .&+'\-]{1,60}$")
@@ -147,6 +150,7 @@ class ToolResult:
     note: str = ""                               # from the host, not from what was read
     window: dict[str, str] = field(default_factory=dict)      # front_app / window_title after the action, from the host
     absent: bool = False                         # what was to be clicked is not on screen (yet): nothing was done
+    picture: bool = False                        # the screen as it is now goes inside this answer
 
     def payload(self) -> dict[str, Any]:
         d: dict[str, Any] = {"ok": self.ok}
@@ -159,6 +163,14 @@ class ToolResult:
             d["note"] = self.note[:300]
         return {**d, **self.window}
 
+
+# A point that was clicked before, where the screen is no longer what it was, or where that click did nothing (`aim.py`).
+# The model is told, and the same point again within a few seconds is its answer: that one is clicked.
+STILL = ("The screen did not change after this click: it may have hit nothing. The attached picture is the screen now. If what "
+         "the user asked for is somewhere else in it, click it there; do not click this point again.")
+STALE = ("NOT clicked: an earlier click went to this same place, and {}. The attached picture is the screen now. "
+         "Find what the user asked for in it and call click_xy again now, with its position in this picture.")
+FRESH = "Do not reuse the numbers of an earlier click."
 
 NEEDS_LABELS = {"ax_action", "click_text", "click_xy", "drag_xy", "type_text", "press_hotkey"}
 
@@ -265,6 +277,12 @@ class LiveToolRouter:
     sleep: Any = asyncio.sleep
     find_app: Any = _find_app
     computer_use: Any = None                    # ComputerUseWorker for run_desktop_task (None: not offered)
+    look: Any = None                            # async () -> JPEG of the display now; None: a point is clicked as it was given
+    snap: bool = True
+    clock: Any = time.monotonic
+    spots: Spots = field(default_factory=Spots)
+    seen: bytes | None = None                   # the last picture the model was sent
+    notes: dict[str, str] = field(default_factory=dict)
 
     def set_geometry(self, g: DisplayGeometry | None) -> None:
         if g:
@@ -354,6 +372,44 @@ class LiveToolRouter:
                 if best is None or area < best[0]:
                     best = (area, str(el.get("label") or ""))             # a role is not a name: unlabelled stays unlabelled
         return best[1] if best else ""
+
+    async def _aim(self, world: dict[str, Any], px: float, py: float, sid: str) -> tuple[float, float] | ToolResult:
+        """A point the model gave, checked against the screen (`aim.py`): the same point, the control right beside it, or
+        no click at all when it is where an earlier click went and the screen there is not what it was."""
+        g, tree, now = self.geometry, world.get("tree", []) or [], self.clock()
+        if not self.snap or self.look is None or g is None:
+            return px, py
+        before = self.spots.at(px, py, now, control_at(tree, px, py))
+        beside = nearest(tree, px, py) if before is None else None
+        if before is None and beside is None:
+            self.spots.add(px, py, self.seen, now)
+            return px, py
+        try:
+            jpeg = await self.look()
+        except Exception:  # noqa: BLE001  no picture: the point stands
+            jpeg = None
+        img = pixels(jpeg)
+        if before is not None:
+            was = pixels(before.seen)
+            if before.told is not None and now - before.told <= ANSWER_S:
+                self.spots.forget(before)           # told a moment ago: the same place again is the model's answer
+            elif img is not None and moved(patch(was, g, px, py, 10), patch(img, g, px, py, 10)):
+                before.told = now
+                places = [p for p in changed_places(was, img)
+                          if math.hypot(*(a - b for a, b in zip(g.to_points(*p), (px, py)))) > 2 * SAME
+                          and math.hypot(*(a - b for a, b in zip(g.to_points(*p), (before.x, before.y)))) > 2 * SAME]
+                return ToolResult(False, picture=True, error=STALE.format("the screen there has changed since"), note=(
+                    "The screen changed at: " + ", ".join(f"x={x} y={y}" for x, y in places) + ". " if places else "") + FRESH)
+            elif unchanged(was, img):
+                before.told = now
+                return ToolResult(False, picture=True, error=STALE.format("that click changed nothing on the screen"), note=FRESH)
+            beside = nearest(tree, px, py)
+        if beside is not None and flat(patch(img, g, px, py, 5)):
+            self.notes[sid] = (f"the point was on nothing; clicked the control {beside.by:.0f} points from it"
+                               + (f", “{beside.label[:40]}”" if beside.label else ""))
+            px, py = beside.x, beside.y
+        self.spots.add(px, py, jpeg or self.seen, now)
+        return px, py
 
     @staticmethod
     def focused_button(world: dict[str, Any]) -> str:
@@ -493,6 +549,11 @@ class LiveToolRouter:
                 px, py = g.to_points(a["x"], a["y"])
             except (KeyError, TypeError, ValueError):
                 return ToolResult(False, error="x and y must be numbers in 0..1000")
+            if name == "click_xy":
+                aimed = await self._aim(world, px, py, sid)
+                if isinstance(aimed, ToolResult):
+                    return aimed
+                px, py = aimed
             label = self.label_at(world, px, py)
             if name == "scroll_xy":
                 try:
@@ -571,4 +632,5 @@ async def execute_tool(router: LiveToolRouter, task: Any, name: str, args: dict[
     out = res.get("output", "") if isinstance(res, dict) else ""
     # The page's language is the last thing the model sees before it speaks: a rule in the prompt lost to it one time in three.
     note = f"Answer in the language the user spoke, not the page's. They said: “{task.utterance[:120]}”" if name == "read_page" and task.utterance else ""
+    note = note or router.notes.pop(step.id, "")
     return ToolResult(True, str(out), mutated=name in UI_MUTATING, cap=LONG_OUTPUT.get(name, 600), note=note)

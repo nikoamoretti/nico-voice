@@ -30,7 +30,8 @@ from .coord_mapper import DisplayGeometry
 from .frames import FrameGate
 from .gemini_live_client import GeminiLiveClient, LiveSettings
 from .quick import ALREADY, QuickCommand, ShortUtterance, quick_command, same_action, starts_like
-from .tools import LiveToolRouter, execute_tool
+from .aim import pixels, unchanged
+from .tools import STILL, LiveToolRouter, execute_tool
 
 TOOK_OVER = "cancelled: user took control of the mouse"
 TAKEOVER_NOTE = ("[Host note, not the user speaking] The user took control of the mouse, so your pending actions were cancelled. "
@@ -173,6 +174,9 @@ class LiveSessionManager:
         self.clock, self._sleep, self._tick, self.cwd = clock, sleep, ticker, cwd
         self.apps = apps or []
         router.sleep = sleep
+        router.clock = clock
+        router.look = self._picture
+        self._still: bytes | None = None        # the screen after a click that changed nothing, for that click's answer
         self.gate = FrameGate()
         self.stats = LiveStats()
         self.recent: deque[str] = deque(maxlen=3)
@@ -386,7 +390,8 @@ class LiveSessionManager:
                     self.router.set_geometry(DisplayGeometry.from_frame_meta(meta))
                 if self.task is not None:
                     self.task.ctx.mark_tainted("", "screen_frame")
-                await session.send_realtime_input(video=types.Blob(data=base64.b64decode(meta["jpeg_b64"]), mime_type="image/jpeg"))
+                self.router.seen = base64.b64decode(meta["jpeg_b64"])
+                await session.send_realtime_input(video=types.Blob(data=self.router.seen, mime_type="image/jpeg"))
                 self.stats.frames_sent += 1
                 self._last_frame_sent_at = now = self.clock()
                 self._frame_times.append(now)
@@ -422,6 +427,19 @@ class LiveSessionManager:
             return
         await self._sleep(self.s.settle_retry_ms / 1000.0)
         await self._send_frame(capped=False)
+        if done == "click_xy" and ok and self.stats.frames_sent == sent_before:
+            await self._nothing_moved(task)
+
+    async def _nothing_moved(self, task: Any) -> None:
+        """A click on a point the model chose, and the screen is as it was: say so in that click's answer, once a request,
+        with the screen as it is. Only on proof (two pictures with nothing different in them), never because a picture is
+        missing: told "nothing changed" after a click that did work, a model clicks Send again."""
+        if not self.s.click_snap or task is None or getattr(task, "told_still", False):
+            return
+        before, now = self.router.seen, await self._picture()
+        if unchanged(pixels(before), pixels(now)):
+            task.told_still = True
+            self._still = now
 
     # -- connection ----------------------------------------------------------------------------------------
     async def _connect(self, resume: str | None = None) -> tuple[Any, Any]:
@@ -441,6 +459,7 @@ class LiveSessionManager:
         self._cm, self.session, self._go_away = cm, session, False
         self.opened_at = self._connected_at = self._last_audio = self._last_words = self.clock()
         self.gate.reset()
+        self.router.snap = self.s.click_snap
         self.stats.connects += 1
 
     @staticmethod
@@ -546,6 +565,9 @@ class LiveSessionManager:
         self._resolve(LiveTurnResult(False, f"session closed ({reason})", self._turn_calls))
         # everything the next session could touch is reset here, before the first await
         self.gate.reset()
+        self.router.spots.clear()
+        self.router.seen = None
+        self.router.notes.clear()
         self.task, self.interaction, self._halted, self._finish_due = None, "idle", False, False
         self._words_closed, self._ledger, self._unsent, self._unsent_note = False, None, [], False
         self._unspent = self._cut_short = False
@@ -1166,7 +1188,7 @@ class LiveSessionManager:
         return bool(ahead and done not in LOADS and ahead[0].name in FOLLOWS_AT_ONCE and queued[0][1] is task)
 
     async def _picture(self) -> bytes | None:
-        """The screen as it is now, to go inside an action's answer (`picture_in_answer`)."""
+        """The screen as it is now: to go inside an action's answer, or for the host to check a point against (`aim.py`)."""
         try:
             meta = await self.daemon.call("screen.capture_frame", max_width=self.s.frame_max_width, quality=self.s.jpeg_quality,
                                           only_if_changed=False, min_dirty_tiles=1, timeout=8)
@@ -1278,7 +1300,11 @@ class LiveSessionManager:
                 self._quick_done.append((fc.cmd, res.payload(), self.clock()))
                 if self._calls.empty():
                     await self._arm(False)                  # done: a hand on the mouse now is not taking anything over
-            seen = await self._picture() if self.s.picture_in_answer and res.mutated and not quick else None
+            still, self._still = self._still, None
+            if still and res.ok and fc.name == "click_xy":
+                res.note = (res.note + ". " if res.note else "") + STILL
+            seen = still or (await self._picture() if (res.picture or self.s.picture_in_answer and res.mutated) and not quick else None)
+            self.router.seen = seen or self.router.seen     # the model's newest picture, for the next point it gives
             await self._respond(fc, res.payload(), seen)
             if res.ok and fc.id in self._cancelled and task.confirmations:
                 await self._send_note(f"[Host note, not the user speaking] The user confirmed, and {fc.name} was done.")

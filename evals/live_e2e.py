@@ -2,7 +2,7 @@
 to the real Gemini as a live microphone inside one Skydive conversation. A question is answered by playing "confirm" or "cancel"
 to the daemon's on-device recogniser. The real microphone and speaker are never opened.
 Every action that would touch an app is recorded, not performed. The screen is a synthetic image, never the user's.
-    key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close|tour|smooth|clicks [-v]
+    key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close|tour|smooth|clicks|quick|aim [-v]
 """
 from __future__ import annotations
 
@@ -183,6 +183,39 @@ def card_find(query: str) -> dict:
     return {"ok": bool(out), "matches": out[:5], "count": len(out)}
 
 
+# A palette of round buttons that show no words, one of them blue: the click test with real controls. Seven stand apart
+# (106 points of nothing between two), twelve are a toolbar (8 points between). A click on the blue one lights the next.
+AIM: dict = {}
+AIM_BOXES = [(110 + i * 150, 190, 44, 44) for i in range(7)] + [(330 + i * 52, 520, 44, 44) for i in range(12)]
+AIM_ORDER = [3, 6, 9, 0, 16, 5, 12, 1, 18, 4, 7, 2]
+AIM_NAMES = ["Brush", "Pencil", "Eraser", "Fill", "Line", "Curve", "Shape", "Crop", "Rotate", "Flip", "Mirror", "Blur", "Sharpen",
+             "Smudge", "Clone", "Heal", "Dodge", "Burn", "Sponge"]
+
+
+def aim_lit() -> int:
+    return AIM_ORDER[AIM["n"] % len(AIM_ORDER)]
+
+
+def aim_frame() -> dict:
+    from PIL import Image, ImageDraw, ImageFont
+    im = Image.new("RGB", (1280, 800), "#f4f4f6"); d = ImageDraw.Draw(im)
+    f = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 22)
+    d.rectangle((0, 0, 1280, 30), fill="#dcdcdf"); d.text((600, 3), "Palette", fill="#333", font=f)
+    for i, (x, y, w, h) in enumerate(AIM_BOXES):
+        d.ellipse((x, y, x + w, y + h), fill="#1f6feb" if i == aim_lit() else "#b9bdc6")
+        d.ellipse((x + 16, y + 16, x + w - 16, y + h - 16), fill="white")
+    b = io.BytesIO(); im.save(b, "JPEG", quality=80)
+    return {**synthetic_frame(), "frame_hash": f"aim{AIM['n']}", "jpeg_b64": base64.b64encode(b.getvalue()).decode()}
+
+
+def aim_click(kw: dict) -> None:
+    x, y, lit = float(kw.get("x", -1)), float(kw.get("y", -1)), aim_lit()
+    on = [i for i, (bx, by, w, h) in enumerate(AIM_BOXES) if bx <= x <= bx + w and by <= y <= by + h]
+    AIM["log"].append((round(x), round(y), lit, "hit" if lit in on else "another button" if on else "nothing"))
+    if lit in on:
+        AIM["n"] += 1
+
+
 def clip(text: str, voice: str = "Samantha") -> str:
     os.makedirs(WS, exist_ok=True)
     p = os.path.join(WS, f"{abs(hash((text, voice)))}.wav")
@@ -207,12 +240,16 @@ class Rig:
             if CARD and method in ("ocr.find_text", "ocr.scan_window"):          # never the real screen
                 self.acts.append((round(time.time() - self.t0, 2), method, kw))
                 return card_find(kw["query"]) if method == "ocr.find_text" else {"text": "\n".join(t for t, _, _ in CARD_LINES)}
+            if AIM and method in ("ocr.find_text", "ocr.scan_window"):           # never the real screen; the palette has no words
+                return {"ok": False, "matches": [], "count": 0} if method == "ocr.find_text" else {"text": "Palette"}
+            if AIM and method == "hid.click":
+                aim_click(kw)
             if TOUR and method != "app.list" and (out := tour_call(method, kw)) is not None:
                 if method != "jxa.run" or "activeTabIndex" in kw["script"]:
                     self.acts.append((round(time.time() - self.t0, 2), method, kw if method != "jxa.run" else "SWITCHED to " + TOUR["tabs"][TOUR["at"]][0]))
                 return out
             if method == "screen.capture_frame":
-                f = card_frame() if CARD else tour_frame() if TOUR else browser_frame() if SCENE["front"] == "Google Chrome" else dict(frame)
+                f = aim_frame() if AIM else card_frame() if CARD else tour_frame() if TOUR else browser_frame() if SCENE["front"] == "Google Chrome" else dict(frame)
                 if kw.get("only_if_changed") and f["frame_hash"] == seen[0]:
                     return {k: v for k, v in f.items() if k != "jpeg_b64"} | {"changed": False}
                 seen[0] = f["frame_hash"]
@@ -371,7 +408,7 @@ async def conversation(r: Rig, lines):
     orig, respond = s._on_message, s._respond
 
     async def seen(fc, payload, *more):
-        answers.append((fc.name, {k: str(v)[:90] for k, v in payload.items() if k in ("ok", "error")}))
+        answers.append((fc.name, {k: str(v)[:90] for k, v in payload.items() if k in ("ok", "error", "note")}))
         await respond(fc, payload, *more)
     s._respond = seen
 
@@ -527,6 +564,48 @@ async def clicks(r: Rig):
     print(f"{good} of {len(CLICKS)}")
 
 
+async def aim(r: Rig):
+    """Clicking a control that shows no words, twelve times, the blue one moving after each hit. `--nosnap`: as Gemini aims."""
+    AIM.update(n=0, log=[], asked=[]); SCENE.clear()
+    SCENE.update(front="Palette", title="Palette", tree=[{"id": f"e{i + 1}", "role": "AXButton", "label": AIM_NAMES[i], "enabled": True, "focused": False,
+                                                           "frame": list(b)} for i, b in enumerate(AIM_BOXES)])
+    r.o.live.s.click_snap = "--nosnap" not in sys.argv
+    to_step = r.o.live.router.to_step
+
+    async def asked(name, a, *more, **kw):
+        AIM["asked"].append((name, dict(a), aim_lit()))
+        return await to_step(name, a, *more, **kw)
+    r.o.live.router.to_step = asked
+    if "--resend" in sys.argv:                  # is a picture sent while an action is being answered used at all? Send it again after
+        s, answer = r.o.live, r.o.live._respond
+
+        async def again(fc, payload, *more):
+            await answer(fc, payload, *more)
+
+            async def later():
+                await asyncio.sleep(float(os.environ.get("RESEND_S", "0.5")))
+                AIM["resent"] = AIM.get("resent", 0) + bool(await s._send_frame(force=True))
+            asyncio.ensure_future(later())
+        s._respond = again
+    marks: list = []
+
+    def mark():
+        marks.append((len(AIM["log"]), len(AIM["asked"]), aim_lit()))
+    await conversation(r, [(mark, "Click the blue button.") for _ in AIM_ORDER])
+    marks.append((len(AIM["log"]), len(AIM["asked"]), None))
+    print()
+    good = {"apart": 0, "toolbar": 0}; of = {"apart": 0, "toolbar": 0}
+    for (c0, a0, lit), (c1, a1, _) in zip(marks, marks[1:]):
+        x, y, w, h = AIM_BOXES[lit]; kind = "apart" if lit < 7 else "toolbar"
+        clicks, calls = AIM["log"][c0:c1], AIM["asked"][a0:a1]
+        ok = bool(clicks) and clicks[0][3] == "hit"         # the first click of the request is the one that counts
+        of[kind] += 1; good[kind] += ok
+        pts = [(n, round(float(a["x"]) * 1.279), round(float(a["y"]) * 0.799)) if n == "click_xy" and "x" in a and "y" in a else (n, a.get("text")) for n, a, _ in calls]
+        print(f"{'ok  ' if ok else 'MISS'} {kind:<8} blue at ({x + w // 2},{y + h // 2})  asked {pts}  clicked {[(c[0], c[1], c[3]) for c in clicks]}")
+    print(f"first click on the blue button: {good['apart']} of {of['apart']} standing apart, {good['toolbar']} of {of['toolbar']} in the toolbar"
+          f"  (snap {'on' if r.o.live.s.click_snap else 'off'}; pictures sent again after an answer: {AIM.get('resent', '-')})")
+
+
 TOUR_LINES = ["Go on Le Monde and tell me the news", "Go on my X.com tabs", "Go on the other one", "Go on the one on the right",
               "Okay, go on the tab that is right to this tab", "Okay, do the next tab", "Go back to the previous tab", "Open Claude Code",
               "Can you find the monkey thread for me", "No, go back to Chrome", "What are they doing with those monkeys",
@@ -545,7 +624,7 @@ async def tour(r: Rig):
 async def main():
     r = Rig(); await r.up()
     try:
-        await {"handsfree": handsfree, "talk": talk, "close": close, "tour": tour, "smooth": smooth, "clicks": clicks, "quick": quick}[sys.argv[1]](r)
+        await {"handsfree": handsfree, "talk": talk, "close": close, "tour": tour, "smooth": smooth, "clicks": clicks, "quick": quick, "aim": aim}[sys.argv[1]](r)
     finally:
         log = open(os.path.join(r.tmp, "log")).read().splitlines()[-6:]
         await r.down()
