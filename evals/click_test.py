@@ -6,6 +6,9 @@ The real gemini-4-live conversation, the real signed daemon, real pictures of th
 only inside the test window this opens; a click aimed anywhere else is recorded and not made. The pointer moves for a minute.
 `run` says it once ("keep clicking until I say stop"), `each` says "click the blue square" again for every click, `probe` only
 checks that the daemon sees the window (no model). Uses the same balance as the other live evals: do not loop it.
+`--buttons`: a window of real buttons with no words instead of the canvas (click_test_buttons.swift), so the host's checks
+on a clicked point (live/aim.py) have controls to work with; `--nosnap` runs it without them. It needs the Mac to itself:
+it stops at once if another app is in front, and a hand on the mouse cancels what is running.
 
 OpenAI's video (openai.com/index/meet-skydive, "Skydive evaluation video", 60 s each): ChatGPT computer use 12 hits, 4,656 ms a
 click; Skydive Default 210 hits, 276 ms; Skydive Fastest 322 hits, 178 ms.
@@ -20,9 +23,11 @@ import skydive_e2e as E
 PY = sys.base_prefix                                    # the Python uv installed: it has Tk, its venv does not find Tcl
 TITLE = "voice-os click test"
 FLAGS = {a for a in sys.argv if a.startswith("--")}       # --picture: the screen after each click goes inside its answer too
+BUTTONS = "--buttons" in FLAGS                            # real buttons instead of a canvas; --nosnap: without the host's checks
 sys.argv = [a for a in sys.argv if a not in FLAGS]
 mode, seconds = sys.argv[1], float(sys.argv[2]) if len(sys.argv) > 2 else 60.0
-say = sys.argv[3] if len(sys.argv) > 3 else ("Click the blue square. Each time you hit it, a new one lights up. "
+THING = "button" if BUTTONS else "square"
+say = sys.argv[3] if len(sys.argv) > 3 else (f"Click the blue {THING}. Each time you hit it, a new one lights up. "
                                              "Keep clicking them as fast as you can until I say stop.")
 
 
@@ -56,13 +61,36 @@ async def main():
     game = None
     try:
         await r.up()
-        game = subprocess.Popen([os.path.join(PY, "bin", "python3"), os.path.join(HERE, "click_test_window.py"), log, str(seconds + 45)], env=env)
+        if BUTTONS:                                         # real buttons with no words: the Mac knows where each one is
+            exe = os.path.join(out, "buttons")
+            src = os.path.join(HERE, "click_test_buttons.swift")
+            if not os.path.exists(exe) or os.path.getmtime(exe) < os.path.getmtime(src):
+                subprocess.run(["swiftc", "-O", src, "-o", exe], check=True)
+            game = subprocess.Popen([exe, log, str(seconds + 45)])
+        else:
+            game = subprocess.Popen([os.path.join(PY, "bin", "python3"), os.path.join(HERE, "click_test_window.py"), log, str(seconds + 45)], env=env)
         await asyncio.sleep(2.5)
-        w = await r.real("world.get_snapshot", include_tree=False)
+        w = await r.real("world.get_snapshot", include_tree=BUTTONS, fresh=True)
         print("front:", (w.get("frontmost") or {}).get("name"), "| window:", (w.get("window") or {}).get("title"), (w.get("window") or {}).get("bounds"))
         print("game:", open(log).read().strip().splitlines()[:2])
+        if BUTTONS:
+            first = next((e for e in map(json.loads, open(log)) if e["kind"] == "window"), {})
+            seen = [[e["frame"][0] + e["frame"][2] / 2, e["frame"][1] + e["frame"][3] / 2] for e in w.get("tree") or [] if len(e.get("frame") or []) == 4]
+            off = [min((abs(a - x) + abs(b - y) for x, y in seen), default=999) for a, b in first.get("buttons", [])]
+            print(f"controls the Mac sees: {len(seen)}; the window's {len(off)} buttons are each within {max(off, default=999):.0f} points of one")
         if mode == "probe":
             return
+        if TITLE not in str((w.get("window") or {}).get("title")):
+            print("the test window is not in front (someone is using another app): nothing was run"); return
+        r.mgr.s.click_snap = "--nosnap" not in FLAGS
+        r.told = []                                         # what the host said about a click, beyond "ok"
+        plain = r.mgr._respond
+
+        async def noted(fc, payload, *more):
+            if payload.get("note") or not payload.get("ok"):
+                r.told.append(str(payload.get("error") or payload.get("note"))[:60])
+            await plain(fc, payload, *more)
+        r.mgr._respond = noted
         r.mgr.s.picture_in_answer = "--picture" in FLAGS
         r.mgr._ear = None                                   # nothing here is a quick command; the Mac's own listening stays out of it
         if "--low" in FLAGS:                                # one level more thinking than the conversation normally runs at
@@ -99,7 +127,7 @@ async def main():
             t0 = time.monotonic(); ended = t0; said = 0
             while time.monotonic() - t0 < seconds:
                 n = len([1 for _, k, _ in r.events if k == "answered"])
-                await r.say("Click the blue square.")
+                await r.say(f"Click the blue {THING}.")
                 said += 1
                 limit = time.monotonic() + 6
                 while time.monotonic() < limit and len([1 for _, k, _ in r.events if k == "answered"]) == n:
@@ -125,7 +153,12 @@ async def main():
         where = [(round(kw.get("x", 0)), round(kw.get("y", 0))) for t, m, kw in r.calls if m == "hid.click"]
         print("clicks made at (points):", where[:40])
         win = next(e for e in g if e["kind"] == "window")
-        print("squares were at:", [(win["x"] + e["cell"][0] * 40 + 20, win["y"] + e["cell"][1] * 40 + 20) for e in g if e["kind"] == "shown"][:40])
+        if BUTTONS:
+            print("blue buttons were at:", [(round(e["at"][0]), round(e["at"][1])) for e in g if e["kind"] == "shown"][:40])
+            print("misses:", [(e["on"], e.get("button")) for e in misses], "| checks", "on" if r.mgr.s.click_snap else "off")
+            print("told:", r.told[:30])
+        else:
+            print("squares were at:", [(win["x"] + e["cell"][0] * 40 + 20, win["y"] + e["cell"][1] * 40 + 20) for e in g if e["kind"] == "shown"][:40])
         if getattr(r, "bounce", None):
             print("clicks answered 'nothing is there':", r.bounce["bounced"])
         print("answers:", [(d[1], ) for t, k, d in r.events if k == "answered"][:30], "| pictures sent inside answers:", getattr(r, "pictures", "-"))

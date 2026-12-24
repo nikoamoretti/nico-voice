@@ -250,8 +250,13 @@ every answer (`--resend`) changed nothing, so it is not when the picture arrives
   first click was not followed by anything). The snap itself never fired in those runs: told where the screen changed, the
   model's second point was on the button each time. It is tested without the model (`tests/test_aim.py`).
 - A look is 115 ms on this Mac (capture) plus 7 ms (reading it), taken only on those paths.
-- Not covered: a wrong point that was never clicked before and whose click does change something. Not run: real clicks on a
-  real screen (`evals/click_test.py` draws on a canvas, which has no controls; Nico was at the Mac).
+- Not covered: a wrong point that was never clicked before and whose click does change something.
+- The same test with real clicks on the real screen: `evals/click_test.py each 40 --buttons` (`--nosnap` without the checks),
+  a window of real buttons (`click_test_buttons.swift`, compiled when run). Checked without the model: the Mac sees its 19
+  buttons exactly where they are, a real click on the blue one is a hit and on a grey one a miss. With the model it needs the
+  Mac to itself for a minute: two runs on 24 Dec measured nothing, the first because Nico was typing in another app and the
+  window was not in front (it now stops at once then), the second because his hand on the mouse cancelled it, as it should.
+  In both, Gemini's first point was 2 points from the blue button's middle.
 - `click_snap: false` turns all of it off. Do not make the host choose a point by itself from the places that changed.
 - A screen that keeps moving (a spinner, a video) is never "unchanged": the last two checks then do nothing, and
   `test_a_still_screen_is_still_at_the_size_the_conversation_uses` and skydive_e2e's "an unchanged screen is not sent again"
