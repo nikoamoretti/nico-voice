@@ -52,11 +52,34 @@ extension ActionExecutor {
         perms.isAppDenied(name) || NSRunningApplication(processIdentifier: pid).map { perms.isAppDenied($0) } ?? false
     }
 
+    /// Who draws the windows in which macOS asks the person something: a permission, a password, whether to open a download. They
+    /// lie over any app without being in front. A test click meant for a button under one answered it (24 Dec 2026).
+    static let askers: Set<String> = ["UserNotificationCenter", "SecurityAgent", "coreautha", "LocalAuthenticationRemoteService",
+                                      "universalAccessAuthWarn", "CoreServicesUIAgent"]
+
+    /// Such a window on the screen: at this point, or anywhere, since it takes the keyboard and Return presses its first button.
+    static func asker(in windows: [[String: Any]], at pt: CGPoint? = nil) -> String? {
+        for w in windows {
+            guard let name = w[kCGWindowOwnerName as String] as? String, askers.contains(name),
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
+            let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+            if r.width > 1, r.height > 1, pt.map(r.contains) ?? true { return name }
+        }
+        return nil
+    }
+
+    static let askedByMacOS = "macOS is asking the user something in a window of its own. Only they may answer it: say so, and wait"
+
+    private static func windows() -> [[String: Any]] {
+        CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    }
+
     /// Owner of the topmost normal window under a point, skipping this process's own HUD/cursor panels. Refuses when
     /// a denied app has anything there, at any level above that window: password popups float over normal windows.
     private func ownerOfWindow(at pt: CGPoint) throws -> (pid: pid_t, name: String)? {
         let opts = CGWindowListOption(arrayLiteral: .optionOnScreenOnly, .excludeDesktopElements)
         guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else { return nil }
+        if Self.asker(in: list, at: pt) != nil { throw RPCError.denied(Self.askedByMacOS) }
         for w in list {
             guard let b = w[kCGWindowBounds as String] as? [String: CGFloat],
                   CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0).contains(pt),
@@ -100,6 +123,7 @@ extension ActionExecutor {
 
     func checkTyping() throws {
         if IsSecureEventInputEnabled() { throw RPCError.denied("secure text input is active (password field); refusing to type") }
+        if Self.asker(in: Self.windows()) != nil { throw RPCError.denied(Self.askedByMacOS) }
         let front = NSWorkspace.shared.frontmostApplication
         guard let front, perms.isAppAllowed(front) else {
             throw RPCError.denied("frontmost app '\(front?.localizedName ?? "?")' is not allowed")

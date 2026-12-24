@@ -125,7 +125,7 @@ See `AGENTS.md` for the architecture and the rules a contributor must keep.
 ## Inside Skydive
 
 One continuous `gemini-4-live` session hears you through an echo-cancelled microphone, answers aloud (`live.voice_name`) and
-gets a picture whenever the screen changes. It reconnects by itself. The tools are `open_app`, `open_url`, `click_text`,
+gets a picture whenever the screen changes. It reconnects by itself. The tools are `open_app`, `open_url`, `click_text`, `click_control`, `click_number`,
 `list_controls`, `ax_action`, `click_xy`, `drag_xy`, `scroll_xy`, `type_text`, `press_hotkey`, `wait_ms`, `jxa_run`, `cli_run`,
 `undo_last`, the browser tools, `highlight_screen`, `run_desktop_task` and `end_session`; every action goes through the same
 host `PolicyGate`. Settings are under `live:` in `config/models.yaml`: `thinking_level: MINIMAL` is what makes it act within

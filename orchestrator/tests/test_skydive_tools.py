@@ -50,7 +50,7 @@ def of(daemon, method):
 
 # -- what the model is offered -------------------------------------------------------------------------
 def test_one_toolset_for_the_screen_in_front_of_the_user():
-    assert set(SPECS) == {"open_app", "open_url", "close_tab", "list_controls", "ax_action", "click_text", "click_xy", "drag_xy", "scroll_xy",
+    assert set(SPECS) - {"click_control", "click_number"} == {"open_app", "open_url", "close_tab", "list_controls", "ax_action", "click_text", "click_xy", "drag_xy", "scroll_xy",
                           "type_text", "press_hotkey", "wait_ms", "jxa_run", "cli_run", "undo_last", "highlight_screen", "end_session",
                           "list_tabs", "switch_tab", "read_page", "browser_nav", "run_desktop_task"}
     assert "negative dy scrolls down" in SPECS["scroll_xy"]["description"] and "dx" in SPECS["scroll_xy"]["properties"]
@@ -348,7 +348,7 @@ def test_skydive_tool_profile_exposes_focused_15_tools():
     full = {d.name for d in build_declarations("MINIMAL", "full")}
     assert skydive == SKYDIVE_TOOLS and len(skydive) == 15
     assert not (skydive & {"cli_run", "jxa_run", "list_controls", "ax_action", "drag_xy", "wait_ms", "undo_last"})
-    assert full == {t["name"] for t in TOOL_SPECS}
+    assert full == {t["name"] for t in TOOL_SPECS} - {"click_control", "click_number"}
 
 
 def test_spotlight_usable_path_filters_caches_and_helpers(tmp_path):

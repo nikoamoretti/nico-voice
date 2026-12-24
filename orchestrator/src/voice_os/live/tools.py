@@ -23,13 +23,14 @@ from ..plan import Step
 from ..safety.policy_gate import BUTTON_ROLES
 from .aim import ANSWER_S, SAME, Spots, changed_places, control_at, flat, moved, nearest, patch, pixels, unchanged
 from .coord_mapper import DisplayGeometry
+from .marks import Marks, near, shape
 
 APP_NAME = re.compile(r"^[\w .&+'\-]{1,60}$")
 ELEMENT_ID = re.compile(r"^e\d{1,4}$")
 
 # Tools that change what is on screen: a fresh frame follows them (if the pixels really changed).
-UI_MUTATING = {"open_app", "open_url", "close_tab", "switch_tab", "browser_nav", "ax_action", "click_text", "click_xy", "drag_xy", "scroll_xy", "type_text", "press_hotkey", "jxa_run",
-               "run_desktop_task"}
+UI_MUTATING = {"open_app", "open_url", "close_tab", "switch_tab", "browser_nav", "ax_action", "click_text", "click_control", "click_number", "click_xy", "drag_xy", "scroll_xy", "type_text",
+               "press_hotkey", "jxa_run", "run_desktop_task"}
 MAX_CONTROLS = 60
 LONG_OUTPUT = {"list_tabs": 4000, "read_page": 4000}      # web text the model asked to read: let it have all of it
 BROWSER_NAMES = ["chrome", "safari", "brave", "arc"]
@@ -53,6 +54,15 @@ TOOL_SPECS: list[dict[str, Any]] = [
      "have them the answer lists the lines and nothing is clicked: call again with more words.",
      "properties": {"text": {"type": "string"}, "button": {"type": "string", "enum": ["left", "right"]},
                     "clicks": {"type": "integer"}}, "required": ["text"]},
+    {"name": "click_control", "description": "Click an icon, button, box or field that shows no words. Say what it is or where it is, as the "
+     "user did ('bell icon', 'checkbox next to Bread', 'third icon in the toolbar'). If its name settles it, it is clicked. Otherwise "
+     "the answer is a picture with a number on every control: find the one meant and call click_number with its number.",
+     "properties": {"what": {"type": "string"}, "button": {"type": "string", "enum": ["left", "right"]},
+                    "clicks": {"type": "integer"}}, "required": ["what"]},
+    {"name": "click_number", "description": "Only right after click_control answered with a numbered picture: click the control with this "
+     "number on it. Numbers are good for that one request; never use one from memory.",
+     "properties": {"number": {"type": "integer"}, "button": {"type": "string", "enum": ["left", "right"]},
+                    "clicks": {"type": "integer"}}, "required": ["number"]},
     {"name": "click_xy", "description": "Click a point on the screenshot you were shown. x,y are 0..1000 (0,0 top-left; 1000,1000 bottom-right). "
      "For icons, images and controls with no words and no name. Not a second try for words click_text did not find.",
      "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "button": {"type": "string", "enum": ["left", "right"]},
@@ -125,13 +135,16 @@ SKYDIVE_TOOLS: frozenset[str] = frozenset({
 })
 
 
-def build_declarations(thinking_level: str = "LOW", tool_profile: str = "skydive") -> list[types.FunctionDeclaration]:
+def build_declarations(thinking_level: str = "LOW", tool_profile: str = "skydive", numbers: bool = False) -> list[types.FunctionDeclaration]:
     """At MINIMAL thinking tools block; above it they must be NON_BLOCKING (gemini-4-live rule)."""
     behavior = types.Behavior.BLOCKING if thinking_level == "MINIMAL" else types.Behavior.NON_BLOCKING
     allowed = SKYDIVE_TOOLS if tool_profile == "skydive" else None
     out = []
     for t in TOOL_SPECS:
-        if allowed is not None and t["name"] not in allowed:
+        if t["name"] in ("click_control", "click_number"):
+            if not numbers:
+                continue
+        elif allowed is not None and t["name"] not in allowed:
             continue
         params = {"type": "object", "properties": t["properties"], "required": t["required"]}
         out.append(types.FunctionDeclaration(name=t["name"], description=t["description"], parameters_json_schema=params,
@@ -148,9 +161,11 @@ class ToolResult:
     cap: int = 600
     refresh: bool = False                        # send a fresh screen frame before the answer, changed or not
     note: str = ""                               # from the host, not from what was read
+    note_cap: int = 300
     window: dict[str, str] = field(default_factory=dict)      # front_app / window_title after the action, from the host
     absent: bool = False                         # what was to be clicked is not on screen (yet): nothing was done
     picture: bool = False                        # the screen as it is now goes inside this answer
+    numbers: bool = False                        # and with it the list of the numbers in that picture
 
     def payload(self) -> dict[str, Any]:
         d: dict[str, Any] = {"ok": self.ok}
@@ -160,7 +175,7 @@ class ToolResult:
         else:
             d["error"] = (self.error or "failed")[:300]
         if self.note:
-            d["note"] = self.note[:300]
+            d["note"] = self.note[: self.note_cap]
         return {**d, **self.window}
 
 
@@ -171,6 +186,16 @@ STILL = ("The screen did not change after this click: it may have hit nothing. T
 STALE = ("NOT clicked: an earlier click went to this same place, and {}. The attached picture is the screen now. "
          "Find what the user asked for in it and call click_xy again now, with its position in this picture.")
 FRESH = "Do not reuse the numbers of an earlier click."
+WHICH = ("not clicked yet. In the attached picture every control has a yellow tag with a number, and the note lists them row by row, "
+         "left to right. Find {what} and call click_number with its number now, without a word. If you see it but it has no number, use click_xy on this "
+         "picture. If it is not on the screen, say so")
+NO_SUCH = ("not clicked: {n} is not a number on the screen now. Every control has a new number in the attached picture. Find what the "
+           "user asked for in it and in the note's list, and call click_number with its number now, without a word")
+# After a click that had worked the model pressed the same button again and again in one request, 30 times once (24 Dec 2026).
+ONCE = ("not clicked again: this was already clicked for this request, and that worked. It is done: say nothing and call nothing more, "
+        "unless something else the user asked for is left")
+REPEATEDLY = re.compile(r"\b(?:twice|thrice|double|triple|times|again|more|keep|until|each|every|repeatedly|two|three|four|five|six|seven|"
+                        r"eight|nine|ten|\d+|fois|encore|deux|trois|quatre|cinq|jusqu)\b", re.I)
 QUESTIONS = 2       # points of one request the host will question; after that, and after its first click, they are clicked as given
 
 
@@ -180,7 +205,7 @@ def _count(task: Any) -> None:
     except AttributeError:
         pass
 
-NEEDS_LABELS = {"ax_action", "click_text", "click_xy", "drag_xy", "type_text", "press_hotkey"}
+NEEDS_LABELS = {"ax_action", "click_text", "click_control", "click_number", "click_xy", "drag_xy", "type_text", "press_hotkey"}
 
 
 # -- clicking on words ---------------------------------------------------------------------------------
@@ -193,6 +218,8 @@ FILLER = frozenset("""
     sur les des une que qui est pour dans avec cette ces
     clique cliquer ouvre ouvrir appuie appuyer bouton lien onglet
     """.split())
+ARTICLES = frozenset("the a an le la les un une".split())
+KIND = ARTICLES | frozenset("icon button control symbol little small bouton icone petit petite".split())
 EXACT, PHRASE, CLEARLY = 1000, 600, 100        # the daemon's scores: the whole line, a line with the phrase in it, and a real lead
 HALF = 300                                     # under it, at most half the words asked for are in the line (1 of 2 scores 260)
 FIND_TEXT_S = 8.0
@@ -247,6 +274,13 @@ def pick_match(matches: list[dict[str, Any]], query: str, said: str) -> int | No
     return None
 
 
+def _press(a: dict[str, Any]) -> tuple[str, int]:
+    try:
+        return str(a.get("button") or "left"), int(a.get("clicks") or 1)
+    except (TypeError, ValueError, OverflowError):
+        return "left", 1
+
+
 def named_controls(world: dict[str, Any], query: str) -> list[dict[str, Any]]:
     """Controls whose accessibility name is the words asked for: a magnifier, a cross or an arrow shows no words to read."""
     asked = _words(query)
@@ -264,7 +298,7 @@ def named_controls(world: dict[str, Any], query: str) -> list[dict[str, Any]]:
             score = 800 - min(200, len(name) - len(asked))
         else:
             continue
-        out.append({"text": str(el.get("label")), "x": round(f[0] + f[2] / 2, 1), "y": round(f[1] + f[3] / 2, 1), "score": score})
+        out.append({"text": str(el.get("label")), "frame": f, "x": round(f[0] + f[2] / 2, 1), "y": round(f[1] + f[3] / 2, 1), "score": score})
     return out
 
 
@@ -290,6 +324,8 @@ class LiveToolRouter:
     snap: bool = False                          # a point beside one control is clicked on that control
     clock: Any = time.monotonic
     spots: Spots = field(default_factory=Spots)
+    marks: Marks = field(default_factory=Marks)     # the numbers shown to the model in this request
+    pressing: Any = None        # frame and name of the control the click by name or number under way is on
     clicked_from: bytes | None = None           # the screen, without the pointer, just before the last click on a point
     notes: dict[str, str] = field(default_factory=dict)
 
@@ -432,6 +468,57 @@ class LiveToolRouter:
         self.spots.add(px, py, jpeg, now)
         return px, py
 
+    def _named(self, world: dict[str, Any], a: dict[str, Any]) -> tuple[float, float, str] | ToolResult:
+        """The one control with this name; else the numbered picture, for the model to say which it is."""
+        what = " ".join(str(a.get("what") or "").split())[:60]
+        if not what:
+            return ToolResult(False, error="say what to click, as the user did")
+        if self.geometry is None or self.look is None:
+            return ToolResult(False, error="there is no picture of the screen; say you cannot see it")
+        # "Control Center" is a name; "the bell button" is a bell: what kind of thing it is counts as part of the name first
+        found = next((m for m in (named_controls(world, " ".join(w for w in _words(what) if w not in drop) or what)
+                                  for drop in (ARTICLES, KIND)) if m), [])
+        exact = [m for m in found if m["score"] >= EXACT]
+        if len(exact) == 1 and world.get("tree_complete", True):    # with controls unread there may be another of that name
+            self.pressing = tuple(exact[0]["frame"]), str(exact[0]["text"])
+            return float(exact[0]["x"]), float(exact[0]["y"]), str(exact[0]["text"])
+        self.marks.press = _press(a)
+        return ToolResult(False, picture=True, numbers=True, absent=not exact, error=WHICH.format(what=f"“{what}”"))
+
+    def _numbered(self, world: dict[str, Any], raw: Any, task: Any) -> tuple[float, float, str] | ToolResult:
+        """The control with this number, where it is now. Only a number shown in this request (`marks.py`), and only while the
+        same control is still there."""
+        try:
+            n = int(float(raw))
+        except (TypeError, ValueError, OverflowError):
+            n = None
+        mark = self.marks.live.get(n)
+        el = next((e for e in world.get("tree", []) or [] if e.get("role") == mark.role and str(e.get("label") or "") == mark.label
+                   and len(e.get("frame") or []) == 4 and near(e["frame"], mark.frame, SAME)), None) if mark else None
+        if el is not None and mark is not None and mark.among is not None and mark.among != shape(world):
+            # Rows moved up or scrolled: the cross in this place may be another row's, and only a name can tell. A screen that
+            # never stops changing is not questioned for ever.
+            asked = getattr(task, "numbers_questioned", 0)
+            if mark.among[0] != (world.get("frontmost") or {}).get("name") or not mark.label.strip() and asked < QUESTIONS:
+                if task is not None:
+                    task.numbers_questioned = asked + 1
+                el = None
+        if mark is None or el is None:
+            return ToolResult(False, picture=True, numbers=True, error=NO_SUCH.format(n=n if n is not None else "that"))
+        x, y, w, h = el["frame"]
+        self.pressing = tuple(el["frame"]), mark.label
+        return x + w / 2, y + h / 2, mark.label
+
+    def _pressed(self, task: Any) -> bool:
+        """The control about to be clicked was clicked in this request already, and the user did not ask for more than once.
+        "Next, then Finish" are two buttons in one place: a new name there counts when the user said it. "Unmute" does not."""
+        said = str(getattr(task, "utterance", "") or "")
+        frame, label = self.pressing
+        for f, was in getattr(task, "controls_clicked", None) or []:
+            if near(f, frame, SAME) and (label == was or not _words(label) or not set(_words(label)) <= set(_words(said))):
+                return not REPEATEDLY.search(said)
+        return False
+
     @staticmethod
     def focused_button(world: dict[str, Any]) -> str:
         """The button Return or space would press, if the keyboard focus is on one."""
@@ -557,6 +644,21 @@ class LiveToolRouter:
             return Step(id=sid, driver="hid", op="click", args={"x": px, "y": py, "button": str(a.get("button", "left")),
                         "clicks": int(a.get("clicks", 1)), "target_label": label, "window_title": title},
                         app=front, mutating=True, tier_hint=1)
+        if name in ("click_control", "click_number"):
+            found = self._named(world, a) if name == "click_control" else self._numbered(world, a.get("number"), task)
+            if isinstance(found, ToolResult):
+                return found
+            if self._pressed(task):
+                return ToolResult(True, ONCE)
+            px, py, label = found
+            under = self.label_at(world, px, py)        # what lies on top of it there is what would be pressed: the gate reads both
+            label = f"{under} {label}".strip() if under.lower() != label.lower() else label
+            button, clicks = _press(a)
+            if name == "click_number":                  # "right-click the bell" was said to click_control, which asked which one
+                button, clicks = (self.marks.press[0] if button == "left" else button), max(clicks, self.marks.press[1])
+            return Step(id=sid, driver="hid", op="click", args={"x": px, "y": py, "button": button,
+                        "clicks": clicks, "target_label": label, "window_title": title},
+                        app=front, mutating=True, tier_hint=1)
         if name in ("click_xy", "drag_xy", "scroll_xy"):
             g = self.geometry
             if g is None:
@@ -654,8 +756,12 @@ async def execute_tool(router: LiveToolRouter, task: Any, name: str, args: dict[
     # The page's language is the last thing the model sees before it speaks: a rule in the prompt lost to it one time in three.
     note = f"Answer in the language the user spoke, not the page's. They said: “{task.utterance[:120]}”" if name == "read_page" and task.utterance else ""
     note = note or router.notes.pop(step.id, "")
-    if name == "click_xy" and task is not None:
+    if name in UI_MUTATING - {"click_xy", "click_text", "click_control", "click_number"}:
+        router.marks.clear()                        # scrolled, typed, switched: what had a number may be somewhere else
+    if name in ("click_xy", "click_control", "click_number") and task is not None:
         try:
+            if name != "click_xy":
+                task.controls_clicked = [*(getattr(task, "controls_clicked", None) or []), router.pressing]
             task.point_clicked = True               # this request has clicked: its later points are not questioned
         except AttributeError:
             pass

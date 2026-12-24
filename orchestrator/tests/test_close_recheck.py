@@ -89,3 +89,24 @@ async def test_a_check_that_cannot_be_sent_lets_the_reply_through(talk):
     r.s.send_realtime_input = dead
     await r.push(server(input_text="Close it."), said("It is already closed."), END)
     assert len(r.spoken()) == 1 and r.mgr.interaction == "idle"
+
+
+async def test_already_clicked_is_sent_back_to_look_as_well(talk):
+    r = talk
+    await r.push(server(input_text="Click the blue button."), said("It is already clicked, so I did not click again."), END)
+    assert len(r.checks()) == 1 and "click it now" in r.checks()[0] and "close_tab" not in r.checks()[0]
+    assert not r.spoken() and r.mgr.interaction == "busy"
+    await r.push(said("I can't see a blue button."), END)
+    assert len(r.checks()) == 1 and len(r.spoken()) == 1
+
+
+@pytest.mark.parametrize("heard,reply", [
+    ("Click the blue button.", "I can't see a blue button."), ("Click it.", "Which one do you want clicked?"),
+    ("Did you click the blue button?", "Yes, it is already clicked."),
+    ("Click the blue button.", "I don't see a blue button, so I haven't clicked anything."),
+    ("Click the blue button.", "I don’t see one, nothing is selected."),
+])
+async def test_other_answers_about_clicking_are_spoken_as_they_are(talk, heard, reply):
+    r = talk
+    await r.push(server(input_text=heard), said(reply), END)
+    assert not r.checks() and r.spoken()

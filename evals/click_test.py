@@ -48,6 +48,7 @@ class Rig(E.Rig):
     async def over_game(self, x, y):
         w = await self.real("world.get_snapshot", include_tree=False)
         b = (w.get("window") or {}).get("bounds") or []
+        # the real daemon refuses a click on a macOS question over the window, and that is how this found out it had to
         return TITLE in str((w.get("window") or {}).get("title")) and len(b) == 4 and b[0] <= x <= b[0] + b[2] and b[1] <= y <= b[1] + b[3]
 
 
@@ -84,6 +85,7 @@ async def main():
         if TITLE not in str((w.get("window") or {}).get("title")):
             print("the test window is not in front (someone is using another app): nothing was run"); return
         r.mgr.s.click_recheck, r.mgr.s.click_snap = "--nosnap" not in FLAGS, "--snap" in FLAGS
+        r.mgr.s.click_numbers = "--nonumbers" not in FLAGS
         r.told = []                                         # what the host said about a click, beyond "ok"
         plain = r.mgr._respond
 
@@ -127,11 +129,13 @@ async def main():
         if mode == "each":                                   # one spoken request for every click
             t0 = time.monotonic(); ended = t0; said = 0
             while time.monotonic() - t0 < seconds:
-                n = len([1 for _, k, _ in r.events if k == "answered"])
+                # a click made, or a point refused; an answer that asks for a number is the middle of a request, not its end
+                over = (lambda: len([1 for _, k, d in r.events if k == "answered" and (d[1] or not r.mgr.s.click_numbers)]))
+                n = over()
                 await r.say(f"Click the blue {THING}.")
                 said += 1
-                limit = time.monotonic() + 6
-                while time.monotonic() < limit and len([1 for _, k, _ in r.events if k == "answered"]) == n:
+                limit = time.monotonic() + 7
+                while time.monotonic() < limit and over() == n:
                     await asyncio.sleep(0.02)
                 await asyncio.sleep(0.6)
             print("requests spoken:", said)
@@ -156,7 +160,7 @@ async def main():
         win = next(e for e in g if e["kind"] == "window")
         if BUTTONS:
             print("blue buttons were at:", [(round(e["at"][0]), round(e["at"][1])) for e in g if e["kind"] == "shown"][:40])
-            print("misses:", [(e["on"], e.get("button")) for e in misses], "| second look", "on" if r.mgr.s.click_recheck else "off", "| snap", "on" if r.mgr.s.click_snap else "off")
+            print("misses:", [(e["on"], e.get("button")) for e in misses], "| numbers", "on" if r.mgr.s.click_numbers else "off", "| second look", "on" if r.mgr.s.click_recheck else "off", "| snap", "on" if r.mgr.s.click_snap else "off")
             print("told:", r.told[:30])
         else:
             print("squares were at:", [(win["x"] + e["cell"][0] * 40 + 20, win["y"] + e["cell"][1] * 40 + 20) for e in g if e["kind"] == "shown"][:40])

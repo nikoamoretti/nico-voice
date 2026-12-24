@@ -143,40 +143,91 @@ final class AXTreeBridge: @unchecked Sendable {
         return nil
     }
 
-    /// Breadth-first prune. Budget: 150 interactive elements, depth 14, 150 ms.
-    func buildTree(pid: pid_t, maxElements: Int = AXTreeBridge.maxElements) -> [AXNode] {
+    /// Several attributes of one element in one question to its app: a browser page has hundreds of elements, and one question
+    /// per attribute ran out of time before it reached the page's own buttons. A missing attribute is nil.
+    static func attrs(_ el: AXUIElement, _ names: [String]) -> [AnyObject?] {
+        var out: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(el, names as CFArray, AXCopyMultipleAttributeOptions(), &out) == .success,
+              let got = out as? [AnyObject], got.count == names.count else { return Array(repeating: nil, count: names.count) }
+        return got.map { v in
+            if v is NSNull { return nil }
+            if CFGetTypeID(v) == AXValueGetTypeID(), AXValueGetType(v as! AXValue) == .axError { return nil }
+            return v
+        }
+    }
+
+    static func rect(_ position: AnyObject?, _ size: AnyObject?) -> CGRect {
+        var p = CGPoint.zero, s = CGSize.zero
+        if let v = position, CFGetTypeID(v) == AXValueGetTypeID() { AXValueGetValue(v as! AXValue, .cgPoint, &p) }
+        if let v = size, CFGetTypeID(v) == AXValueGetTypeID() { AXValueGetValue(v as! AXValue, .cgSize, &s) }
+        return CGRect(origin: p, size: s)
+    }
+
+    /// What scrolls hides what is outside it: the rows above and below are in the tree with the frames they would have.
+    static let clippingRoles: Set<String> = ["AXScrollArea", "AXWebArea"]
+    /// These hang outside the window they belong to.
+    static let floatingRoles: Set<String> = ["AXPopover", "AXMenu", "AXSheet", "AXDrawer"]
+    static let maxDepth = 60
+    static let minSide: CGFloat = 4
+
+    /// Breadth-first prune. Budget: 150 interactive elements, 4000 visited, 150 ms. Depth is only a guard against a loop: an
+    /// Electron window keeps its buttons 20 to 33 levels down, and at the old limit of 14 the Claude app showed 3 of 97 (24 Dec 2026).
+    /// A control's frame is the part of it that shows: the middle of a button half scrolled away can be on another button.
+    /// `complete` is false when a limit ended the walk first, so that nobody takes the one "Close" it reached for the only one.
+    func buildTree(pid: pid_t, maxElements: Int = AXTreeBridge.maxElements) -> (nodes: [AXNode], complete: Bool) {
         guard Self.isTrusted(), let win = focusedWindow(pid: pid) else {
             registry.with { $0.removeAll() }
-            return []
+            return ([], false)
         }
         let deadline = Date().addingTimeInterval(0.15)
+        let own = Self.attrs(win, ["AXPosition", "AXSize"])
+        let outer = Self.rect(own[0], own[1])
         var nodes: [AXNode] = []
         var refs: [String: AXRef] = [:]
-        var queue: [(AXUIElement, Int)] = [(win, 0)]
+        var queue: [(AXUIElement, Int, CGRect)] = [(win, 0, outer.isEmpty ? .infinite : outer)]
         var head = 0, visited = 0
+        func add(_ el: AXUIElement, _ role: String, _ r: CGRect, focused: Bool = false) {
+            let id = "e\(nodes.count + 1)"
+            let more = Self.attrs(el, ["AXValue", "AXEnabled", "AXFocused", "AXTitle", "AXDescription", "AXPlaceholderValue",
+                                       "AXHelp", "AXIdentifier"])
+            let value = (more[0] as? String).map { String($0.prefix(60)) } ?? (more[0] as? NSNumber)?.stringValue
+            var label = more[3...].lazy.compactMap { $0 as? String }.first { !$0.isEmpty }.map { String($0.prefix(80)) } ?? ""
+            if label.isEmpty { label = Self.label(el) }            // the name may be on another element
+            let frame = [r.minX, r.minY, r.width, r.height].map { (Double($0) * 10).rounded() / 10 }
+            nodes.append(AXNode(id: id, role: role, label: label, value: value, enabled: (more[1] as? NSNumber)?.boolValue ?? true,
+                                focused: focused || (more[2] as? NSNumber)?.boolValue ?? false, frame: frame))
+            refs[id] = AXRef(el: el, pid: pid)
+        }
         while head < queue.count, nodes.count < maxElements, visited < 4000, Date() < deadline {
-            let (el, depth) = queue[head]; head += 1; visited += 1
+            let (el, depth, within) = queue[head]; head += 1; visited += 1
             Self.quick(el)
-            let role = Self.string(el, "AXRole") ?? ""
-            if Self.interactiveRoles.contains(role) {
-                let id = "e\(nodes.count + 1)"
-                let value: String? = {
-                    if let s = Self.attr(el, "AXValue") as? String { return String(s.prefix(60)) }
-                    if let n = Self.attr(el, "AXValue") as? NSNumber { return n.stringValue }
-                    return nil
-                }()
-                let enabled = (Self.attr(el, "AXEnabled") as? NSNumber)?.boolValue ?? true
-                let focused = (Self.attr(el, "AXFocused") as? NSNumber)?.boolValue ?? false
-                nodes.append(AXNode(id: id, role: role, label: Self.label(el), value: value,
-                                    enabled: enabled, focused: focused, frame: Self.frame(el)))
-                refs[id] = AXRef(el: el, pid: pid)
+            let basic = Self.attrs(el, ["AXRole", "AXPosition", "AXSize", "AXChildren"])
+            let role = basic[0] as? String ?? ""
+            let clip = Self.floatingRoles.contains(role) ? CGRect.infinite : within
+            let r = Self.rect(basic[1], basic[2])
+            let sized = r.width > 0 && r.height > 0
+            if sized, !r.intersects(clip) { continue }             // scrolled out of view, with everything in it
+            let seen = sized ? r.intersection(clip) : r
+            // Under 4 points: a row scrolled out of an Electron list (squeezed flat), or a button that appears under the pointer.
+            if min(seen.width, seen.height) >= Self.minSide, Self.interactiveRoles.contains(role) {
+                add(el, role, seen)
             }
-            if depth < 14, let kids = Self.attr(el, "AXChildren") as? [AXUIElement] {
-                for k in kids { queue.append((k, depth + 1)) }
+            if depth < Self.maxDepth, let kids = basic[3] as? [AXUIElement] {
+                let inner = sized && Self.clippingRoles.contains(role) ? clip.intersection(r) : clip
+                for k in kids { queue.append((k, depth + 1, inner)) }
             }
         }
+        let complete = head == queue.count
+        // What Return or space would press is listed wherever it is, for the gate to read its name: scrolling a page does not move
+        // the focus. Out of view it has no size, so nothing can be clicked by it.
+        if !nodes.contains(where: \.focused), let f = Self.attr(AXUIElementCreateApplication(pid), "AXFocusedUIElement"),
+           CFGetTypeID(f) == AXUIElementGetTypeID() {
+            let el = f as! AXUIElement
+            Self.quick(el)
+            if let role = Self.string(el, "AXRole"), Self.interactiveRoles.contains(role) { add(el, role, .zero, focused: true) }
+        }
         registry.with { $0 = refs }
-        return nodes
+        return (nodes, complete)
     }
 
     func resolve(_ id: String) -> AXRef? { registry.value[id] }

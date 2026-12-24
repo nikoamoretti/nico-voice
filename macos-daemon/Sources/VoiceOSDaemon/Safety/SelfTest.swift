@@ -426,6 +426,14 @@ extension SelfTest {
         check("another size is all new", moved(100, [1, 2, 3], width: 192) == 3, "")
         check("the same tiles on another display are another picture", ScreenCapture.frameHash([1, 2], display: 1)
               != ScreenCapture.frameHash([1, 2], display: 2), "")
+        func window(_ owner: String, _ x: CGFloat, _ w: CGFloat = 260) -> [String: Any] {
+            [kCGWindowOwnerName as String: owner, kCGWindowBounds as String: ["X": x, "Y": 300, "Width": w, "Height": 280] as [String: CGFloat]]
+        }
+        let asked = [window("Notes", 0, 1200), window("UserNotificationCenter", 700)]
+        check("a click cannot answer what macOS asks", ActionExecutor.asker(in: asked, at: CGPoint(x: 800, y: 400)) != nil
+              && ActionExecutor.asker(in: asked, at: CGPoint(x: 100, y: 400)) == nil, "")
+        check("no key is sent while macOS asks", ActionExecutor.asker(in: asked) != nil && ActionExecutor.asker(in: [window("Notes", 0)]) == nil
+              && ActionExecutor.asker(in: [window("UserNotificationCenter", 0, 0)]) == nil, "")
         check("menubar stays away from every temporary socket", !MenuBarItem.shouldShow(socketPath: "/var/folders/x/T/vo/s.sock", env: [:]), "")
     }
 }

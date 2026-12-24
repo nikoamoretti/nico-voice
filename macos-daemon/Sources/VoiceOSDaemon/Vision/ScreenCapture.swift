@@ -1,6 +1,23 @@
 import Foundation
 import AppKit
 import ScreenCaptureKit
+
+/// Pictures being taken. macOS checks who asked for one after it is taken: a process that is gone by then cannot be recognised,
+/// and the user is asked whether to allow it to record the screen (24 Dec 2026). So the daemon leaves only when none is under way.
+enum Capturing {
+    private static let state = Locked<(busy: Int, leaving: Bool)>((0, false))
+    static func begin() throws {
+        let ok = state.with { s -> Bool in if s.leaving { return false }; s.busy += 1; return true }
+        if !ok { throw RPCError.failed("the daemon is stopping") }
+    }
+    static func end() { state.with { $0.busy -= 1 } }
+    /// No new picture from here on, and at most 1.5 s for the last one.
+    static func finish() async {
+        let had = state.with { s -> Bool in s.leaving = true; return s.busy > 0 }
+        for _ in 0..<60 where state.value.busy > 0 { try? await Task.sleep(nanoseconds: 25_000_000) }
+        if had { try? await Task.sleep(nanoseconds: 100_000_000) }      // its check comes just after the picture
+    }
+}
 import ImageIO
 import UniformTypeIdentifiers
 

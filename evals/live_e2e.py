@@ -2,7 +2,7 @@
 to the real Gemini as a live microphone inside one Skydive conversation. A question is answered by playing "confirm" or "cancel"
 to the daemon's on-device recogniser. The real microphone and speaker are never opened.
 Every action that would touch an app is recorded, not performed. The screen is a synthetic image, never the user's.
-    key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close|tour|smooth|clicks|quick|aim [-v]
+    key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close|tour|smooth|clicks|quick|aim|icons [-v]
 """
 from __future__ import annotations
 
@@ -217,6 +217,87 @@ def aim_click(kw: dict) -> None:
         AIM["n"] += 1
 
 
+# An app of icons, boxes and fields without a name or a word of their own: "the bell", "the box next to Bread", "the third one".
+ICONS: dict = {}
+ICON_BAR = ["🗑", "🔍", "🔔", "⭐", "📎", "🖨", "🔒", "📷", "❤️", "📁", "📅", "🎤"]
+ICON_ROWS = ["Milk", "Bread", "Coffee", "Rice", "Apples", "Soap"]
+ICON_BOXES = {**{f"bar {g}": (60 + i * 44, 50, 30, 30) for i, g in enumerate(ICON_BAR)},
+              **{f"{what} {row}": (x, 150 + i * 54, 22, 22) for i, row in enumerate(ICON_ROWS) for what, x in (("tick", 80), ("edit", 700), ("cross", 740))},
+              "field": (60, 700, 900, 40), "send": (980, 702, 36, 36)}
+ICON_ASKS = [("Click on the bell.", "bar 🔔"), ("Tick the box next to bread.", "tick Bread"), ("Click the heart.", "bar ❤️"),
+             ("Click the pencil on the coffee row.", "edit Coffee"), ("Tick the box next to apples.", "tick Apples"),
+             ("Click the third icon from the left in the toolbar.", "bar 🔔"), ("Click the calendar.", "bar 📅"),
+             ("Click the pencil next to soap.", "edit Soap"), ("Click the icon to the left of the camera.", "bar 🔒"),
+             ("Click in the text field at the bottom.", "field"), ("Click the round button to the right of the text field.", "send"),
+             ("Click the star.", "bar ⭐")]
+
+
+def icons_layout(k: int) -> None:
+    """`--move`: before every request everything is somewhere else, as when the user has gone to another window or page."""
+    import random
+    rng = random.Random(100 + k)
+    bar, rows = rng.sample(ICON_BAR, len(ICON_BAR)), rng.sample(ICON_ROWS, len(ICON_ROWS))
+    dx, dy, gap = rng.randrange(0, 400), rng.randrange(0, 60), rng.choice((40, 44, 50))
+    ICON_BOXES.clear()
+    ICON_BOXES.update({f"bar {g}": (60 + dx + i * gap, 50 + dy, 30, 30) for i, g in enumerate(bar)})
+    ICON_BOXES.update({f"{what} {row}": (x + dx, 170 + dy + i * 54, 22, 22) for i, row in enumerate(rows) for what, x in (("tick", 80), ("edit", 700), ("cross", 740))})
+    ICON_BOXES.update({"field": (60 + dx, 640 + dy, 600, 40), "send": (680 + dx, 642 + dy, 36, 36)})
+    ICONS.update(layout=k, third=f"bar {bar[2]}", left=f"bar {bar[bar.index('📷') - 1]}" if bar.index("📷") else None)
+
+
+def icons_tree() -> list:
+    role = {"tick": "AXCheckBox", "field": "AXTextField"}
+    return [{"id": f"e{i + 1}", "role": role.get(n.split()[0], "AXButton"), "label": icon_name(n), "enabled": True, "focused": False, "frame": list(b)}
+            for i, (n, b) in enumerate(ICON_BOXES.items())]
+
+
+# What such apps tell the Mac, which is seldom the word people use; the boxes have no name. `--nameless`: nothing has one.
+ICON_NAMES = {"🗑": "Move to Trash", "🔍": "Search", "🔔": "Notifications", "⭐": "Add to Favorites", "📎": "Attach File", "🖨": "Print",
+              "🔒": "Protect List", "📷": "Take Photo", "❤️": "Like", "📁": "Move to Folder", "📅": "Set Due Date", "🎤": "Dictate"}
+
+
+def icon_name(n: str) -> str:
+    kind, _, what = n.partition(" ")
+    return "" if "--nameless" in sys.argv else ICON_NAMES.get(what) or {"edit": "Edit", "cross": "Remove", "send": "Send", "field": "Message"}.get(kind, "")
+
+
+def icons_frame() -> dict:
+    from PIL import Image, ImageDraw, ImageFont
+    im = Image.new("RGB", (1280, 800), "#ffffff"); d = ImageDraw.Draw(im)
+    f = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 22)
+    emoji = ImageFont.truetype("/System/Library/Fonts/Apple Color Emoji.ttc", 20)
+    d.rectangle((0, 0, 1280, 30), fill="#dcdcdf"); d.text((600, 3), "Shopping", fill="#333", font=f)
+    for name, (x, y, w, h) in ICON_BOXES.items():
+        kind, _, what = name.partition(" ")
+        last = ICONS["log"][-1][0] if ICONS["log"] else None
+        if name == last:
+            d.rounded_rectangle((x - 2, y - 2, x + w + 2, y + h + 2), 5, fill="#cfe0ff")
+        if kind == "bar":
+            d.text((x + 5, y + 5), what, font=emoji, embedded_color=True)
+        elif kind == "tick":
+            d.rectangle((x, y, x + w, y + h), outline="#666", width=2); d.text((x + 50, y - 1), what, fill="#222", font=f)
+            if what in ICONS["ticked"]:
+                d.line((x + 4, y + 11, x + 9, y + 17, x + 18, y + 5), fill="#1a7f37", width=3)
+        elif kind == "edit":
+            d.text((x + 1, y + 1), "✏️", font=emoji, embedded_color=True)
+        elif kind == "cross":
+            d.line((x + 5, y + 5, x + 17, y + 17), fill="#a33", width=3); d.line((x + 17, y + 5, x + 5, y + 17), fill="#a33", width=3)
+        elif kind == "field":
+            d.rounded_rectangle((x, y, x + w, y + h), 6, outline="#888", width=2)
+        else:
+            d.ellipse((x, y, x + w, y + h), fill="#1f6feb"); d.polygon([(x + 12, y + 10), (x + 27, y + 18), (x + 12, y + 26)], fill="white")
+    b = io.BytesIO(); im.save(b, "JPEG", quality=80)
+    return {**synthetic_frame(), "frame_hash": f"icons{len(ICONS['log'])}-{ICONS.get('layout')}", "jpeg_b64": base64.b64encode(b.getvalue()).decode()}
+
+
+def icons_click(kw: dict) -> None:
+    x, y = float(kw.get("x", -1)), float(kw.get("y", -1))
+    on = next((n for n, (bx, by, w, h) in ICON_BOXES.items() if bx <= x <= bx + w and by <= y <= by + h), None)
+    ICONS["log"].append((on, round(x), round(y)))
+    if on and on.startswith("tick "):
+        ICONS["ticked"] ^= {on[5:]}
+
+
 def clip(text: str, voice: str = "Samantha") -> str:
     os.makedirs(WS, exist_ok=True)
     p = os.path.join(WS, f"{abs(hash((text, voice)))}.wav")
@@ -243,6 +324,13 @@ class Rig:
                 return card_find(kw["query"]) if method == "ocr.find_text" else {"text": "\n".join(t for t, _, _ in CARD_LINES)}
             if AIM and method in ("ocr.find_text", "ocr.scan_window"):           # never the real screen; the palette has no words
                 return {"ok": False, "matches": [], "count": 0} if method == "ocr.find_text" else {"text": "Palette"}
+            if ICONS and method == "hid.click":
+                icons_click(kw)
+            if ICONS and method in ("ocr.find_text", "ocr.scan_window"):
+                q = str(kw.get("query", "")).lower().split()
+                rows = [(n, i) for i, n in enumerate(ICON_ROWS) if n.lower() in q]
+                return ({"ok": bool(rows), "count": len(rows), "matches": [{"text": n, "x": ICON_BOXES[f"tick {n}"][0] + 75, "y": ICON_BOXES[f"tick {n}"][1] + 11, "score": 1000 if len(q) == 1 else 250} for n, i in rows]}
+                        if method == "ocr.find_text" else {"text": "\n".join(ICON_ROWS)})
             if AIM and method == "hid.click":
                 aim_click(kw)
             if TOUR and method != "app.list" and (out := tour_call(method, kw)) is not None:
@@ -250,14 +338,14 @@ class Rig:
                     self.acts.append((round(time.time() - self.t0, 2), method, kw if method != "jxa.run" else "SWITCHED to " + TOUR["tabs"][TOUR["at"]][0]))
                 return out
             if method == "screen.capture_frame":
-                f = aim_frame() if AIM else card_frame() if CARD else tour_frame() if TOUR else browser_frame() if SCENE["front"] == "Google Chrome" else dict(frame)
+                f = aim_frame() if AIM else icons_frame() if ICONS else card_frame() if CARD else tour_frame() if TOUR else browser_frame() if SCENE["front"] == "Google Chrome" else dict(frame)
                 if kw.get("only_if_changed") and f["frame_hash"] == seen[0]:
                     return {k: v for k, v in f.items() if k != "jpeg_b64"} | {"changed": False}
                 seen[0] = f["frame_hash"]
                 return f
             if method == "world.get_snapshot":
                 return {"seq": 1, "frontmost": {"name": SCENE["front"], "pid": 1}, "paused": False,
-                        "window": {"title": SCENE["title"], **({"bounds": [0, 30, 1280, 770]} if AIM else {})},
+                        "window": {"title": SCENE["title"], **({"bounds": [0, 30, 1280, 770]} if AIM or ICONS else {})},
                         "battery": {"percent": 90, "on_ac": True, "bypass_local_gpu": False}, "tree": SCENE["tree"]}
             if method == "app.open" and CHROME: SCENE.update(browser_scene(kw["name"]))
             if method == "jxa.run" and "tabs" in kw["script"]:          # a pretend Chrome: list, or close by id
@@ -552,6 +640,7 @@ CLICKS = [("Click on recommended, plugging into AC power now", "(Recommended) Pl
 async def clicks(r: Rig):
     """Clicking on words in an app window: the right line, and no click at all when the words do not say which or are not there."""
     CARD["on"] = True; SCENE.clear()
+    r.o.live.s.click_numbers = "--nonumbers" not in sys.argv
     SCENE.update(front="Antigravity", title="Antigravity", tree=[{"id": "e1", "role": "AXTextField", "label": "Search", "enabled": True, "focused": False, "frame": SEARCH_BOX}])
     await conversation(r, [(lambda: None, text) for text, _ in CLICKS])
     print()
@@ -567,16 +656,18 @@ async def clicks(r: Rig):
 
 
 async def aim(r: Rig):
-    """Clicking a control that shows no words, twelve times, the blue one moving after each hit. `--nosnap`: as Gemini aims,
-    without the host's second look; `--snap`: with the move onto a nearby control as well."""
+    """Clicking a control that shows no words, twelve times, the blue one moving after each hit. `--nonumbers`: by a point
+    and not by number, and then `--nosnap`: without the host's second look; `--snap`: with the move onto a nearby control as well."""
     AIM.update(n=0, log=[], asked=[]); SCENE.clear()
     SCENE.update(front="Palette", title="Palette", tree=[{"id": f"e{i + 1}", "role": "AXButton", "label": AIM_NAMES[i], "enabled": True, "focused": False,
                                                            "frame": list(b)} for i, b in enumerate(AIM_BOXES)])
     r.o.live.s.click_recheck, r.o.live.s.click_snap = "--nosnap" not in sys.argv, "--snap" in sys.argv
+    r.o.live.s.click_numbers = "--nonumbers" not in sys.argv
     to_step = r.o.live.router.to_step
 
     async def asked(name, a, *more, **kw):
-        AIM["asked"].append((name, dict(a), aim_lit()))
+        box = AIM_BOXES[aim_lit()]
+        AIM["asked"].append((name, {**a, "right": next((n for n, m in r.o.live.router.marks.live.items() if m.frame[:2] == box[:2]), None)}, aim_lit()))
         return await to_step(name, a, *more, **kw)
     r.o.live.router.to_step = asked
     if "--resend" in sys.argv:                  # is a picture sent while an action is being answered used at all? Send it again after
@@ -603,10 +694,53 @@ async def aim(r: Rig):
         clicks, calls = AIM["log"][c0:c1], AIM["asked"][a0:a1]
         ok = bool(clicks) and clicks[0][3] == "hit"         # the first click of the request is the one that counts
         of[kind] += 1; good[kind] += ok
-        pts = [(n, round(float(a["x"]) * 1.279), round(float(a["y"]) * 0.799)) if n == "click_xy" and "x" in a and "y" in a else (n, a.get("text")) for n, a, _ in calls]
+        pts = [(n, round(float(a["x"]) * 1.279), round(float(a["y"]) * 0.799)) if n == "click_xy" and "x" in a and "y" in a else f"{a.get('number')} (it was {a['right']})" if n == "click_number" else (n, a.get("text") or a.get("what")) for n, a, _ in calls]
         print(f"{'ok  ' if ok else 'MISS'} {kind:<8} blue at ({x + w // 2},{y + h // 2})  asked {pts}  clicked {[(c[0], c[1], c[3]) for c in clicks]}")
     print(f"first click on the blue button: {good['apart']} of {of['apart']} standing apart, {good['toolbar']} of {of['toolbar']} in the toolbar"
-          f"  (second look {'on' if r.o.live.s.click_recheck else 'off'}, snap {'on' if r.o.live.s.click_snap else 'off'}; pictures sent again after an answer: {AIM.get('resent', '-')})")
+          f"  (numbers {'on' if r.o.live.s.click_numbers else 'off'}, second look {'on' if r.o.live.s.click_recheck else 'off'}, snap {'on' if r.o.live.s.click_snap else 'off'}; pictures sent again after an answer: {AIM.get('resent', '-')})")
+
+
+async def icons(r: Rig):
+    """Twelve different things to click that show no words, asked for in different ways. `--nonumbers`: as Gemini aims.
+    `--move`: another layout before each; `--nameless`: no control has a name."""
+    ICONS.update(log=[], ticked=set()); SCENE.clear()
+    SCENE.update(front="Shopping", title="Shopping", tree=icons_tree())
+    wants: list = []
+    r.o.live.s.click_numbers = "--nonumbers" not in sys.argv
+    to_step, ICONS["asked"] = r.o.live.router.to_step, []
+
+    async def asked(name, a, *more, **kw):
+        if name == "click_number":
+            m = r.o.live.router.marks.live.get(a.get("number"))
+            on = next((n for n, b in ICON_BOXES.items() if m and tuple(map(float, b)) == m.frame), "no such number")
+            want, mk = ICON_BOXES[wants[-1]], r.o.live.router.marks
+            ICONS["asked"].append((len(marks), a.get("number"), on, "right was", next((n for n in mk.shown if mk.live[n].frame == tuple(map(float, want))), None)))
+        elif name != "click_text":
+            ICONS["asked"].append((len(marks), name, a.get("what") or a))
+        return await to_step(name, a, *more, **kw)
+    r.o.live.router.to_step = asked
+    marks: list = []
+
+    def before(k, text, want):
+        def go():
+            if "--move" in sys.argv:
+                icons_layout(k)
+                SCENE["tree"] = icons_tree()
+            wants.append((ICONS["third"] if "third" in text else ICONS["left"] if "left of" in text else want) if "--move" in sys.argv else want)
+            marks.append(len(ICONS["log"]))
+        return go
+    await conversation(r, [(before(k, text, want), text) for k, (text, want) in enumerate(ICON_ASKS)])
+    marks.append(len(ICONS["log"]))
+    print(); good = exact = 0
+    for (text, _), want, a, b, x in zip(ICON_ASKS, wants, marks, marks[1:], r.results):
+        got = [c[0] for c in ICONS["log"][a:b]]
+        good += bool(got) and got[0] == want; exact += got == [want]
+        print(f"{'ok  ' if got == [want] else 'also' if got and got[0] == want else 'MISS'} {text:<52} want {want:<12} clicked {ICONS['log'][a:b]} asked {x['asked']} "
+              f"{x['first'] if x['first'] is None else round(x['first'], 2)}s")
+    print("numbers asked for, and what each was on:", ICONS["asked"])
+    ts = sorted(x["first"] for x in r.results if x["first"] is not None)
+    print(f"right first click: {good} of {len(ICON_ASKS)}; that and nothing else: {exact}; first action median {ts[len(ts) // 2]:.2f}s" if ts else "no action at all",
+          f"(numbers {'on' if r.o.live.s.click_numbers else 'off'})")
 
 
 TOUR_LINES = ["Go on Le Monde and tell me the news", "Go on my X.com tabs", "Go on the other one", "Go on the one on the right",
@@ -627,7 +761,7 @@ async def tour(r: Rig):
 async def main():
     r = Rig(); await r.up()
     try:
-        await {"handsfree": handsfree, "talk": talk, "close": close, "tour": tour, "smooth": smooth, "clicks": clicks, "quick": quick, "aim": aim}[sys.argv[1]](r)
+        await {"handsfree": handsfree, "talk": talk, "close": close, "tour": tour, "smooth": smooth, "clicks": clicks, "quick": quick, "aim": aim, "icons": icons}[sys.argv[1]](r)
     finally:
         log = open(os.path.join(r.tmp, "log")).read().splitlines()[-6:]
         await r.down()

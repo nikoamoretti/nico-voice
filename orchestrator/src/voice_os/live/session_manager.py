@@ -43,7 +43,7 @@ STALE_WORDS_S = 1.5                     # after a takeover, words this soon are 
 SENTENCE_GAP_S = 4.0                    # words this far apart are two requests, even if the model ignored the first
 # Actions asked for together ("click this, then that"): these find their own place on the screen, so they follow the one before
 # after `chain_settle_ms`, with no picture between. Anything after an app or a page is opened waits for the screen as before.
-FOLLOWS_AT_ONCE = frozenset({"click_text", "click_xy", "scroll_xy", "switch_tab", "close_tab", "highlight_screen"})
+FOLLOWS_AT_ONCE = frozenset({"click_text", "click_control", "click_number", "click_xy", "scroll_xy", "switch_tab", "close_tab", "highlight_screen"})
 LOADS = frozenset({"open_app", "open_url", "browser_nav", "run_desktop_task"})
 QUICK_KEEP_S = 5.0                      # Gemini's own call for words the Mac already acted on comes within about a second
 QUICK_READ_S = 1.5                      # the Mac's recogniser answers in about 0.1 s; past this the moment has gone
@@ -53,6 +53,21 @@ ANSWER_SILENCE_S = 1.2                  # and it is judged only once nothing mor
 WAITING = "not run: waiting for the user's answer to the confirmation on screen; do not call anything until they answer"
 GOODBYES = {" ".join(normalize(p)) for p in ("goodbye", "good bye", "bye bye", "goodbye skydive", "goodbye gemini",
                                              "go to sleep", "stop listening")}
+# Words that can end a conversation, in the ways people say it. Gemini hung up by itself after a click that had worked, with
+# nobody having said goodbye (24 Dec 2026): `end_session` needs one of these in the user's own words, when there are any.
+LEAVING = frozenset("""goodbye bye good night sleep stop listening end session conversation close quit exit done finished finish off
+    later tomorrow soon thanks thank all enough pause hang shut quiet hush disconnect leave ciao au revoir bonne nuit bientot demain merci
+    fini termine arrete dors tais raccroche deconnecte eteins tout away""".split()) - {"good", "now", "off"}
+
+
+def _plain(said: str) -> str:
+    return unicodedata.normalize("NFKD", said.replace("’", "'")).encode("ascii", "ignore").decode()
+
+
+NOT_ASKED = "not ended: the user did not say goodbye. Go on listening, and say nothing"
+# A picture in an answer does not follow the conversation's own `media_resolution`: without this the tags on small icons were misread.
+DETAIL = types.PartMediaResolution(level=types.PartMediaResolutionLevel.MEDIA_RESOLUTION_ULTRA_HIGH)
+NO_CONTROLS = "not clicked yet: this app does not tell the Mac where its controls are, so there are no numbers: use click_xy on this picture"
 STOPPED = "not run: the user said stop; do nothing more until they ask for something else"
 STOP_CLAUSES = {" ".join(normalize(p)) for p in ("stop", "stop it", "stop that", "stop everything", "stop stop", "cancel", "cancel it",
                                                  "cancel that", "never mind", "nevermind", "don't do that", "don't do it")}
@@ -66,8 +81,8 @@ def bare_stop(said: str) -> bool:
 
 
 # Tools that only do something: when they worked, the screen shows it and no sentence is needed.
-DOING = frozenset({"open_app", "ax_action", "click_text", "click_xy", "drag_xy", "scroll_xy", "type_text", "press_hotkey", "open_url",
-                   "close_tab", "switch_tab", "browser_nav", "undo_last", "wait_ms", "highlight_screen"})
+DOING = frozenset({"open_app", "ax_action", "click_text", "click_control", "click_number", "click_xy", "drag_xy", "scroll_xy", "type_text",
+                   "press_hotkey", "open_url", "close_tab", "switch_tab", "browser_nav", "undo_last", "wait_ms", "highlight_screen"})
 WANTS_WORDS = re.compile(
     r"\b(?:what|whats|which|who|whos|whose|where|when|why|how|tell|say|says|read|explain|describe|summari[sz]e|summary|mean|means|"
     r"is (?:there|it|this|that)|are (?:there|they|these|those)|do you|does|did|"
@@ -117,6 +132,22 @@ LOOK_AGAIN = ("[Host check, not the user speaking] You answered without calling 
 def asks_to_close(said: str) -> bool:
     words = normalize(said)
     return len(words) > 1 and words[0] == "close"
+
+
+# The same for a click (24 Dec 2026): asked twice for "the blue button", it said "it is already clicked" five times running
+# while another button had turned blue.
+# "I don't see a blue button, so I haven't clicked" is an honest answer, and is spoken.
+CLICKED_CLAIM = re.compile(r"\b(?:already|deja)\b|^(?!.*(?:\b(?:not|no|nothing|never|cannot|cant|pas)\b|n'?t\b)).*\b(?:clicked|pressed|ticked|selected)\b",
+                           re.I | re.S)
+CLICK_AGAIN = ("[Host check, not the user speaking] You answered without calling a tool, so nothing was clicked, and your answer was not "
+               "spoken. The user is asking for a click now, whatever was clicked before. They said: {said!r}. Find it in the newest "
+               "picture and click it now.")
+CLICK_VERBS = frozenset({"click", "press", "tap", "tick", "clique", "cliquer", "appuie", "coche"})
+
+
+def asks_to_click(said: str) -> bool:
+    words = normalize(said)
+    return len(words) > 1 and words[0] in CLICK_VERBS
 
 
 ENDED = {"quiet": "nothing said for a while", "inactive": "no microphone audio", "max_age": "it had been open for a long time",
@@ -401,6 +432,16 @@ class LiveSessionManager:
                     self._ui("No screenshot", str(e)[:100], "error")
                 return False
 
+    async def _with_numbers(self, jpeg: bytes) -> bytes:
+        """The picture with a number beside each control of the window in front, for the answer to click_control."""
+        try:
+            world = await self.router._world()
+            if self.orch.gate.is_denied_app((world.get("frontmost") or {}).get("name") or ""):
+                world = {}
+            return await asyncio.to_thread(self.router.marks.draw, jpeg, self.router.geometry, world, self.s.jpeg_quality)
+        except Exception:  # noqa: BLE001  no numbers: the model still has the picture
+            return jpeg
+
     async def tick_video(self) -> None:
         if self.active and self.is_open:
             await self._send_frame()
@@ -571,6 +612,7 @@ class LiveSessionManager:
         # everything the next session could touch is reset here, before the first await
         self.gate.reset()
         self.router.spots.clear()
+        self.router.marks.clear()
         self.router.clicked_from = None
         self.router.notes.clear()
         self.task, self.interaction, self._halted, self._finish_due = None, "idle", False, False
@@ -967,8 +1009,10 @@ class LiveSessionManager:
 
     # -- answers from memory --------------------------------------------------------------------------------
     def _holding(self) -> bool:
-        """Asked to close something, and no tool called yet: a reply now can only come from memory, and the page may be back."""
-        return not self._turn_calls and not self._rechecked and self.task is not None and asks_to_close(self.task.utterance)
+        """Asked to close or click something, and no tool called yet: a reply now can only come from memory, and the page may be
+        back, or the button may be another one."""
+        return (not self._turn_calls and not self._rechecked and self.task is not None
+                and (asks_to_close(self.task.utterance) or asks_to_click(self.task.utterance)))
 
     def _waiting(self) -> bool:
         """The words stop where a sentence cannot ("open the", "click on"): the user is probably still talking. What Gemini says
@@ -992,13 +1036,17 @@ class LiveSessionManager:
                 self._play.put_nowait((self._play_gen, data))
 
     async def _look_again(self) -> bool:
-        """Send a "that is already closed" nobody checked back to be checked. Once per request; Gemini still decides what to do."""
+        """Send a "that is already closed" (or clicked) nobody checked back to be checked. Once per request; Gemini still decides what to do."""
         reply = "".join(self._reply).strip()
-        if not self._holding() or self._halted or self.session is None or reply.endswith("?") or not CLOSED_CLAIM.search(reply):
+        if not self._holding() or self._halted or self.session is None or reply.endswith("?"):
             return False
         task = self.task
+        claim, again = (CLOSED_CLAIM, LOOK_AGAIN) if asks_to_close(task.utterance) else (CLICKED_CLAIM, CLICK_AGAIN)
+        plain = unicodedata.normalize("NFKD", reply).encode("ascii", "ignore").decode()
+        if not claim.search(plain):
+            return False
         try:
-            await self.session.send_realtime_input(text=LOOK_AGAIN.format(said=task.utterance[:120]))
+            await self.session.send_realtime_input(text=again.format(said=task.utterance[:120]))
         except Exception:  # noqa: BLE001  then the unchecked answer is better than none
             return False
         if self.task is task:
@@ -1069,6 +1117,7 @@ class LiveSessionManager:
         self._absorb(self.task)
         self._reset_turn()
         self._words_closed = False
+        self.router.marks.clear()               # numbers shown for the last request are good for nothing now
         self.task = self.orch.new_task(uuid.uuid4().hex[:8], utterance)
         self._inherit(self.task)
         if self.stats.frames_sent:
@@ -1214,13 +1263,17 @@ class LiveSessionManager:
             return
         if self.session is not None:
             try:
-                seen = [types.FunctionResponsePart(inline_data=types.FunctionResponseBlob(data=picture, mime_type="image/jpeg"))] if picture else None
+                seen = [types.FunctionResponsePart(inline_data=types.FunctionResponseBlob(data=picture, mime_type="image/jpeg"),
+                                                   media_resolution=DETAIL)] if picture else None
                 await self.session.send_tool_response(
                     function_responses=[types.FunctionResponse(id=fc.id, name=fc.name, response=payload, parts=seen)])
                 return
             except Exception as e:  # noqa: BLE001
                 self.answer_error = f"{type(e).__name__}: {e}"[:300]
         if self.active:                                     # reconnecting: the resumed session still expects it
+            if picture and not payload.get("ok"):           # "find it in the attached picture", and no picture would be with it
+                self.router.marks.clear()
+                payload = {"ok": False, "error": "not clicked: the connection was being renewed. Call it again now"}
             self._unsent.append((fc, payload))
 
     async def _flush_unsent(self) -> None:
@@ -1238,6 +1291,13 @@ class LiveSessionManager:
             await self._respond(fc, {"ok": False, "error": TOOK_OVER + "; do nothing more until they speak"})
             return
         if fc.name == "end_session":
+            said = _plain(task.utterance) if task is not None else ""
+            words = normalize(said)
+            # Only after something was done, or when asked to do something: people end a conversation in more ways than a list has.
+            if words and (self._did or words[0] in BARE_VERBS | CLICK_VERBS) and not set(words) & LEAVING:
+                self.recent.append("end_session refused")
+                await self._respond(fc, {"ok": False, "error": NOT_ASKED})
+                return
             await self._respond(fc, {"ok": True, "output": "ending"})
             if self.active:
                 self._spawn(self.stop_session("goodbye"))
@@ -1310,6 +1370,17 @@ class LiveSessionManager:
             if still and res.ok and fc.name == "click_xy":
                 res.note = (res.note + ". " if res.note else "") + STILL
             seen = still or (await self._picture() if (res.picture or self.s.picture_in_answer and res.mutated) and not quick else None)
+            if res.numbers and not seen:
+                res.error = "not clicked: the screen could not be pictured. Say so"
+            elif res.numbers:
+                self.router.marks.shown = []
+                seen = await self._with_numbers(seen)
+                shown = self.router.marks.listing()
+                if shown:
+                    res.note, res.note_cap = shown, 3500
+                    task.ctx.mark_tainted(shown, "ax_tree")         # names off the screen, as in list_controls
+                else:
+                    res.error = NO_CONTROLS
             await self._respond(fc, res.payload(), seen)
             if res.ok and fc.id in self._cancelled and task.confirmations:
                 await self._send_note(f"[Host note, not the user speaking] The user confirmed, and {fc.name} was done.")

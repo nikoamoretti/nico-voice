@@ -85,6 +85,7 @@ live:
   quick_commands: true              # "scroll down", "next tab", "go back", "open Chrome": done by the Mac about 0.3 s after you stop, not by Gemini at 0.8 s
   quick_silence_ms: 200             # quiet after a short sentence before the Mac's recogniser reads it; if you go on talking, nothing is done
   click_recheck: true               # a place clicked before is looked at again before it is clicked again (live/aim.py)
+  click_numbers: true               # things without words: named by Gemini, then chosen by number in a fresh picture (live/marks.py). false: it gives a point
   click_snap: false                 # a point on nothing beside one control is clicked on it: on the real screen it chose a wrong button twice
   silence_duration_ms: 500          # the pause that ends your sentence. Longer if it acts on half a sentence; each 100 ms is 100 ms of delay
   start_of_speech_sensitivity: "UNSPECIFIED" # HIGH | LOW | UNSPECIFIED (HIGH gets stuck on room noise)

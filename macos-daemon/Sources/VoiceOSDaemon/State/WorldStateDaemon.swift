@@ -41,6 +41,7 @@ struct WorldState: Sendable {
     var clipboardChange = 0
     var battery = BatteryState()
     var tree: [AXNode] = []
+    var treeComplete = false    // every control on show was reached before a limit ended the walk
     var treeTs = 0.0
     var updatedMs = 0.0
 }
@@ -76,6 +77,7 @@ final class WorldStateDaemon {
             "ax_trusted": AXTreeBridge.isTrusted(),
             "paused": paused,
             "tree_ts_ms": s.treeTs,
+            "tree_complete": s.treeComplete,
         ]
         if includeTree { o["tree"] = s.hidden ? [] : s.tree.map(\.json) }
         else { o["tree_count"] = s.hidden ? 0 : s.tree.count }
@@ -232,9 +234,9 @@ final class WorldStateDaemon {
         let st = state
         let cb = onChange
         let item = DispatchWorkItem { @Sendable in
-            let nodes = bridge.buildTree(pid: pid)
+            let read = bridge.buildTree(pid: pid)
             st.with {
-                if $0.pid == pid { $0.tree = nodes; $0.treeTs = nowMs(); $0.seq += 1; $0.updatedMs = nowMs() }
+                if $0.pid == pid { $0.tree = read.nodes; $0.treeComplete = read.complete; $0.treeTs = nowMs(); $0.seq += 1; $0.updatedMs = nowMs() }
             }
             cb?(reason)
         }
@@ -246,11 +248,11 @@ final class WorldStateDaemon {
     func rebuildNow() async {
         let pid = state.value.pid
         let bridge = ax
-        let nodes = await withCheckedContinuation { (c: CheckedContinuation<[AXNode], Never>) in
+        let read = await withCheckedContinuation { (c: CheckedContinuation<(nodes: [AXNode], complete: Bool), Never>) in
             axQueue.async { c.resume(returning: bridge.buildTree(pid: pid)) }
         }
         state.with {                                    // another app may have come to the front while this one was read
-            if $0.pid == pid { $0.tree = nodes; $0.treeTs = nowMs(); $0.seq += 1; $0.updatedMs = nowMs() }
+            if $0.pid == pid { $0.tree = read.nodes; $0.treeComplete = read.complete; $0.treeTs = nowMs(); $0.seq += 1; $0.updatedMs = nowMs() }
         }
     }
 

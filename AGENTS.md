@@ -43,6 +43,9 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - Denied in both modes: `denied_paths`, `denied_apps` (password managers, Keychain Access, Passwords; their windows and controls are also left out of screenshots and the AX tree), non-http(s) addresses, JS exfiltration, `key` and `security`, typing while secure input is on.
 - Model-written JXA and terminal input run unasked only in recognised harmless shapes (`harmless_script`, `risky_shell_line`). Do not turn either back into a list of bad patterns.
 - Browser automation: isolated profile `~/.voice-os/chrome-profile`, debugging pipe or loopback port for that profile only.
+- What macOS itself asks (`ActionExecutor.askers`: permissions, passwords, "open this download?") is the user's to answer. The
+  daemon refuses a click on such a window, and any key while one is on the screen: it takes the keyboard without being the app in
+  front, and Return presses its first button. A test click aimed at a button under one had answered it (24 Dec 2026).
 - Reversibility gate: Tier 0 read-only auto-runs. Tier 1 reversible mutation auto-runs after an APFS `cp -cR` snapshot into `~/.voice-os/snapshots/<task_id>`; "undo last" is a Tier-0 alias. Tier 2 (irreversible, or tainted data reaching a sink) hard-pauses, shows the diff in the HUD, plays the confirm earcon, and needs a spoken "confirm" or physical Return.
 - Kill switch (`KillSwitch.swift`): double-tap Escape within 300 ms or ⌃⌥⌘K. Clears actuation queues, SIGTERM then SIGKILL on children, pauses the orchestrator, red HUD banner. No LLM involved.
 - Mouse takeover (`Takeover.swift`): while the agent is operating the desktop (or `takeover.arm` is on), moving the real mouse more than 90 points or clicking cancels what is running and refuses new actuation until 1.5 s after the mouse stops. Not a pause: listening continues. Every event the daemon synthesizes goes through `emit` and carries the `VOS1` tag; a confirmation Return must be untagged and from the keyboard.
@@ -131,6 +134,8 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - The daemon starts one client's requests in the order they were sent (`UnixSocketServer.begin`); answers go out through the outbox.
 - Clicks, typing and hotkeys are judged on controls read at that moment (`world.get_snapshot fresh`), since scrolling sends no
   notification. `ax.perform` with `expect_label` refuses a control whose number has been handed to another one.
+- The daemon leaves only when no picture is being taken (`Capturing.finish`). Stopped in the middle of one, macOS cannot tell who
+  asked and shows the user "allow … to record the screen" (24 Dec 2026).
 - If the daemon goes away the orchestrator says so and exits. File locks are held for one step, never for a whole task.
 
 ## Speed against OpenAI's Skydive (explored 23 Dec 2026)
@@ -226,7 +231,57 @@ called `run_desktop_task` (0 times in activity.log to 23 Dec): the conversation'
   one of three "recommended" options (before the prompt rule to ask), and a French line read by the English test voice, where
   nothing was clicked.
 
+## Clicking by number (`live/marks.py`, 24 Dec 2026)
+Things without words (icons, small buttons, tick boxes, empty fields) are clicked by name, then by number, and no longer by a
+point (`click_numbers: true`; false gives the points of the next section back). Nico's order: "build the numbers version".
+- `click_control {what}`: if exactly one control has that accessibility name it is clicked at once. Otherwise the answer is the
+  picture with a random two-digit tag beside every control, plus the same controls as a list, row by row ("Row 1: 12 “Search”,
+  55 button blue"). `click_number {number}` clicks the middle of that control, where it is now, through the same gate, which is
+  given the control's own name. The tags are never on the user's screen and never in the running video.
+- A number is good for the request whose answer showed it, and only while the same control is still there. One control is
+  pressed once a request, unless the user's words ask for more ("twice", "keep clicking"): in one run the model pressed the
+  right button dozens of times.
+- What did not work, each measured with the real model. Tags on the running video: the model does not look, it says its last
+  number again, the next one of a row, or any; with 32 tags on screen a guess is a real control one time in three (once a
+  delete cross). The numbered picture put in every action's answer, ready for the next request: 5 of 12, worse than without.
+  Three digits: misread half the time. The picture alone, without the list: 7 of 12, at any detail (`DETAIL`), because it takes
+  56 for 86 or the icon beside the one it means. Names in the list without colours: "the blue button" 2 of 12, as it went by
+  the name of one that had been blue. So the list says colours and "on" too.
+- Results (one or two runs each, pretend screens, made-up voice). Blue button moving after each hit (`aim`): 11, then 12 of 12 after the
+  review; by points with the second look 6 to 11, by points alone 1. Twelve different requests, another layout before each
+  (`icons --move`): 11, then 12 of 12 by number, 5 of 12 by points. The same with the screen standing still (`icons`): 12 of 12 by number, 11 of 12 by points.
+  With no control having a name at all (`icons --move --nameless`): 10 of 12.
+- The price is time: 1.6 to 2.2 s to the click, against 0.7 to 1.0 s by a point, because the model answers twice. On a screen that
+  stands still points are as good and twice as fast; the numbers are for everything that moves.
+- An app that does not tell the Mac its controls gets no numbers: the answer says so and click_xy is used.
+- The reader behind it (`AXTreeBridge.buildTree`) stopped 14 levels down and saw 3 of the 108 controls in the Claude window; now
+  it goes 60 down, reads attributes in bulk and leaves out what is scrolled away or squeezed flat: 108 of 108 in 40 to 70 ms.
+  The gate's labels and `click_text`'s named controls come from the same tree.
+- "It is already clicked", said with no tool called, is sent back once to look, as for "already closed" (`_look_again`).
+- `end_session` after something was done, or in place of an action asked for, needs a word of leaving in what the user said
+  (`LEAVING`, accents aside): after a hit the model twice hung up by itself. Said on its own, any wording ends it.
+- Evals: `aim`, `icons`, `clicks`, with `--nonumbers` for the points, `--move`, `--nameless`; about 100 s and 80,000 tokens each. When
+  the free key is used up Google goes silent, nothing is even heard: that run is void, wait some minutes.
+- Real screen, real buttons (`evals/click_test.py each 40 --buttons`): seven clicks of eight on the blue button, one on the button
+  that had been blue before. By points, the best run was 4 hits and 4 misses. About 5 s a request, speech included. Of the
+  two runs before it, one asked again too early (its four clicks were right) and one had a macOS question over the window.
+- `each` waits for the click before it asks again. Asking over the numbered answer is a new request, and the numbers are gone.
+
+Found in review (`tests/test_marks.py` has the ones in Python; the reader's frames and focus were only run on real apps):
+- The whole name is looked for before "icon" or "button" is dropped from it: "Insert image" had clicked "Insert".
+- One name counts as the only one only if the reader got to the end (`tree_complete`): it stops at 150 controls or 150 ms.
+- A control's frame is the part of it that shows. The middle of a button half scrolled away was on the button below.
+- The gate is given the name of what lies under the point as well as the name asked for: another button may be on top.
+- The control with the keyboard focus is always in the tree, with no size when it is scrolled away: the gate reads its name
+  before Return or space. Other controls out of view are not in the tree, so the offline mode no longer presses them by name.
+- Numbers end with a scroll, a key, another app; a nameless control also when the list around it is no longer the same.
+- A right-click or double-click asked of `click_control` holds for the `click_number` that follows, which says "left" by habit.
+- "Next, then Finish" are two buttons in one place: the second is clicked if the user said its name. "Unmute" after "mute" is not.
+
 ## Clicking on a point (`live/aim.py`, 24 Dec 2026)
+This is what happens with a point from the model: places inside a picture or a map, apps with no controls to number, or
+`click_numbers: false`.
+
 gemini-4-live's first point in a conversation is exact. After that it sends an earlier click's numbers again, whatever it has
 been shown since: on a pretend palette of 19 buttons with no words, the blue one moving after each hit (`evals/live_e2e.py aim`,
 "Click the blue button" twelve times), 1 of 12, the other eleven on the first button's spot; on the real screen with real
@@ -286,7 +341,7 @@ after every answer (`--resend`) changed nothing, so it is not when the picture a
 - Never call `send_context_update(system_instruction=...)`: it replaces the rules. Screen state goes in the turn as labelled, untrusted text.
 - In `--local-only` an abort keeps the microphone on, so "resume" works. In Skydive it closes it; the toggle starts again.
 - `~/.voice-os/activity.log` (0600) has one line per thing heard: commands in full, other speech as a word count.
-- `key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close|tour|smooth|clicks|quick|aim` (from `orchestrator/`) tests the real audio and Gemini path with actions recorded, not performed. Run it after any voice change. Add misheard sentences to `tests/hands_free_samples.py`.
+- `key run GEMINI_LIVE_API_KEY -- uv run python ../evals/live_e2e.py handsfree|talk|close|tour|smooth|clicks|quick|aim|icons` (from `orchestrator/`) tests the real audio and Gemini path with actions recorded, not performed. Run it after any voice change. Add misheard sentences to `tests/hands_free_samples.py`.
 - A web site the user names out loud opens without a question (`safety/spoken_site.py` compares the address with the transcript, in host code). In strict mode a plain home page nobody named is asked and an address that could carry screen data is refused; in interactive mode any http(s) address opens. `allowed_domains` is for the background browser and searches, not for this.
 - While a question is on screen, only "confirm"/Return accepts and only "cancel"/"no"/"stop" drops it. Talk in the room does neither.
 - A conversation does not hold tools back for the transcript. In real runs the words arrive first; when they do not, the check that asks before an unlabelled delete/send/pay click has nothing to read.

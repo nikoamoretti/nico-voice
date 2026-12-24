@@ -260,6 +260,7 @@ final class Daemon {
         }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 250_000_000)
+            await Capturing.finish()
             self.server?.stop()
             exit(0)
         }
@@ -386,6 +387,9 @@ final class Daemon {
     }
 
     func dispatch(_ method: String, _ p: JObj, _ conn: UnixSocketServer.Connection) async throws -> JObj {
+        let takesPicture = method == "screen.capture_frame" || method.hasPrefix("ocr.")
+        if takesPicture { try Capturing.begin() }
+        defer { if takesPicture { Capturing.end() } }
         switch method {
         case "system.ping":
             return JObj(["pong": true, "pid": Int(getpid()), "paused": gate.paused, "version": "1.0"])
@@ -669,6 +673,7 @@ final class Daemon {
         case "system.shutdown":
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 100_000_000)
+                await Capturing.finish()
                 self.server.stop(); exit(0)
             }
             return JObj(["ok": true])
@@ -717,7 +722,7 @@ app.delegate = delegate
 let sigSources: [DispatchSourceSignal] = [SIGTERM, SIGINT].map { sig in
     signal(sig, SIG_IGN)
     let s = DispatchSource.makeSignalSource(signal: sig, queue: .main)
-    s.setEventHandler { MainActor.assumeIsolated { delegate.daemon?.server?.stop() }; exit(0) }
+    s.setEventHandler { Task { @MainActor in await Capturing.finish(); delegate.daemon?.server?.stop(); exit(0) } }
     s.resume()
     return s
 }
