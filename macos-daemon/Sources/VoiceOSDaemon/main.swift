@@ -450,7 +450,7 @@ final class Daemon {
                 throw RPCError.invalid("query required")
             }
             let rules = perms
-            return try await ocr.findText(query: q, pid: p.int("pid").map { pid_t($0) }, hidden: { rules.isAppDenied($0) })
+            return try await ocr.findText(query: q, also: p["also"] as? [String] ?? [], pid: p.int("pid").map { pid_t($0) }, hidden: { rules.isAppDenied($0) })
 
         case "ocr.warm":
             return try await ocr.warm()

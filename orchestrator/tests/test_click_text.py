@@ -185,3 +185,63 @@ async def test_two_of_three_words_is_the_line(rig):
     r, s = await live(rig, d)
     assert (await ask(s, "Click on the Nvidia scandal article.", "The Nvidia Scandal"))["ok"] and clicks(d) == [(300.0, 420.0)]
     await r.mgr.stop_session()
+
+
+class OneReading(Screen):
+    """A daemon that looks for the user's words in the same reading (`also`)."""
+    async def call(self, method, timeout=10.0, **kw):
+        got = await super().call(method, timeout=timeout, **kw)
+        if method == "ocr.find_text" and kw.get("also"):
+            rest = {k: v for k, v in kw.items() if k != "also"}
+            got = {**got, "also": [(await super().call(method, timeout=timeout, **{**rest, "query": w}))["matches"] for w in kw["also"]]}
+            del self.calls[-len(kw["also"]):]                    # those were matched on the reading already made
+        return got
+
+
+def searches(d):
+    return [p for m, p in d.calls if m == "ocr.find_text"]
+
+
+async def test_the_models_words_and_the_users_are_looked_for_in_one_reading(rig):
+    d = OneReading([{"text": "U.S. tightens chip export ban", "x": 300.0, "y": 420.0, "score": 500}], frames=[frame_meta("a")])
+    r, s = await live(rig, d)
+    assert (await ask(s, "Click on the article about the chip export ban.", "Semiconductor restrictions"))["ok"]
+    assert clicks(d) == [(300.0, 420.0)]
+    assert [(p["query"], p["also"]) for p in searches(d)] == [("Semiconductor restrictions", ["chip export ban"])]
+    await r.mgr.stop_session()
+
+
+async def test_words_that_are_nowhere_cost_one_reading(rig):
+    d = OneReading(frames=[frame_meta("a")])
+    r, s = await live(rig, d)
+    out = await ask(s, "Click on the Nvidia scandal article.", "The Nvidia Scandal news")
+    assert not out["ok"] and "'nvidia scandal'" in out["error"] and len(searches(d)) == 1
+    await r.mgr.stop_session()
+
+
+async def test_a_control_with_the_models_name_still_comes_before_the_users_words(rig):
+    tree = [{"id": "e1", "role": "AXButton", "label": "Close", "enabled": True, "focused": False, "frame": [900, 40, 30, 30]}]
+    d = OneReading([{"text": "the cross window", "x": 1.0, "y": 2.0, "score": 1000}], tree=tree, frames=[frame_meta("a")])
+    r, s = await live(rig, d)
+    assert (await ask(s, "Click the cross to shut the window.", "Close"))["ok"] and clicks(d) == [(915.0, 55.0)]
+    await r.mgr.stop_session()
+
+
+@pytest.mark.parametrize("stop", ["takeover", "kill"])
+async def test_a_hand_on_the_mouse_or_the_kill_switch_during_the_reading_stops_the_click(rig, stop):
+    class Stopped(OneReading):
+        async def call(self, method, timeout=10.0, **kw):
+            got = await super().call(method, timeout=timeout, **kw)
+            if method == "ocr.find_text":
+                if stop == "takeover":
+                    r.orch.on_user_takeover({"reason": "mouse-move"})
+                else:
+                    await r.orch.abort("kill switch")
+                await asyncio.sleep(0)
+            return got
+    d = Stopped([{"text": "chip export ban", "x": 300.0, "y": 420.0, "score": 1000}], frames=[frame_meta("a")])
+    r, s = await live(rig, d)
+    s.push(server(input_text="Click on the chip export ban.", status="IN_PROGRESS"))
+    s.push(tool_call("click_text", {"text": "chip export ban"}, id="c1")); await spin(150)
+    assert searches(d) and clicks(d) == []
+    await r.mgr.stop_session()

@@ -539,17 +539,23 @@ class LiveToolRouter:
         """
         said = str(getattr(task, "utterance", "") or "")
 
-        async def read(words: str) -> list[dict[str, Any]]:
-            got = await self.orch.daemon.call("ocr.find_text", query=words, timeout=FIND_TEXT_S)
-            return [m for m in (got or {}).get("matches") or [] if not isinstance(m.get("score"), (int, float)) or m["score"] >= HALF]
+        def lines(found: Any) -> list[dict[str, Any]]:
+            return [m for m in found or [] if not isinstance(m.get("score"), (int, float)) or m["score"] >= HALF]
+
+        async def read(words: str, also: str = "") -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+            """`also` is looked for in the same reading; None for it when the daemon is an older one and did not."""
+            got = await self.orch.daemon.call("ocr.find_text", query=words, timeout=FIND_TEXT_S, **({"also": [also]} if also else {})) or {}
+            second = got.get("also")
+            return lines(got.get("matches")), lines(second[0]) if second else None
 
         try:
-            matches = await read(query) or named_controls(world, query)
-            if not matches:
-                theirs = spoken_words(said)
-                if len(theirs) >= 2 and theirs != _words(query):
-                    query = " ".join(theirs[:8])
-                    matches = await read(query)
+            theirs = spoken_words(said)
+            other = " ".join(theirs[:8]) if len(theirs) >= 2 and theirs != _words(query) else ""
+            matches, second = await read(query, other)
+            matches = matches or named_controls(world, query)
+            if not matches and other:
+                query = other
+                matches = second if second is not None else (await read(other))[0]
         except asyncio.TimeoutError:
             return ToolResult(False, error="reading the screen took too long, so nothing was clicked; call click_text again")
         except Exception as e:  # noqa: BLE001
