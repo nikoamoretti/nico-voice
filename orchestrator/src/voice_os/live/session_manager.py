@@ -30,7 +30,7 @@ from ..brain.tier0_aliases import normalize
 from .coord_mapper import DisplayGeometry
 from .frames import FrameGate
 from .gemini_live_client import GeminiLiveClient, LiveSettings
-from .quick import ALREADY, QuickCommand, ShortUtterance, quick_command, same_action, starts_like
+from .quick import ALREADY, QuickCommand, ShortUtterance, loudness, quick_command, same_action, starts_like
 from .aim import pixels, unchanged
 from .tools import STILL, LiveToolRouter, execute_tool
 
@@ -157,12 +157,15 @@ ENDED = {"quiet": "nothing said for a while", "inactive": "no microphone audio",
 LOST = ("connection_lost", "no_balance", "no_quota", "bad_key")     # endings shown as errors
 
 # A dropped line. What is said while it is down is kept and sent on the next one, but only over a short gap: a command that
-# arrives late is a command run late. Over a longer one all of it is dropped, never its end alone.
+# arrives late is a command run late. Over a longer one all of it is dropped, never its end alone. Wherever it could be done
+# twice, late or in part, it is dropped: losing a sentence is what a dropped line has always cost.
 GAP_KEEP_S = 2.0
 REMIND_S = 4.0                          # the HUD drops the notice after about 5 s: it is drawn again before that
 SENTENCE_CHUNKS = 55                    # 40 ms each: the sentence under way when a line drops is sent again if it fits in this
+RESEND_S = 0.3                          # "under way": a sound this recently. Gemini needs 0.5 s of quiet to take a sentence as over
+JOIN_S = 0.7                            # closer than this and it may be one sentence: after a drop, not one part without the rest
 LEAD_CHUNKS = 5                         # of quiet kept before it, so that its first sound is whole
-CUT_S = 5.0                             # the rest of a sentence that was dropped is not waited for longer than this (a noisy room)
+CUT_S = 10.0                            # the rest of a sentence that was dropped is not waited for longer than this (a noisy room)
 REDIAL_S = (0.0, 0.25, 0.25, 0.5, 0.5, 0.5) + (1.0,) * 30       # the wait before each try, one at a time; none after one that hung
 DIAL_S = 5.0                            # on a line whose packets vanish one try is not left to run the whole window
 
@@ -273,7 +276,14 @@ class LiveSessionManager:
         self._kept: deque[bytes] = deque()      # said while the line was down, for the next one
         self._sentence: deque[bytes] = deque(maxlen=SENTENCE_CHUNKS)   # sent since the room was last quiet
         self._sentence_q = 0                    # the question count when that began: an answer is never sent again
-        self._broken = False                    # the start of the sentence under way was forgotten
+        self._broken = False                    # the sentence under way can no longer be sent again as a whole
+        self._sentence_at = 0.0                 # the last quiet before it
+        self._acted_at = float("-inf")          # the last time Gemini answered or acted, or the Mac read a clip to act on
+        self._replaying = False                 # in the middle of sending them
+        self._replays = 0                       # chunks sent late or again: the Mac leaves those words to Gemini
+        self._forgotten = 0                     # counts _forget_audio, for a replay to see that it was told to stop
+        self._own_drops = 0                     # to tell the microphone queue's overflows from what is dropped on purpose
+        self._holes = 0
         self._lost_at: float | None = None      # the line is down and what is said is still being kept
         self._relinking = False                 # from the drop until the new line has had everything that goes first
         self._cut_until = 0.0                   # the rest of a half-dropped sentence goes nowhere until a pause
@@ -642,7 +652,7 @@ class LiveSessionManager:
         self._drain(self._calls)
         self._drain(self._mic)
         self._forget_audio()
-        self._relinking, self._cut_until, self._give_up = False, 0.0, ""
+        self._relinking, self._cut_until, self._give_up, self._replaying = False, 0.0, "", False
         self._flush_playback()
         cm, self._cm, self.session = self._cm, None, None
         self._resume_handle, self._go_away = None, False
@@ -781,6 +791,7 @@ class LiveSessionManager:
         it is queued now, for the same loop and the same gate as a call from Gemini, which is still half a second from answering."""
         epoch = self._epoch
         try:
+            self._acted_at, replays = self.clock(), self._replays    # it may run this: these words are not to be sent again
             heard = await self.daemon.call("speech.transcribe_pcm", timeout=QUICK_READ_S, pcm_b64=base64.b64encode(clip).decode())
         except Exception:  # noqa: BLE001  an older daemon, or a recogniser that will not load: Gemini does it all, as before
             self._quick_errors += 1
@@ -796,6 +807,8 @@ class LiveSessionManager:
         # the user went on talking: it was a pause in a longer sentence, and that one is Gemini's
         if cmd is None or epoch != self._epoch or self._ear.onsets != mark or not self._quick_ready():
             return
+        if replays != self._replays or self._replaying:     # Gemini has been, or is being, given these words late: its to do
+            return
         now, t = self.clock(), self.task
         if t is not None and t.utterance and not self._answered and now - self._heard_at <= SENTENCE_GAP_S:
             if not starts_like(t.utterance, said):      # Gemini's words so far are another sentence, or more of one
@@ -807,6 +820,12 @@ class LiveSessionManager:
             self._unspent = self._quick_words = True
             self._ui(f"“{said[:60]}”", "", "running")
         self._quick_n += 1
+        self._acted_at = self.clock()
+        if self._relinking or self._kept:       # done here: the words are not also sent on the new line
+            self._drop(len(self._kept))
+            self._kept.clear()
+            self._sentence.clear()
+            self._cut_until = self.clock() + CUT_S
         self._calls.put_nowait((QuickCall(f"quick-{self._quick_n}", cmd.name, dict(cmd.args), cmd, last_sound), self.task))
 
     async def _done_already(self, fc: Any) -> bool:
@@ -828,8 +847,14 @@ class LiveSessionManager:
     async def _uplink_loop(self) -> None:
         while True:
             pcm = await self._mic.get()
-            if self._cutting():                 # the end of a sentence whose start is gone: never acted on
-                self.stats.audio_dropped += 1
+            if self._holed():                   # the queue overflowed: a hole in what was said
+                self._holes = self.stats.audio_dropped - self._own_drops
+                self._broken = True
+                if self._relinking or self._kept:
+                    self._forget_audio()
+                    self._cut_until = self.clock() + CUT_S
+            if self._cutting():                 # part of a sentence whose rest is gone: never acted on
+                self._drop(1)
                 continue
             session = self.session
             if session is None or self._relinking:
@@ -855,15 +880,26 @@ class LiveSessionManager:
         confirmer = getattr(self.orch, "confirmer", None)
         return -1 if self._asking() else getattr(confirmer, "question", 0)
 
-    def _mid_sentence(self) -> bool:
-        """Someone made a sound less than Gemini's own end-of-sentence pause ago."""
+    def _holed(self) -> bool:
+        return self.stats.audio_dropped - self._own_drops != self._holes
+
+    def _quiet_for(self) -> float:
+        """Seconds since the last sound that counted as speech."""
         ear = self._ear
-        return bool(ear.last_loud_at and self.clock() - ear.last_loud_at < self.s.silence_duration_ms / 1000.0)
+        return self.clock() - ear.sound_at if ear is not None and ear.sound_at else float("inf")
+
+    def _joined(self) -> bool:
+        """A sound now would belong to the sentence before it, or one is just starting."""
+        return self._quiet_for() < JOIN_S or bool(self._ear is not None and self._ear.sounds)
 
     def _cutting(self) -> bool:
-        if self._cut_until and (self.clock() >= self._cut_until or not self._mid_sentence()):
+        if self._cut_until and (self.clock() >= self._cut_until or not self._joined()):
             self._cut_until = 0.0
         return bool(self._cut_until)
+
+    def _drop(self, chunks: int) -> None:
+        self.stats.audio_dropped += chunks
+        self._own_drops += chunks
 
     def _remember(self, pcm: bytes) -> None:
         """The sentence under way, as sent: if the line drops now, the next one is given all of it and not only its end."""
@@ -871,9 +907,10 @@ class LiveSessionManager:
         if question < 0 or question != self._sentence_q:
             self._sentence.clear()
             self._sentence_q = question
+            self._broken = True             # its start went before the question did
         if question >= 0:
-            if not self._mid_sentence():
-                self._broken = False
+            if self._quiet_for() >= JOIN_S:
+                self._broken, self._sentence_at = False, self.clock()
                 while len(self._sentence) >= LEAD_CHUNKS:
                     self._sentence.popleft()
             self._sentence.append(pcm)
@@ -881,10 +918,13 @@ class LiveSessionManager:
     def _forget_audio(self) -> None:
         """Nothing said up to now is sent later, and nothing more of this gap is kept: the kill switch, a hand on the mouse, the
         end of the conversation, a question (the model never hears the answer to its own) and a gap too long."""
-        self.stats.audio_dropped += len(self._kept)
+        self._forgotten += 1
+        if self._kept and self._joined():       # its start goes here: the rest of it is not sent either
+            self._cut_until = self.clock() + CUT_S
+        self._drop(len(self._kept))
         self._kept.clear()
         self._sentence.clear()
-        self._broken = self._mid_sentence()
+        self._broken = self._joined()
         self._lost_at = None
 
     def _too_late(self) -> bool:
@@ -894,50 +934,92 @@ class LiveSessionManager:
     def _keep(self, pcm: bytes) -> None:
         if self._too_late():
             self._forget_audio()
-            self.stats.audio_dropped += 1
+            self._drop(1)
         else:
             self._kept.append(pcm)
 
     def _lose_line(self) -> None:
-        """The line has just dropped. Keep from here, beginning with the sentence under way if all of it is still at hand."""
+        """The line has just dropped. Keep what is said from here. The sentence under way goes too, from its start, only if it is
+        still being said, all of it is at hand, and nothing can have been done about it."""
         self._relinking = True
         question = self._question()
-        if question < 0 or question != self._sentence_q or self.orch.paused:
+        again = bool(self._kept) or self._replaying     # it dropped again before what was kept had gone
+        if again:                                       # and what queued behind a stalled send belongs to it
+            self._drop(len(self._drain(self._mic)))
+        if again or question < 0 or question != self._sentence_q or self.orch.paused:
+            joined = self._joined()
             self._forget_audio()
             self._sentence_q = question
-            return
-        if self._mid_sentence() and (self._broken or len(self._sentence) == self._sentence.maxlen):
-            self._cut_until = self.clock() + CUT_S          # its start cannot be sent again: not its end alone either
-        else:
-            if self._mid_sentence() and not self._answered:
+            if joined:
+                self._cut_until = self.clock() + CUT_S
+            if again or question < 0 or self.orch.paused:
+                return
+        under_way = self._quiet_for() < RESEND_S or bool(self._ear is not None and self._ear.sounds)
+        if (under_way and not self._broken and len(self._sentence) < self._sentence.maxlen
+                and self._acted_at < self._sentence_at and self._calls.empty() and not self.inflight):
+            if self._quiet_for() < JOIN_S and not self._answered:
                 self._utter = []                            # its transcript will come again, whole
-            self._kept.extendleft(reversed(self._sentence))
+            self._kept.extend(self._sentence)
+        elif self._joined():
+            self._cut_until = self.clock() + CUT_S          # not sent again, so not its end alone either
         self._sentence.clear()
+        self._broken = True                     # whatever continues it on the next line is never sent a second time
         self._lost_at = self.clock()
 
+    def _two_sentences(self) -> bool:
+        """What was kept has a pause Gemini would end a sentence at, with speech on both sides."""
+        ear, quiet, heard = self._ear, 0, False
+        if ear is None:
+            return False
+        for pcm in self._kept:
+            if loudness(pcm) > max(ear.QUIET, ear.floor * ear.OVER_ROOM):
+                if heard and quiet * ear.chunk_ms >= self.s.silence_duration_ms:
+                    return True
+                heard, quiet = True, 0
+            else:
+                quiet += 1
+        return False
+
     async def _relink(self) -> None:
-        """The new line is ready: what was kept may go, unless the gap was too long or this is no longer the moment."""
+        """The new line is ready: what was kept may go, unless the gap was too long or this is no longer the moment. Two
+        sentences never go together: the second may take the first back ("open it", "stop")."""
         if self._kept and self.daemon and await self._screen_locked():
             self._forget_audio()
-        if self._too_late():
+        if self._too_late() or self._two_sentences():
             self._forget_audio()
-            if self._mid_sentence() or self._ear.starting:
+            if self._joined():
                 self._cut_until = self.clock() + CUT_S
-        self._lost_at, self._relinking = None, False
+        now = self.clock()
+        for i, (cmd, payload, _) in enumerate(self._quick_done):    # Gemini's call for it can only come from now on
+            self._quick_done[i] = (cmd, payload, now)
+        self._relinking = False
 
     async def _send_kept(self, session: Any) -> None:
         """All at once: Gemini finds the end of a sentence in audio time (faster than real time is untried against the real
-        service). A chunk is sent once and never again, so a line that dies here loses the rest and repeats nothing."""
-        while self._kept and session is self.session:
-            if self.orch.paused or self._question() < 0:
+        service). A chunk is sent late or again once and never after that. A replay cut short takes its line with it: Gemini
+        has the start of a sentence there, and the quiet that follows would have it act on that part."""
+        sent, forgotten, self._replaying = 0, self._forgotten, True
+        while self._kept and session is self.session and not self._relinking:
+            if (self.orch.paused or self._question() != self._sentence_q or self._lost_at is None or self._holed()
+                    or self.clock() - self._lost_at > GAP_KEEP_S + 0.5):      # a send that stalls makes the rest late
                 self._forget_audio()
-                return
+                break
             pcm = self._kept.popleft()
-            self._remember(pcm)
+            self._replays += 1
+            self._broken = True
             if not await self._say(session, pcm):
                 self._forget_audio()
-                return
+                break
+            sent += 1
             self.stats.audio_resent += 1
+        self._replaying = False
+        if session is not self.session or (self._forgotten == forgotten and not self._holed()):
+            return                          # its line is gone: what came after has seen to the rest
+        self._cut_until = self.clock() + CUT_S if self._joined() else 0.0      # nor the rest of a sentence still being said
+        if sent and self.active and not self._halted:
+            self._relinking = True              # nothing more goes on this line
+            self._drop(len(self._drain(self._mic)))     # what queued behind a stalled send belongs to it
+            await self._exit(self._cm)          # the receive loop finds it closed and dials again
 
     async def _player_loop(self) -> None:
         while True:
@@ -1062,6 +1144,9 @@ class LiveSessionManager:
             pending = [item[0] for item in self._calls._queue] + ([self._current] if self._current is not None else [])
             self._orphans.update(fc.id for fc in pending)
             await self._send_context()
+            joined = self._joined()                         # nor what "it" meant: it is given nothing kept
+            self._forget_audio()
+            self._cut_until = self.clock() + CUT_S if joined else 0.0
         await self._flush_unsent()
         await self._send_frame(force=True)
         missed = self.clock() - lost > GAP_KEEP_S
@@ -1110,6 +1195,7 @@ class LiveSessionManager:
             if self.task is None or self._words_closed:     # its own words, if any, are still on the way
                 self._new_task()
             self._unspent = self._cut_short = False
+            self._acted_at = self.clock()
             self._release()                                 # it is looking: whatever it said on the way may be heard
             self.interaction, self._answered, self._last_words = "busy", True, self.clock()
             waiting = self._asking()                        # the model must not pile up retries behind the question
@@ -1138,6 +1224,8 @@ class LiveSessionManager:
         if heard:
             self._heard(heard)
         said = sc.output_transcription.text if sc.output_transcription else None
+        if said or sc.turn_complete or (sc.model_turn and sc.model_turn.parts):
+            self._acted_at = self.clock()
         if said or (sc.model_turn and sc.model_turn.parts):
             self.interaction = "busy"       # the status only comes with turn_complete, well after the first words
             if not sc.interrupted:

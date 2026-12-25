@@ -128,8 +128,16 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
   A given-up conversation now ends at 30.5 s (before: 31.7 s). "Not hearing you" is redrawn every 4 s until the line is back.
 - What is said while the line is down is sent on the new one, all at once, only if the gap was 2 s or less (`GAP_KEEP_S`):
   later it would be a command run late. A longer gap drops all of it, and the rest of a sentence under way until a pause, so
-  that the end of a sentence is never acted on alone; the HUD says "not hearing you", then "say that again". A sentence under
-  way at the drop is sent again from its start (2 s of it at most; longer ones are dropped whole).
+  that the end of a sentence is never acted on alone; the HUD says "not hearing you", then "say that again".
+- Losing a sentence is what a dropped line always cost; doing one twice is not. So the sentence under way at the drop is sent
+  again only if it was still being said (a sound within `RESEND_S` = 0.3 s: Gemini needs 0.5 s of quiet to take it as over),
+  whole, under 2.2 s, and nothing was answered, queued, running or read by the Mac since it began. Dropped too: two sentences
+  together (the second may take the first back), anything for a new line with no resume handle, what a second drop finds
+  still waiting, and what has a hole (the microphone's queue overflowed). A chunk is sent late once, never twice. A replay
+  cut short closes its line: the quiet that follows would have Gemini act on the part it has. The Mac does not run a sentence
+  that is half way to Gemini. "A sound" here is over a floor that speech never raises (`ShortUtterance.sound_at`): the
+  quick commands' own room level takes a sentence past 3 s for the room. Sounds closer than `JOIN_S` = 0.7 s are one sentence. `tests/test_dropped_line_random.py` checks 2,000 random conversations (seeds reproduce; run
+  `SEED=10000 CASES=10000` after a change here): do not loosen a rule because one test still passes without it.
 - Never kept or sent later (`_forget_audio`): after the kill switch, a mouse takeover, the end of the conversation, a locked
   screen, or with a question put during the gap (the model must not hear the answer to its own). The quick commands keep
   working in a gap, and Gemini's call for the same words is answered "already done" as always. The 2 s limit keeps that call

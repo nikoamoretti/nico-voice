@@ -460,3 +460,250 @@ def test_it_gives_up_when_the_window_is_over(rig):
     assert r.daemon.huds[-1][1] == "error" and any(h[0] == "No connection: not hearing you" for h in r.daemon.huds)
     told = [t for t, title in r.shown if title == "No connection: not hearing you"]
     assert r.mgr.s.reconnect_window_s - 6 <= told[-1] - told[0] + SM.GAP_KEEP_S <= r.mgr.s.reconnect_window_s + 1
+
+
+# ---- nothing twice, late or in part ----------------------------------------------------------------------------------
+QUIET = [0] * 15        # 0.6 s: longer than the pause Gemini ends a sentence at
+
+
+def words(g):
+    """What later lines were given, without the quiet chunks."""
+    return [b for b in g.late() if b]
+
+
+@pytest.mark.parametrize("how", ["reply", "call", "done", "running"])
+async def test_a_sentence_something_was_done_about_is_not_sent_again(rig, how):
+    g = await gap(rig)
+    await g.say(1, 2, 3, loud=True)
+    s = g.r.conn.sessions[0]
+    if how == "running":
+        g.m.inflight = 1
+    else:
+        s.push({"reply": server(output_text="Sure."), "done": server(turn_complete=True),
+                "call": tool_call("scroll_xy", {"x": 500, "y": 500, "dy": -500})}[how])
+    await spin(200)
+    await g.drop()
+    await g.say(4, loud=True)
+    await g.back()
+    await g.say(0)                                      # the microphone goes on, and carries what was kept
+    assert words(g) == []
+    await g.m.stop_session()
+
+
+async def test_a_sentence_the_mac_is_reading_or_has_run_is_not_sent_again(rig):
+    g = await gap(rig)
+    g.r.daemon.said = "scroll down"
+    await g.say(*[9] * 12, loud=True)
+    await g.say(*[0] * 6)                               # 0.24 s of quiet: the Mac reads it, Gemini is still waiting
+    await spin(200)
+    assert g.r.daemon.names().count("hid.scroll") == 1
+    await g.drop()
+    await g.back()
+    await g.say(0)                                      # the microphone goes on, and carries what was kept
+    assert 9 not in words(g) and g.r.daemon.names().count("hid.scroll") == 1
+    await g.m.stop_session()
+
+
+async def test_what_the_mac_runs_in_a_gap_is_not_also_sent(rig):
+    g = await gap(rig)
+    g.r.daemon.said = "scroll down"
+    await g.drop()
+    await g.say(*[9] * 12, loud=True)
+    await g.say(*[0] * 8)
+    await spin(200)
+    await g.back()
+    await g.say(0)                                      # the microphone goes on, and carries what was kept
+    assert words(g) == [] and g.r.daemon.names().count("hid.scroll") == 1
+    await g.m.stop_session()
+
+
+async def test_the_mac_leaves_words_gemini_has_since_been_given(rig):
+    read = asyncio.Event()
+
+    class Slow(Daemon):
+        async def call(self, method, timeout=10.0, **params):
+            if method == "speech.transcribe_pcm":
+                await read.wait()
+            return await super().call(method, timeout, **params)
+    g = await gap(rig, daemon=Slow())
+    g.r.daemon.said = "scroll down"
+    await g.drop()
+    await g.say(*[9] * 12, loud=True)
+    await g.say(*[0] * 8)
+    await g.back()
+    await g.say(0)                                      # the microphone goes on, and carries what was kept
+    assert 9 in words(g)
+    read.set()
+    await spin(200)
+    assert "hid.scroll" not in g.r.daemon.names()
+    await g.m.stop_session()
+
+
+async def test_two_sentences_are_never_sent_together(rig):
+    """The second may take the first back: "scroll down" ... "no, stop"."""
+    g = await gap(rig)
+    await g.drop()
+    await g.say(1, 2, 3, loud=True)
+    await g.say(*QUIET)
+    await g.say(4, 5, 6, loud=True)
+    await g.back()
+    await g.say(0)                                      # the microphone goes on, and carries what was kept
+    assert words(g) == []
+    await g.m.stop_session()
+
+
+async def during_replay(monkeypatch, at, do):
+    real = FakeSession.send_realtime_input
+
+    async def hooked(self, **kw):
+        await real(self, **kw)
+        if "audio" in kw and kw["audio"].data[0] == at:
+            monkeypatch.setattr(FakeSession, "send_realtime_input", real)
+            await do(self)
+    monkeypatch.setattr(FakeSession, "send_realtime_input", hooked)
+
+
+async def test_a_second_drop_during_the_replay_sends_nothing_twice(rig, monkeypatch):
+    g = await gap(rig)
+    await g.drop()
+    await g.say(*range(1, 11), loud=True)
+
+    async def drop(session):
+        session.push(DROP)
+        await spin(50)
+    await during_replay(monkeypatch, 3, drop)
+    await g.back()
+    await g.say(0)                                      # the microphone goes on, and carries what was kept
+    await g.say(11, 12, loud=True)
+    assert words(g) == [1, 2, 3] and g.m.active
+    await g.m.stop_session()
+
+
+async def test_a_second_drop_after_the_replay_sends_nothing_twice(rig):
+    g = await gap(rig)
+    await g.drop()
+    await g.say(*range(1, 6), loud=True)
+    await g.back()
+    await g.say(0)                                      # the microphone goes on, and carries what was kept
+    g.gate.clear()
+    await g.drop()
+    await g.say(6, loud=True)
+    await g.back()
+    await g.say(0)                                      # the microphone goes on, and carries what was kept
+    assert words(g) == [1, 2, 3, 4, 5]
+    await g.m.stop_session()
+
+
+async def test_talk_during_the_replay_stays_in_order(rig, monkeypatch):
+    g = await gap(rig)
+    await g.drop()
+    await g.say(*range(1, 6), loud=True)
+
+    async def more(_):
+        for f in (6, 7):
+            g.m.on_mic_chunk(voice(f))
+    await during_replay(monkeypatch, 2, more)
+    await g.back()
+    await g.say(0)                                      # the microphone goes on, and carries what was kept
+    assert words(g) == list(range(1, 8))
+    await g.m.stop_session()
+
+
+async def test_a_replay_that_stalls_drops_the_rest(rig, monkeypatch):
+    g = await gap(rig)
+    await g.drop()
+    await g.say(*range(1, 11), loud=True)
+
+    async def stall(_):
+        g.r.clock.advance(SM.GAP_KEEP_S + 1)
+    await during_replay(monkeypatch, 3, stall)
+    await g.back()
+    await g.say(0)                                      # the microphone goes on, and carries what was kept
+    assert words(g) == [1, 2, 3]
+    await g.m.stop_session()
+
+
+async def test_a_new_line_with_no_memory_is_given_nothing_kept(rig):
+    g = await gap(rig)
+    g.m._resume_handle = None
+    await g.drop()
+    await g.say(1, 2, 3, loud=True)
+    await g.back()
+    await g.say(0)                                      # the microphone goes on, and carries what was kept
+    await g.say(4, loud=True)
+    assert words(g) == []
+    await g.m.stop_session()
+
+
+async def test_a_hole_in_what_was_said_drops_the_sentence(rig):
+    g = await gap(rig)
+    await g.drop()
+    await g.say(1, loud=True)
+    for _ in range(80):                                 # faster than they are taken: the queue overflows
+        g.m.on_mic_chunk(voice(2))
+    await spin(100)
+    await g.back()
+    await g.say(0)                                      # the microphone goes on, and carries what was kept
+    assert words(g) == [] and g.m.stats.audio_dropped >= 80
+    await g.m.stop_session()
+
+
+async def test_the_mac_leaves_a_sentence_that_is_half_way_to_gemini(rig, monkeypatch):
+    """Run by the Mac then, the rest would be dropped and Gemini left with the start of it."""
+    g = await gap(rig)
+    g.r.daemon.said = "scroll down"
+    await g.drop()
+    await g.say(*[9] * 12, loud=True)
+    hang = asyncio.Event()
+
+    async def held(_):
+        await hang.wait()
+    await during_replay(monkeypatch, 9, held)
+    await g.back()
+    await g.say(*[0] * 8)                               # the Mac reads it while the first chunk is still being sent
+    await spin(200)
+    assert "hid.scroll" not in g.r.daemon.names()
+    hang.set()
+    await spin(100)
+    assert words(g) == [9] * 12
+    await g.m.stop_session()
+
+
+async def test_a_replay_given_up_before_it_began_does_not_send_the_rest_of_the_sentence(rig):
+    g = await gap(rig)
+    c = g.r.orch.confirmer
+    c.decider = None
+    await g.drop()
+    await g.say(0, 0)                                   # quiet, kept
+    await g.back()
+    asked = asyncio.ensure_future(c.ask("rm -r x"))     # a question before anything kept has gone
+    await spin()
+    await g.say(1, 2, loud=True)
+    c.on_return()
+    await asked
+    await g.say(3, 4, loud=True)
+    assert words(g) == []
+    await g.m.stop_session()
+
+
+async def test_a_takeover_before_anything_kept_has_gone_does_not_send_the_rest_of_the_sentence(rig):
+    g = await gap(rig)
+    await g.drop()
+    await g.say(1, 2, 3, loud=True)
+    await g.back()
+    g.r.orch.on_user_takeover({"reason": "mouse-move"})
+    await spin()
+    await g.say(4, 5, loud=True)
+    assert words(g) == []
+    await g.m.stop_session()
+
+
+async def test_a_long_sentence_is_not_taken_for_the_room_and_sent_from_its_middle(rig):
+    g = await gap(rig)
+    await g.say(*[1] * 130, loud=True)                  # five seconds without a breath
+    await g.drop()
+    await g.say(2, 3, loud=True)
+    await g.back()
+    await g.say(4, loud=True)
+    assert words(g) == []
+    await g.m.stop_session()
