@@ -17,7 +17,7 @@ from live_fakes import server, tool_call
 from skydive_rig import APPS, make_rig, spin
 from voice_os.brain.tier0_aliases import Tier0
 from voice_os.live.quick import ALREADY, QuickCommand, ShortUtterance, quick_command, same_action
-from voice_os.live.session_manager import WAKE_IDLE_S
+from voice_os.live.session_manager import WAKE_IDLE_S, WAKE_RETRY_S, WAKE_SLOW_S
 
 CHUNK = 640                                     # 40 ms at 16 kHz
 
@@ -188,6 +188,9 @@ async def live(rig, **kw):
     r = rig(**kw)
     assert await r.mgr.start_session()
     await spin()
+    if hasattr(r.daemon, "wakes"):                          # the start's own wake-up is over, and long enough ago
+        r.daemon.wakes.clear()
+        r.clock.advance(WAKE_IDLE_S)
     return r, r.conn.sessions[0]
 
 
@@ -518,13 +521,16 @@ async def test_a_noisy_room_wakes_it_once_per_idle_period_and_no_more(rig):
 
 async def test_one_wake_up_at_a_time_and_it_holds_nothing_up(rig):
     class Stuck(Ears):
+        stuck = False
+
         async def call(self, method, timeout=10.0, **kw):
-            if method == "speech.transcribe_pcm" and not any(base64.b64decode(kw["pcm_b64"])):
+            if method == "speech.transcribe_pcm" and self.stuck and not any(base64.b64decode(kw["pcm_b64"])):
                 self.wakes.append(b"")
                 await asyncio.Event().wait()                # the daemon never answers the wake-up
             return await super().call(method, timeout=timeout, **kw)
     d = Stuck(frames=[frame_meta("a")])
     r, s = await live(rig, daemon=d)
+    d.stuck = True
     onset(r); hush(r); await spin(50)
     r.clock.advance(WAKE_IDLE_S * 3)
     say(r); await spin(200)
@@ -589,7 +595,7 @@ async def test_a_wake_up_cancelled_before_it_began_does_not_stop_the_next_ones(r
 async def test_reads_missed_while_a_wake_up_runs_do_not_switch_the_macs_own_commands_off(rig):
     """A busy Mac (25 Dec 2026): the wake-up took 3 s, the command beside it timed out, and two of those ended it for good."""
     class Busy(Ears):
-        slow = True
+        slow = False
 
         async def call(self, method, timeout=10.0, **kw):
             if method == "speech.transcribe_pcm" and self.slow:
@@ -600,6 +606,7 @@ async def test_reads_missed_while_a_wake_up_runs_do_not_switch_the_macs_own_comm
             return await super().call(method, timeout=timeout, **kw)
     d = Busy(frames=[frame_meta("a")])
     r, s = await live(rig, daemon=d)
+    d.slow = True
     for _ in range(3):
         say(r); await spin(100)
         r.clock.advance(1.0)
@@ -616,4 +623,59 @@ async def test_a_recogniser_that_fails_with_no_wake_up_running_is_still_given_up
     for _ in range(3):
         say(r); await spin(100)
     assert r.mgr._quick_errors == 2
+    await r.mgr.stop_session()
+
+
+async def test_a_conversation_tries_the_recogniser_once_as_it_starts(rig):
+    r = rig()
+    assert await r.mgr.start_session()
+    await spin(100)
+    names = r.daemon.names()
+    assert len(r.daemon.wakes) == 1 and "ocr.warm" in names
+    await r.mgr.stop_session()
+
+
+class Timed(Ears):
+    """Each wake-up takes `took` seconds of the session's clock."""
+    took, clock = 0.1, None
+
+    async def call(self, method, timeout=10.0, **kw):
+        if method == "speech.transcribe_pcm" and not any(base64.b64decode(kw["pcm_b64"])):
+            self.clock.advance(self.took)
+        return await super().call(method, timeout=timeout, **kw)
+
+
+async def test_after_a_slow_wake_up_speech_starts_none_until_a_quiet_one_is_fast(rig):
+    """A busy Mac: a wake-up still running when the command comes makes it miss its time, so speech starts none."""
+    d = Timed(frames=[frame_meta("a")])
+    r, s = await live(rig, daemon=d)
+    d.clock, d.took = r.clock, WAKE_SLOW_S + 0.5
+    onset(r); hush(r); await spin(100)
+    assert len(d.wakes) == 1
+    for _ in range(3):
+        r.clock.advance(WAKE_IDLE_S)
+        onset(r); hush(r); await spin(100)
+        await r.mgr.tick(); await spin(100)                 # too soon for another try
+    assert len(d.wakes) == 1
+    r.clock.advance(WAKE_RETRY_S)
+    onset(r)
+    await r.mgr.tick(); await spin(100)
+    assert len(d.wakes) == 1                                # not while someone is talking
+    hush(r)
+    d.took = 0.1
+    await r.mgr.tick(); await spin(100)                     # in silence: the Mac is quiet again
+    assert len(d.wakes) == 2
+    r.clock.advance(WAKE_IDLE_S)
+    onset(r); await spin(100)
+    assert len(d.wakes) == 3
+    await r.mgr.stop_session()
+
+
+async def test_a_quiet_mac_is_not_probed(rig):
+    r, s = await live(rig)
+    for _ in range(5):
+        r.clock.advance(WAKE_RETRY_S)
+        r.mgr.on_mic_chunk(mic(QUIET))
+        await r.mgr.tick(); await spin(50)
+    assert r.daemon.wakes == []
     await r.mgr.stop_session()

@@ -115,10 +115,14 @@ async def run(args) -> None:
         if random.random() < 0.5:
             arms.reverse()
         for arm in arms:
-            await asyncio.sleep(args.pause)
-            mgr._wake_ear = wake if arm == "after" else lambda: None
+            mgr._wake_ear = wake if arm == "after" else lambda probe=False: None
+            for _ in range(round(args.pause)):              # the pause, with the watchdog's look once a second
+                await asyncio.sleep(1)
+                mgr._probe_ear()
+            slow = mgr._wake_slow
+            mgr._quick_errors = 0                           # each sample on its own: one miss does not decide the next
             got = await one(mgr, daemon, pcm)
-            got.update(arm=arm, load=round(os.getloadavg()[0], 1))
+            got.update(arm=arm, slow=slow and arm == "after", load=round(os.getloadavg()[0], 1))
             print(json.dumps(got), flush=True)
             if args.out:
                 with open(args.out, "a") as f:
@@ -140,7 +144,8 @@ def report(path: str) -> None:
             if v:
                 p95 = v[min(len(v) - 1, int(round(0.95 * (len(v) - 1))))]
                 print(f"{arm:6} {key:8} median {statistics.median(v):4.0f}  p95 {p95:4.0f}  max {v[-1]:4.0f}  n {len(v)}")
-        print(f"{arm:6} not run by the Mac: {sum(r['total_ms'] is None for r in mine)} of {len(mine)}")
+        print(f"{arm:6} not run by the Mac: {sum(r['total_ms'] is None for r in mine)} of {len(mine)}"
+              f", no wake-up after a slow one: {sum(r.get('slow', False) for r in mine)}")
     print("load", min(r["load"] for r in rows), "to", max(r["load"] for r in rows))
 
 
