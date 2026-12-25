@@ -525,6 +525,24 @@ class LiveToolRouter:
         return next((str(el.get("label") or "") for el in world.get("tree", []) or []
                      if el.get("focused") and el.get("role") in BUTTON_ROLES), "")
 
+    async def _keys(self, sid: str, op: str, args: dict[str, Any], task: Any) -> Step:
+        """Typing or a hotkey. The controls (40 to 150 ms) are read only to learn which button has the keyboard focus, so not
+        where the gate says that cannot matter: then only the app in front and its window, both of this moment."""
+        def step(world: dict[str, Any]) -> Step:
+            return Step(id=sid, driver="hid", op=op, args={**args, "window_title": (world.get("window") or {}).get("title") or "",
+                        "focused_button": self.focused_button(world)}, app=(world.get("frontmost") or {}).get("name") or "",
+                        mutating=True, tier_hint=1)
+        ctx = getattr(task, "ctx", None)
+        if ctx is not None and self.orch.daemon and not presses_focus(op, args):
+            try:                                # not `_world`: what it remembers may be from before another app came forward
+                s = step(await self.orch.daemon.snapshot(include_tree=False))
+                # nothing may wait between this answer and the gate's: the turn could become tainted in between
+                if not self.orch.gate.focus_matters(Action(s.driver, s.op, s.args, app=s.app, declared_tier=s.tier_hint), ctx):
+                    return s
+            except Exception:  # noqa: BLE001  read everything instead, as for any other key
+                pass
+        return step(await self._world())
+
     @staticmethod
     def element_label(world: dict[str, Any], element_id: str) -> str | None:
         for el in world.get("tree", []) or []:
@@ -565,24 +583,6 @@ class LiveToolRouter:
             return ToolResult(False, error=f"several lines have {query!r}: {lines}. Nothing was clicked. Call click_text again "
                                            "with more of the words of the one the user means, or ask which one")
         return matches[at]
-
-    async def _keys(self, sid: str, op: str, args: dict[str, Any], task: Any) -> Step:
-        """Typing or a hotkey. The controls (40 to 150 ms) are read only to learn which button has the keyboard focus, so not
-        where the gate says that cannot matter: then only the app in front and its window, both of this moment."""
-        def step(world: dict[str, Any]) -> Step:
-            return Step(id=sid, driver="hid", op=op, args={**args, "window_title": (world.get("window") or {}).get("title") or "",
-                        "focused_button": self.focused_button(world)}, app=(world.get("frontmost") or {}).get("name") or "",
-                        mutating=True, tier_hint=1)
-        ctx = getattr(task, "ctx", None)
-        if ctx is not None and self.orch.daemon and not presses_focus(op, args):
-            try:                                # not `_world`: what it remembers may be from before another app came forward
-                s = step(await self.orch.daemon.snapshot(include_tree=False))
-                # nothing may wait between this answer and the gate's: the turn could become tainted in between
-                if not self.orch.gate.focus_matters(Action(s.driver, s.op, s.args, app=s.app, declared_tier=s.tier_hint), ctx):
-                    return s
-            except Exception:  # noqa: BLE001  read everything instead, as for any other key
-                pass
-        return step(await self._world())
 
     # -- call -> step ----------------------------------------------------------------------------------
     async def to_step(self, name: str, a: dict[str, Any], call_id: str, task: Any = None) -> Step | ToolResult:

@@ -4,8 +4,8 @@ Everything is made up and nothing is pressed: a stand-in daemon records what wou
     uv run python ../evals/plain_keys.py same <before>/orchestrator/src <after>/orchestrator/src [cases]     (300000: half a minute)
         what the gate answers, what the user would be asked and what would reach the daemon must be the same, case by case; then the same
         with the new rule broken on purpose, which must show
-    uv run python ../evals/plain_keys.py time <before>/orchestrator/src <after>/orchestrator/src [socket of a private daemon]
-        from Gemini's call to the key leaving for the daemon. With a socket the reads are the real daemon's; nothing else is sent to it
+    uv run python ../evals/plain_keys.py time <before>/orchestrator/src <after>/orchestrator/src
+        from Gemini's call to the key leaving for the daemon. Not with a real daemon: it sets AXManualAccessibility on the app in front
 """
 from __future__ import annotations
 
@@ -115,30 +115,22 @@ async def answers(seed: int, n: int, out: str) -> None:
     print(json.dumps({"skipped": skipped}))
 
 
-async def times(sock: str) -> None:
+async def times() -> None:
     """Milliseconds from Gemini's call arriving to the key leaving for the daemon, in a whole pretend conversation."""
     from fakes import FakeDaemon
     from live_fakes import server, tool_call
     from skydive_rig import make_rig, spin
     from voice_os.config import load_config
-    from voice_os.ipc_client import DaemonClient
     import pathlib
     import pytest
-    client = DaemonClient(sock) if sock else None
-    if client:
-        await client.connect()
 
     class Slow(FakeDaemon):
-        left, controls = 0.0, 0
+        left = 0.0
 
         def cached_snapshot(self, _age=0.5): return None
 
         async def snapshot(self, include_tree=True, fresh=False):
-            if client:                                          # its reading only counts for its time: the app in front stays the made-up one
-                got = await client.snapshot(include_tree=include_tree, fresh=fresh)
-                self.controls = max(self.controls, len(got.get("tree") or []))
-            else:
-                await asyncio.sleep(TREE_S if include_tree else SHORT_S)
+            await asyncio.sleep(TREE_S if include_tree else SHORT_S)
             return {k: v for k, v in self.snap().items() if include_tree or k != "tree"}
 
         async def call(self, method, timeout=10.0, **p):
@@ -156,7 +148,6 @@ async def times(sock: str) -> None:
             await spin()
             s = r.conn.sessions[0]
             s.push(server(input_text="please do it")); await spin(80)
-            await asyncio.sleep(0.3)                            # past the 250 ms for which the daemon does not read again
             t = time.perf_counter()
             s.push(tool_call(name, args, id="t1"))
             while not d.left and time.perf_counter() - t < 5:
@@ -164,9 +155,6 @@ async def times(sock: str) -> None:
             assert d.left, "nothing was pressed"
             out.setdefault(f"{name} {json.dumps(args)}", []).append((d.left - t) * 1000)
             await r.mgr.stop_session("end"); mp.undo()
-            out["controls"] = max(out.get("controls", 0), d.controls)
-    if client:
-        await client.close()
     print(json.dumps(out))
 
 
@@ -211,16 +199,13 @@ def same(before: str, after: str, n: int) -> int:
     return int(bool(bad or blind or old))
 
 
-def speed(before: str, after: str, sock: str = "") -> int:
+def speed(before: str, after: str) -> int:
     got: dict = {"before": {}, "after": {}}
-    controls = 0
     for _ in range(3):
         for label, src in (("before", before), ("after", after)):
-            r = result(child(src, "time", sock))
-            controls = max(controls, r.pop("controls"))
-            for k, v in r.items():
+            for k, v in result(child(src, "time")).items():
                 got[label].setdefault(k, []).extend(v)
-    print("reads by the real daemon, %d controls" % controls if sock else f"pretend daemon: {TREE_S * 1000:.0f} ms to read the controls, {SHORT_S * 1000:.0f} without",
+    print(f"pretend daemon: {TREE_S * 1000:.0f} ms to read the controls, {SHORT_S * 1000:.0f} without",
           f"| load {os.getloadavg()[0]:.1f}")
     for k in got["before"]:
         row = [f"{statistics.median(v):6.1f} (p95 {sorted(v)[int(len(v) * 0.95)]:6.1f})" for v in (got["before"][k], got["after"][k])]
@@ -232,7 +217,7 @@ if __name__ == "__main__":
     if sys.argv[1] == "--child":
         sys.path[:0] = [sys.argv[2], TESTS]
         if sys.argv[3] == "time":
-            asyncio.run(times(sys.argv[4]))
+            asyncio.run(times())
         else:
             if sys.argv[7]:
                 break_rule(sys.argv[7])
@@ -240,4 +225,4 @@ if __name__ == "__main__":
     elif sys.argv[1] == "same":
         sys.exit(same(sys.argv[2], sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else 300_000))
     else:
-        sys.exit(speed(*sys.argv[2:5]))
+        sys.exit(speed(*sys.argv[2:4]))
