@@ -188,6 +188,7 @@ enum SelfTest {
               && perms.isPathDenied("/etc/passwd") && perms.mentionsDeniedPath("cat /etc/passwd") != nil)
 
         overlayChecks(check)
+        hudChecks(check)
         phase2Checks(check)
 
         // 6. Child registry: SIGTERM -> SIGKILL reaches orchestrator descendants.

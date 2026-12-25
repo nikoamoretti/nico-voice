@@ -1338,7 +1338,7 @@ class LiveSessionManager:
             if self._holding() or self._quiet() or self._waiting():
                 pass
             elif self.s.voice_replies:
-                self._ui(full[:400], "", "running", "SPEAKING")
+                self._ui(full[-400:], "", "running", "SPEAKING")     # the HUD shows the end of it
             else:
                 asked = (self.task.utterance[:60].rstrip(".") if self.task and self.task.utterance else "Skydive")
                 self._ui(asked, full[:500], "running", "TEXT")

@@ -11,6 +11,7 @@ final class HUDPanel {
     private let tint = NSView()
     private let badgeLabel = NSTextField(labelWithString: "")
     private(set) var badge = ""
+    private let widest: NSLayoutConstraint
     private var hideWork: DispatchWorkItem?
     private(set) var style: HUDStyle = .info
     private(set) var title = ""
@@ -34,7 +35,7 @@ final class HUDPanel {
 
     static func width(badge: String, detail: String, style: HUDStyle) -> CGFloat {
         if style == .kill { return 640 }
-        return liveBadges.contains(badge) && detail.isEmpty ? 260 : 440
+        return liveBadges.contains(badge) && badge != "SPEAKING" && detail.isEmpty ? 260 : 440
     }
 
     init() {
@@ -58,6 +59,7 @@ final class HUDPanel {
         fx.wantsLayer = true
         fx.layer?.cornerRadius = 14
         fx.layer?.masksToBounds = true
+        widest = fx.widthAnchor.constraint(lessThanOrEqualToConstant: 440)
         tint.frame = fx.bounds
         tint.autoresizingMask = [.width, .height]
         tint.wantsLayer = true
@@ -84,6 +86,7 @@ final class HUDPanel {
             fx.addSubview(l)
         }
         NSLayoutConstraint.activate([
+            widest,
             titleLabel.leadingAnchor.constraint(equalTo: fx.leadingAnchor, constant: 16),
             titleLabel.trailingAnchor.constraint(equalTo: fx.trailingAnchor, constant: -84),
             badgeLabel.trailingAnchor.constraint(equalTo: fx.trailingAnchor, constant: -12),
@@ -99,11 +102,29 @@ final class HUDPanel {
     }
 
     func update(title: String, detail: String = "", style: HUDStyle = .info, autoHideAfter: TimeInterval? = nil, badge: String = "") {
+        let vf = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        lay(title: title, detail: detail, style: style, badge: badge, in: vf)
+        panel.orderFrontRegardless()  // does not activate the app or steal focus
+        visible = true
+
+        hideWork?.cancel()
+        let delay = autoHideAfter ?? (style == .confirm || style == .kill || Self.liveBadges.contains(badge) ? nil : 2.5)
+        if let delay {
+            let w = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.hide() } }
+            hideWork = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: w)
+        }
+    }
+
+    /// The texts, the colours and the frame, for a display with this much room. Shows nothing: the self-test measures it.
+    func lay(title: String, detail: String, style: HUDStyle, badge: String, in vf: NSRect) {
         self.title = title; self.detail = detail; self.style = style; self.badge = badge
         badgeLabel.isHidden = badge.isEmpty
         badgeLabel.stringValue = badge
         badgeLabel.layer?.backgroundColor = Self.badgeColor(badge).cgColor
-        titleLabel.stringValue = title
+        let caption = badge == "SPEAKING"             // what is being said grows at its end: that is the part to show
+        titleLabel.lineBreakMode = caption ? .byTruncatingHead : .byTruncatingTail
+        titleLabel.stringValue = caption ? title.split(whereSeparator: \.isNewline).joined(separator: " ") : title
         detailLabel.stringValue = detail
         let color: NSColor
         switch style {
@@ -121,20 +142,21 @@ final class HUDPanel {
         let wrapped = detail.split(separator: "\n", omittingEmptySubsequences: false).reduce(0) { $0 + max(1, Int((Double($1.count) / 56).rounded(.up))) }
         let lines = max(1, min(8, wrapped))
         let h: CGFloat = detail.isEmpty ? 48 : 46 + CGFloat(lines) * 15
-        let screen = NSScreen.main ?? NSScreen.screens.first
-        let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let w = min(vf.width, Self.width(badge: badge, detail: detail, style: style))
-        panel.setFrame(NSRect(x: vf.midX - w / 2, y: vf.maxY - h - 14, width: w, height: h), display: true)
-        panel.orderFrontRegardless()  // does not activate the app or steal focus
-        visible = true
+        var asked = Self.width(badge: badge, detail: detail, style: style)
+        if asked < 440, titleLabel.intrinsicContentSize.width > asked - 100 { asked = 440 }     // the compact pill has 160 points for words
+        let w = min(vf.width, asked)
+        let x = vf.midX - w / 2
+        // Left to itself the panel grows with its title, 3,000 points for a long reply. Only a question and the stop banner may, up to
+        // the edge of the screen: what they say is worth more than their shape.
+        widest.constant = style == .confirm || style == .kill ? vf.maxX - x : w
+        panel.setFrame(NSRect(x: x, y: vf.maxY - h - 14, width: w, height: h), display: true)
+    }
 
-        hideWork?.cancel()
-        let delay = autoHideAfter ?? (style == .confirm || style == .kill || Self.liveBadges.contains(badge) ? nil : 2.5)
-        if let delay {
-            let w = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.hide() } }
-            hideWork = w
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: w)
-        }
+    /// What Auto Layout made of it, for the self-test.
+    var laidOut: (panel: NSRect, title: NSRect, badge: NSRect, wholeTitle: Bool, cutsStart: Bool) {
+        panel.layoutIfNeeded()
+        return (panel.frame, titleLabel.frame, badgeLabel.frame, titleLabel.frame.width >= titleLabel.intrinsicContentSize.width - 0.5,
+                titleLabel.lineBreakMode == .byTruncatingHead)
     }
 
     func hide() {

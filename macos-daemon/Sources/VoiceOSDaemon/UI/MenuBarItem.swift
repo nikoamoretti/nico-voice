@@ -147,7 +147,9 @@ final class MenuBarItem: NSObject {
         update(state)
     }
 
+    /// Asked after every HUD update, several times a second while a reply is spoken: the image is made for a new state only.
     func update(_ newState: MenuBarState) {
+        if newState == state, item?.button?.image != nil { return }
         state = newState
         headerItem.title = newState.summary
         switch newState {

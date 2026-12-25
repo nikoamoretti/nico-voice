@@ -214,6 +214,8 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - The overlay (`VirtualCursorOverlay.swift`) is one panel per display, rebuilt when displays change; `overlay.highlight`
   takes global top-left points, so a display left of or above the main one has negative coordinates. Screen capture leaves
   out the daemon's own windows, so neither the overlay nor the HUD is ever in a frame. It is cleared on stop, takeover and abort.
+- A HUD title never widens the panel (left to itself it ran 3,000 points past the screen during a long reply). While Gemini speaks
+  the start is cut and the newest words show. Only a question and the stop banner may grow, up to the edge: never cut what is asked.
 - Keep these (each was a real defect in review): taint from pages and files lasts the whole conversation; the kill switch calls `live.halt()` before anything that yields; no code path draws on the HUD while `confirmer.pending`; a new session waits for the old one's teardown; a tool call after IDLE or a barge-in never borrows the previous sentence's words.
 - Echo cancellation holds (none of a played clip came back through the mic); speech or TV in the room does come through and is acted on.
 
