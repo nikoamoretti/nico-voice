@@ -84,7 +84,12 @@ final class ScriptHost: @unchecked Sendable {
     /// A takeover: a script running here is ended, as its own process would be. `idleToo`: the kill switch and the daemon
     /// leaving end the child whatever it is doing, so no later call is written to one that is dying.
     func cancel(idleToo: Bool) {
-        if let c = locked({ child }), idleToo || locked({ c.busy || !c.ready }) { end(c) }
+        let taken: Child? = locked {
+            guard let c = child, idleToo || c.busy || !c.ready else { return nil }
+            child = nil
+            return c
+        }
+        if let taken { end(taken) }
     }
 
     /// An app quit: what the child knew of it may be out of date. The next call gets a new one.
@@ -92,7 +97,9 @@ final class ScriptHost: @unchecked Sendable {
         let idle: Child? = locked {
             guard let c = child else { return nil }
             c.stale = true
-            return c.busy || !c.ready ? nil : c
+            if c.busy || !c.ready { return nil }
+            child = nil
+            return c
         }
         if let idle { end(idle) }
     }
@@ -100,7 +107,8 @@ final class ScriptHost: @unchecked Sendable {
     private func release(_ c: Child) {
         let stale = locked { () -> Bool in
             c.busy = false
-            if child === c, !c.stale { expire(c) }
+            guard child === c else { return c.stale }
+            if c.stale { child = nil } else { expire(c) }
             return c.stale
         }
         if stale { end(c) }
@@ -110,12 +118,19 @@ final class ScriptHost: @unchecked Sendable {
         idleEnd?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            if self.locked({ self.child === c && !c.busy }) { self.end(c) }
+            let idle = self.locked { () -> Bool in
+                guard self.child === c, !c.busy else { return false }
+                self.child = nil
+                return true
+            }
+            if idle { self.end(c) }
         }
         idleEnd = work
         DispatchQueue.global().asyncAfter(deadline: .now() + idleSeconds, execute: work)
     }
 
+    /// Whoever ends a child because it is idle takes it off offer in the same step as finding it idle (`child = nil` under the
+    /// lock): otherwise `run` can claim it in between, and a browser command that has just begun is killed.
     private func end(_ c: Child) {
         locked { if child === c { child = nil } }
         if c.process.isRunning { c.process.terminate() }
