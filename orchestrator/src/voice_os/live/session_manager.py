@@ -772,7 +772,8 @@ class LiveSessionManager:
         try:
             heard = await self.daemon.call("speech.transcribe_pcm", timeout=QUICK_READ_S, pcm_b64=base64.b64encode(clip).decode())
         except Exception:  # noqa: BLE001  an older daemon, or a recogniser that will not load: Gemini does it all, as before
-            self._quick_errors += 1
+            if not self._waking:                # missed beside a slow wake-up: a busy Mac, not a recogniser to give up on
+                self._quick_errors += 1
             return
         self._quick_errors = 0
         self.stats.quick_read += 1

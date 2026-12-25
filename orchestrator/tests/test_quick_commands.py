@@ -584,3 +584,36 @@ async def test_a_wake_up_cancelled_before_it_began_does_not_stop_the_next_ones(r
     onset(r); await spin(100)
     assert len(r.daemon.wakes) == 1
     await r.mgr.stop_session()
+
+
+async def test_reads_missed_while_a_wake_up_runs_do_not_switch_the_macs_own_commands_off(rig):
+    """A busy Mac (25 Dec 2026): the wake-up took 3 s, the command beside it timed out, and two of those ended it for good."""
+    class Busy(Ears):
+        slow = True
+
+        async def call(self, method, timeout=10.0, **kw):
+            if method == "speech.transcribe_pcm" and self.slow:
+                if not any(base64.b64decode(kw["pcm_b64"])):
+                    self.wakes.append(b"")
+                    await asyncio.Event().wait()            # still running when the command comes
+                raise TimeoutError
+            return await super().call(method, timeout=timeout, **kw)
+    d = Busy(frames=[frame_meta("a")])
+    r, s = await live(rig, daemon=d)
+    for _ in range(3):
+        say(r); await spin(100)
+        r.clock.advance(1.0)
+    assert len(d.wakes) == 1 and r.mgr._quick_errors == 0 and scrolls(d) == []
+    d.slow = False
+    say(r); await spin(200)
+    assert scrolls(d) == [-500]
+    await r.mgr.stop_session()
+
+
+async def test_a_recogniser_that_fails_with_no_wake_up_running_is_still_given_up_on(rig):
+    d = Ears(frames=[frame_meta("a")], deaf=True)
+    r, s = await live(rig, daemon=d)
+    for _ in range(3):
+        say(r); await spin(100)
+    assert r.mgr._quick_errors == 2
+    await r.mgr.stop_session()
