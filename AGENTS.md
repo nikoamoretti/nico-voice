@@ -205,6 +205,9 @@ alone needs 0.8 to 1.1 s. Nico's own design: the Tier-0 alias list and the on-de
   With the 1-minute load at 2 per core or more (`BUSY_LOAD_PER_CORE`; unreadable counts as busy) there is no wake-up at all.
   From those samples and earlier ones: below 24 on 12 cores, 0 of 48 clips missed with the wake-up (2 of 44 without) and the
   median was far better; from 24 to 48, 4 of 8 missed (1 of 12 without).
+  With the limit in (25 Dec, load 6 to 37, 30 a side alternating): missed 0 against 2 without, median 342 ms against 484,
+  p95 1230 against 1178. The load average lags by up to a minute, and one wake-up took 1.6 s at load 10: that clip was
+  late in coming back (0.9 s), not lost.
   Not used: a read of silence every 7 s instead (0 of 14 missed, median 553 ms, but it holds the model's 468 MB on the
   Neural Engine for the whole conversation and cost 1.2 s of CPU a minute; macOS drops the model within 8 to 20 s unread).
   Do not make the clip wait for the wake-up: slower (0.5 s) and no safer.
