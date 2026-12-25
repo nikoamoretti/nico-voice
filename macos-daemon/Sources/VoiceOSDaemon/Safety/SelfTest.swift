@@ -148,6 +148,7 @@ enum SelfTest {
 
         overlayChecks(check)
         phase2Checks(check)
+        await scriptHostChecks { check($0, $1, $2) }
 
         // 6. Child registry: SIGTERM -> SIGKILL reaches orchestrator descendants.
         let reg = ChildRegistry()
@@ -435,5 +436,98 @@ extension SelfTest {
         check("no key is sent while macOS asks", ActionExecutor.asker(in: asked) != nil && ActionExecutor.asker(in: [window("Notes", 0)]) == nil
               && ActionExecutor.asker(in: [window("UserNotificationCenter", 0, 0)]) == nil, "")
         check("menubar stays away from every temporary socket", !MenuBarItem.shouldShow(socketPath: "/var/folders/x/T/vo/s.sock", env: [:]), "")
+    }
+}
+
+extension SelfTest {
+    /// The warm script host's states and what moves between them. Real `osascript` children running plain JavaScript: no app is
+    /// asked anything. A script leaves a mark in its interpreter, so it shows whether it ran and whether the child is the same.
+    @MainActor static func scriptHostChecks(_ check: (String, Bool, String) -> Void) async {
+        let spawned = Locked<[Process]>([])
+        let h = ScriptHost(spawned: { p in spawned.with { $0.append(p) } })
+        func run(_ script: String, _ ms: Int = 20_000, on host: ScriptHost? = nil, wanted: @escaping @Sendable () -> Bool = { true }) async -> String {
+            do { return try await (host ?? h).run(script, timeoutMs: ms, stillWanted: wanted) ?? "nil" }
+            catch { return "threw " + ((error as? RPCError)?.message ?? "\(error)") }
+        }
+        func nap(_ s: Double) async { try? await Task.sleep(nanoseconds: UInt64(s * 1e9)) }
+        func gone() async -> Bool {                            // every child that is not on offer has ended
+            for _ in 0..<100 {
+                if spawned.value.allSatisfy({ !$0.isRunning || $0.processIdentifier == h.pid }) { return true }
+                await nap(0.05)
+            }
+            return false
+        }
+        let marks = "String(globalThis.n=(globalThis.n||0)+1)"
+
+        let first = await run(marks), second = await run(marks)
+        check("script host: one child answers, call after call", first == "1" && second == "2" && spawned.value.count == 1, "\(first) \(second)")
+        async let slow = run("delay(0.8); 'slow'")
+        await nap(0.3)
+        let busy = await run("'x'")
+        let slowed = await slow
+        check("script host: a claimed child is left alone", busy == "nil" && slowed == "slow", "\(busy) \(slowed)")
+        let unwanted = await run(marks, wanted: { false }), after = await run(marks)
+        check("script host: a script no longer wanted is not sent", unwanted == "nil" && after == "3", "\(unwanted) \(after)")
+
+        h.stop(idleToo: false)
+        let kept = await run(marks)
+        check("script host: a takeover leaves an idle child", kept == "4", kept)
+        h.stop(idleToo: true)
+        let ended = await gone()
+        let fresh = await run(marks)
+        check("script host: the kill switch ends an idle child", ended && fresh == "1", "\(ended) \(fresh)")
+
+        let between = await run(marks, wanted: { h.stop(idleToo: false); return true })
+        let next = await run(marks)
+        check("script host: a stop between the check and the write is an error, never a second route",
+              between.hasPrefix("threw osascript exit") && next == "1", "\(between) / \(next)")
+        async let long = run("delay(20); 'went on'")
+        await nap(0.4)
+        h.stop(idleToo: false)
+        let stopped = await long
+        let dead = await gone()
+        check("script host: a stop ends a running script", stopped.hasPrefix("threw osascript exit 15") && dead, stopped)
+
+        let tardy = ScriptHost(loop: "delay(1);\n" + ScriptHost.loop, spawned: { p in spawned.with { $0.append(p) } })
+        async let early = run("'ran'", on: tardy)
+        await nap(0.3)
+        tardy.stop(idleToo: false)
+        let starting = await early
+        check("script host: a stop while it is starting is an error too", starting.hasPrefix("threw osascript exit 15"), starting)
+
+        _ = await run(marks)
+        let timedOut = await run("delay(20); 'late'", 400), then = await run(marks)
+        check("script host: its own timeout ends it, and the late answer is never given",
+              timedOut.hasPrefix("threw osascript exit 15") && then == "1", "\(timedOut) / \(then)")
+        var lost: [String] = []
+        for i in 0..<40 {                                        // timeouts that fire about when the answer arrives
+            _ = await run("delay(0.02); 'a'", 15 + i % 14)
+            let v = await run("delay(0.05); 'mine'")
+            if v != "mine" { lost.append(v) }
+        }
+        check("script host: a timeout never ends the next command", lost.isEmpty, lost.prefix(3).joined(separator: ", "))
+
+        _ = await run("globalThis.n = 7")
+        let failed = await run("throw new Error('the tabs moved')"), anew = await run(marks)
+        check("script host: a failed script says so as osascript would, and the child is not kept",
+              failed == "threw osascript exit 1: execution error: Error: Error: the tabs moved (-2700)\n" && anew == "1", "\(failed) / \(anew)")
+        if let p = h.pid { kill(p, SIGKILL) }
+        await nap(0.3)
+        let revived = await run(marks)
+        check("script host: a child that died while idle is replaced", revived == "1", revived)
+        async let crashing = run("delay(20); 'x'")
+        await nap(0.4)
+        if let p = h.pid { kill(p, SIGKILL) }
+        let crashed = await crashing
+        check("script host: a crash mid-script is an error", crashed.hasPrefix("threw osascript exit 9"), crashed)
+
+        let tries = Locked(0)
+        let mute = ScriptHost(loop: "1", spawned: { _ in tries.with { $0 += 1 } })
+        let a = await run("'a'", on: mute), b = await run("'a'", on: mute)
+        check("script host: one that will not start sends nothing, and is not retried at once", a == "nil" && b == "nil" && tries.value == 1,
+              "\(a) \(b) \(tries.value)")
+        h.stop(idleToo: true)
+        let all = await gone()
+        check("script host: no child is left behind", all, "")
     }
 }

@@ -87,9 +87,10 @@ async def test_one_process_answers_as_a_new_one_would(daemon):
     for script in ("'  padded \\n'", "1+2", "''", "undefined", "var x='x'; x.repeat(400001)", "JSON.stringify({a:'\\ud83d'})"):
         assert await daemon.run(script) == await daemon.run(script, warm=False), script
     assert len(await daemon.run("'é'.repeat(400001)")) == 400_000
+    assert hosts(daemon.proc.pid) == [host]
     for script in ("throw new Error('the tabs moved')", "var a; a.b"):
         assert await error(daemon.run, script) == await error(daemon.run, script, warm=False)
-    assert hosts(daemon.proc.pid) == [host]
+    assert not alive(host)                                             # a failed script: the next call gets a new child
 
 
 async def test_only_a_warm_call_reaches_it_and_the_gate_still_stands_in_front(daemon):

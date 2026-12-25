@@ -60,13 +60,12 @@ final class ActionExecutor: @unchecked Sendable {
         self.jxa = JXARunner()
         let host = ScriptHost(spawned: { children.add($0) })
         self.host = host
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: nil) { _ in host.retire() }
     }
 
     var pending: Int { pendingCount.value }
     private let scripts = Locked<[Process]>([])
     /// A script already typing or clicking in its own process does not look at the gate: end it.
-    func cancelScripts(hostToo: Bool = false) { scripts.with { list in for p in list where p.isRunning { p.terminate() }; list.removeAll() }; host.cancel(idleToo: hostToo) }
+    func cancelScripts(hostToo: Bool = false) { scripts.with { list in for p in list where p.isRunning { p.terminate() }; list.removeAll() }; host.stop(idleToo: hostToo) }
 
     /// Serialise work; anything still queued when the kill switch trips or the person takes the mouse is discarded unrun.
     /// `reading` work moves nothing, so a takeover does not refuse it.
@@ -131,7 +130,7 @@ final class ActionExecutor: @unchecked Sendable {
                     out = v.trimmingCharacters(in: .whitespacesAndNewlines)
                 } else {
                     if warm && gate.generation != gen { throw RPCError.takenOver() }
-                    out = try await runOsascript(source, timeoutMs: timeoutMs)
+                    out = try await runOsascript(source, timeoutMs: timeoutMs, gen: gen)
                 }
             } catch {
                 if gate.generation != gen { throw gate.paused ? RPCError.paused() : RPCError.takenOver() }
@@ -147,7 +146,7 @@ final class ActionExecutor: @unchecked Sendable {
         return JObj(["ok": true, "rung": 1, "output": String(out.prefix(isolated ? 400_000 : 20_000)), "ms": nowMs() - t0, "isolated": isolated])
     }
 
-    private func runOsascript(_ source: String, timeoutMs: Int) async throws -> String {
+    private func runOsascript(_ source: String, timeoutMs: Int, gen: Int) async throws -> String {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         p.arguments = ["-l", "JavaScript", "-e", source]
@@ -159,6 +158,7 @@ final class ActionExecutor: @unchecked Sendable {
         try p.run()
         children.add(p)
         scripts.with { $0.removeAll { !$0.isRunning }; $0.append(p) }
+        if gate.generation != gen { p.terminate() }            // stopped while it was starting: the stop did not find it
         let kill = DispatchWorkItem { if p.isRunning { p.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(timeoutMs), execute: kill)
         let (o, e): (Data, Data) = await withCheckedContinuation { c in

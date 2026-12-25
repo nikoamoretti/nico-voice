@@ -514,6 +514,17 @@ async def test_the_tab_beside_keeps_its_refusals():
     assert [m for m, _ in d.calls] == ["jxa.run"]
 
 
+@needs_node
+async def test_a_switch_that_fails_keeps_its_own_words():
+    """Not being able to read the window and not being able to switch are different things to be told."""
+    d = Browsers({"Safari": setup_browsers()["Safari"]}, front="Safari")
+    real = d._run
+    d._run = lambda app, script: real(app, script.replace("w.currentTab=t;", 'throw new Error("cannot switch");w.currentTab=t;'))
+    with pytest.raises(RuntimeError, match="cannot switch"):
+        await T.switch_tab(d, "", "Safari", {}, ALL, direction="next")
+    assert not any(m == "app.open" for m, _ in d.calls)
+
+
 async def test_the_tab_beside_stops_at_a_takeover():
     d = Browsers(x_tabs())
 

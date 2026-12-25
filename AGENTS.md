@@ -140,8 +140,8 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 
 ## The warm script host (`ScriptHost.swift`, 24 Dec 2026)
 A new `osascript` costs 190 ms for one Chrome request, a running one 8 ms, and every browser command started two or three.
-`jxa.run` with `isolated` and `warm` runs in one `osascript` the daemon keeps (10 idle minutes, up to about 21 MB). Only
-`drivers/tabs.py` sends `warm`, for its own fixed scripts. Measured through the daemon against the one before (load 40 to 80,
+`jxa.run` with `isolated` and `warm` runs in one `osascript` the daemon keeps. Only `drivers/tabs.py` sends `warm`, for its own
+fixed scripts. Measured through the daemon against the one before (load 40 to 80,
 real Chrome, reads only): one address read 340 -> 21 ms median (p95 1283 -> 91). Back and next tab, added up from measured
 parts (no tab was moved): the browser is told after about 30 to 90 ms, not 680 to 940, and the call returns after 80 to 110 ms,
 not 1,270 to 1,480. `evals/script_host_speed.py` has the cost of the process alone.
@@ -149,12 +149,19 @@ not 1,270 to 1,480. `evals/script_host_speed.py` has the cost of the process alo
 - The vetting, pause, takeover, kill switch, timeout and error text are those of a process of its own. One script at a time:
   busy, starting or gone, the call starts its own process, so a browser that does not answer holds up nobody. A script that
   ends the host (timeout, crash, stop) is an error and is never run a second time.
-- It ends when its stdin closes (so also when the daemon is killed) and is replaced after any app quits.
+- The child is absent, idle or claimed by one call, and changes only under the lock. Nothing but its own call's timeout, a
+  failed script, a stop (takeover, kill switch, daemon leaving) or its own death ends it. A timeout is tied to its request, so
+  one that fires as the answer arrives cannot end the next command. After a failed script the next call gets a new child.
+- No idle timer and no watching of apps: each was one more way to end a child under a command. A kept `osascript` reaches an
+  app that quit and started again, by name and through an object it held (tried with System Events, 25 Dec 2026). Kept for
+  as long as the daemon runs it holds 25 to 45 MB, no more after 3,000 requests than after 100.
+- `--selftest` walks the states (15 checks with real children, nothing asked of any app).
 - In JXA `NSData.length` is a string: `!d.length` is false for "0", and the host span at full speed after its daemon died.
 - Never `Process.waitUntilExit` on a background thread in the daemon: it can miss the end. Under load about 1 call in 30 to 90
   of the old daemon was never answered, past its own timeout, with no `osascript` left. `terminationHandler` now.
 - tabs.py asks less: back/forward read the address and navigate in one script and look again 30 ms later (1.5 s in all, as
-  before); next/previous/first/last read only the front window, in one script and one check.
+  before); next/previous/first/last read only the front window, in one script and one check, with the words of before (157 synthetic
+  cases against the old scripts, 25 Dec 2026).
 
 ## Speed against OpenAI's Skydive (explored 23 Dec 2026)
 What OpenAI says of its own Skydive (ChatGPT voice computer control, 14 Dec 2026): a live video of the desktop instead of

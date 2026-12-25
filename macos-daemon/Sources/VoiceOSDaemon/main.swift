@@ -7,6 +7,7 @@ let args = CommandLine.arguments
 if args.contains("--version") { print("voiceos-daemon 1.0"); exit(0) }
 if args.contains("--selftest") {
     NSApplication.shared.setActivationPolicy(.prohibited)
+    signal(SIGPIPE, SIG_IGN)                                 // as the daemon runs: a write to an ended child is an error
     Task { @MainActor in
         let ok = await SelfTest.run()
         exit(ok ? 0 : 1)

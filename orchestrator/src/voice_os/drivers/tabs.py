@@ -49,18 +49,21 @@ NAV_JS = 'var t=c.windows[0].%s,u=null,x="";%stry{%s}catch(e){x=String(e)}return
 READ_URL_JS = 'try{u=t.url()||""}catch(e){}'
 NAV_WAITS = (0.03, 0.03, 0.04, 0.1, 0.2, 0.25, 0.25, 0.3, 0.3)          # 1.5 s in all; most pages change at once
 # The tab beside the one in front, from the front window alone: its ids (Safari: addresses by position), the switch, and the
-# name of where it went, in one script. `to` is the new position.
+# name of where it went, in one script. `to` is the new position. A window that cannot be read is said in the answer; a
+# switch that fails is the script's own error.
 TO_JS = {"next": "(at+1)%n", "right": "(at+1)%n", "previous": "(at+n-1)%n", "left": "(at+n-1)%n", "first": "0", "last": "n-1"}
 STEP_JS = {
-    "chromium": ('var w,d,at;try{w=c.windows[0];d=w.tabs.id().map(String);at=d.indexOf(String(w.activeTab.id()))}'
-                 'catch(e){if(!c.windows.length)return "null";throw e}'
-                 'var n=d.length;if(at<0||n<2)return JSON.stringify({n:n,at:at});var to=%s,t=w.tabs[to],'
-                 'got={n:n,at:at,to:to,id:d[to],title:t.title()||"",url:t.url()||""};%s;return JSON.stringify(got)})()'),
-    "safari": ('var ws=c.windows(),w=null,at;for(var i=0;i<ws.length&&!w;i++){try{at=ws[i].currentTab().index()-1;w=ws[i]}'
-               'catch(e){}}if(!w)return "null";var u=w.tabs.url(),n=u.length;'         # its settings window has no tabs
-               'if(n<2)return JSON.stringify({n:n,at:at});var to=%s,t=w.tabs[to];'
-               'if((t.url()||"")!==(u[to]||""))throw new Error("the tabs moved");'
-               'var got={n:n,at:at,to:to,url:u[to]||"",title:t.name()||""};w.currentTab=t;w.index=1;return JSON.stringify(got)})()'),
+    "chromium": ('var w,d,at,n,to,t,got;try{w=c.windows[0];d=w.tabs.id().map(String);at=d.indexOf(String(w.activeTab.id()));'
+                 'n=d.length;if(at<0||n<2)return JSON.stringify({n:n,at:at});to=%s;t=w.tabs[to];'
+                 'got={n:n,at:at,to:to,id:d[to],title:t.title()||"",url:t.url()||""}}'
+                 'catch(e){try{if(!c.windows.length)return "null"}catch(x){}return JSON.stringify({unread:1})}'
+                 '%s;return JSON.stringify(got)})()'),
+    "safari": ('var w=null,at,u,n,to,t,got;try{var ws=c.windows();for(var i=0;i<ws.length&&!w;i++){'
+               'try{at=ws[i].currentTab().index()-1;w=ws[i]}catch(e){}}'                 # its settings window has no tabs
+               'if(!w)return "null";u=w.tabs.url();n=u.length;if(n<2)return JSON.stringify({n:n,at:at});'
+               'to=%s;t=w.tabs[to];got={n:n,at:at,to:to,url:u[to]||"",title:t.name()||""}}'
+               'catch(e){return JSON.stringify({unread:1})}'
+               'if((t.url()||"")!==got.url)throw new Error("the tabs moved");w.currentTab=t;w.index=1;return JSON.stringify(got)})()'),
 }
 SELECT_JS = {"Arc": "w.tabs.byId(d[to]).select()", "chromium": "w.activeTabIndex=to+1"}
 FRONT_TAB_JS = {"chromium": 'return JSON.stringify(String(c.windows[0].activeTab.id()))})()',
@@ -303,8 +306,12 @@ async def _switch_beside(daemon: Any, direction: str, browser: str) -> dict[str,
     except Exception as e:  # noqa: BLE001
         if STOPPED.search(str(e)):
             raise TabError(str(e)) from None
-        raise _unreadable([browser]) from None
+        if "osascript exit 1:" in str(e):                # the switch itself failed: its own words
+            raise
+        raise _unreadable([browser]) from None          # no answer at all
     got = json.loads(r.get("output") or "null")
+    if got and got.get("unread"):
+        raise _unreadable([browser])
     if not got or not got["n"]:
         raise TabError("no browser tab is open")
     if got["at"] < 0:
