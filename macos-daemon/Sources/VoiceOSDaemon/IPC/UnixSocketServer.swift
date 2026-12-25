@@ -150,20 +150,27 @@ final class UnixSocketServer: @unchecked Sendable {
     }
 
     private func readLoop(_ conn: Connection) {
-        var buf = Data()
+        var buf = Data()                                  // the start of a line not yet ended: there is no newline in it
         var chunk = [UInt8](repeating: 0, count: 65536)
         while true {
             let n = read(conn.fd, &chunk, chunk.count)
             if n < 0 && errno == EINTR { continue }
             if n <= 0 { break }
-            buf.append(chunk, count: n)
-            if buf.count > Self.maxLine && !buf.contains(0x0A) { break }
-            while let nl = buf.firstIndex(of: 0x0A) {
-                let line = buf.subdata(in: buf.startIndex..<nl)
-                buf.removeSubrange(buf.startIndex...nl)
-                if line.isEmpty { continue }
-                begin(line, conn)
+            // Only what has just arrived is searched. A read brings 8 KB at most, and searching all that is kept after each
+            // one made a long line cost its square.
+            var start = 0
+            chunk.withUnsafeBufferPointer { raw in
+                let bytes = raw.baseAddress!
+                while let hit = memchr(bytes + start, 0x0A, n - start) {
+                    let nl = UnsafeRawPointer(bytes).distance(to: UnsafeRawPointer(hit))
+                    buf.append(bytes + start, count: nl - start)
+                    if !buf.isEmpty { begin(buf, conn) }
+                    buf = Data()
+                    start = nl + 1
+                }
+                buf.append(bytes + start, count: n - start)
             }
+            if start == 0 && buf.count > Self.maxLine { break }   // too long, and these bytes did not end it
         }
         connections.with { _ = $0.removeValue(forKey: conn.fd) }
         conn.shut()
