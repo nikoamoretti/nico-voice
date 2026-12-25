@@ -8,7 +8,8 @@ Lifecycle: `start_session` / `stop_session` / `toggle_session`. While a session 
   * video / watchdog   a frame when the screen changed; end a session nobody is using
 
 The microphone is open and the server's voice-activity detection decides where a sentence starts and ends. A dropped socket or a
-`go_away` reconnects with the resumption handle without touching the microphone. Everything read off the screen is untrusted data.
+`go_away` reconnects with the resumption handle without touching the microphone, and what is said over a short gap is sent on the
+new socket. Everything read off the screen is untrusted data.
 `text_turn` serves a typed request: through the running conversation, or a short session without a microphone.
 """
 from __future__ import annotations
@@ -30,7 +31,7 @@ from ..brain.tier0_aliases import normalize
 from .coord_mapper import DisplayGeometry
 from .frames import FrameGate
 from .gemini_live_client import GeminiLiveClient, LiveSettings
-from .quick import ALREADY, QuickCommand, ShortUtterance, quick_command, same_action, starts_like
+from .quick import ALREADY, QuickCommand, ShortUtterance, loudness, quick_command, same_action, starts_like
 from .aim import pixels, unchanged
 from .tools import STILL, LiveToolRouter, execute_tool
 from .uplink import Uplink
@@ -166,7 +167,36 @@ def asks_to_click(said: str) -> bool:
 
 
 ENDED = {"quiet": "nothing said for a while", "inactive": "no microphone audio", "max_age": "it had been open for a long time",
-         "locked": "the screen was locked", "connection_lost": "lost the connection to Gemini"}
+         "locked": "the screen was locked", "connection_lost": "lost the connection to Gemini",
+         "no_balance": "the Gemini balance is empty", "no_quota": "the Gemini quota is used up", "bad_key": "Gemini refused the key"}
+LOST = ("connection_lost", "no_balance", "no_quota", "bad_key")     # endings shown as errors
+
+# A dropped line. What is said while it is down is kept and sent on the next one, but only over a short gap: a command that
+# arrives late is a command run late. Over a longer one all of it is dropped, never its end alone. Wherever it could be done
+# twice, late or in part, it is dropped: losing a sentence is what a dropped line has always cost.
+GAP_KEEP_S = 2.0
+REMIND_S = 4.0                          # the HUD drops the notice after about 5 s: it is drawn again before that
+SENTENCE_CHUNKS = 55                    # 40 ms each: the sentence under way when a line drops is sent again if it fits in this
+RESEND_S = 0.3                          # "under way": a sound this recently. Gemini needs 0.5 s of quiet to take a sentence as over
+JOIN_S = 0.7                            # closer than this and it may be one sentence: after a drop, not one part without the rest
+LEAD_CHUNKS = 5                         # of quiet kept before it, so that its first sound is whole
+CUT_S = 10.0                            # the rest of a sentence that was dropped is not waited for longer than this (a noisy room)
+REDIAL_S = (0.0, 0.25, 0.25, 0.5, 0.5, 0.5) + (1.0,) * 30       # the wait before each try, one at a time; none after one that hung
+DIAL_S = 5.0                            # on a line whose packets vanish one try is not left to run the whole window
+
+
+def hopeless(e: BaseException) -> str:
+    """Why waiting cannot cure a refused connection, as a key of `ENDED`, or "". The error's own words are never shown."""
+    if isinstance(e, (OSError, asyncio.TimeoutError)):                  # the network, which does come back
+        return ""
+    text, status = str(e).lower(), getattr(getattr(e, "response", None), "status_code", None)
+    if "prepayment" in text or "credits are depleted" in text:
+        return "no_balance"
+    if "quota" in text or "resource_exhausted" in text or status == 429:
+        return "no_quota"
+    if status in (401, 403) or any(x in text for x in ("api key", "api_key", "permission_denied", "permission denied", "unauthenticated")):
+        return "bad_key"
+    return ""
 
 
 @dataclass
@@ -191,6 +221,7 @@ class LiveStats:
     frames_held: int = 0                # automatic frames not taken while the line was behind
     audio_chunks: int = 0               # microphone chunks sent
     audio_dropped: int = 0              # stale microphone chunks thrown away
+    audio_resent: int = 0               # chunks said over a dropped line and sent on the next one
     audio_played: int = 0
     audio_bytes_discarded: int = 0      # replies not played (muted, or a typed request)
     rechecks: int = 0                       # answers from memory that were sent back to be checked
@@ -252,7 +283,7 @@ class LiveSessionManager:
         self._current: Any = None               # the function call being worked on
         self._exec: asyncio.Task[Any] | None = None
         self._chained = False                   # the action just done was followed at once by the next, with no look between
-        self._ear = ShortUtterance(silence_ms=settings.quick_silence_ms) if settings.quick_commands else None
+        self._ear = ShortUtterance(silence_ms=settings.quick_silence_ms)     # also says whether a dropped line cut a sentence
         self.answer_error = ""                  # why the last answer to a call could not be sent
         self._quick_n = self._quick_errors = 0
         self._read_at, self._waking = float("-inf"), False    # the recogniser's last read, and a wake-up in flight
@@ -261,6 +292,21 @@ class LiveSessionManager:
         self._go_away = False
         self._connected_at = 0.0
         self._quick_drops = 0
+        self._kept: deque[bytes] = deque()      # said while the line was down, for the next one
+        self._sentence: deque[bytes] = deque(maxlen=SENTENCE_CHUNKS)   # sent since the room was last quiet
+        self._sentence_q = 0                    # the question count when that began: an answer is never sent again
+        self._broken = False                    # the sentence under way can no longer be sent again as a whole
+        self._sentence_at = 0.0                 # the last quiet before it
+        self._acted_at = float("-inf")          # the last time Gemini answered or acted, or the Mac read a clip to act on
+        self._replaying = False                 # in the middle of sending them
+        self._replays = 0                       # chunks sent late or again: the Mac leaves those words to Gemini
+        self._forgotten = 0                     # counts _forget_audio, for a replay to see that it was told to stop
+        self._own_drops = 0                     # to tell the microphone queue's overflows from what is dropped on purpose
+        self._holes = 0
+        self._lost_at: float | None = None      # the line is down and what is said is still being kept
+        self._relinking = False                 # from the drop until the new line has had everything that goes first
+        self._cut_until = 0.0                   # the rest of a half-dropped sentence goes nowhere until a pause
+        self._give_up = ""                      # why no further try could work
         self._frame_lock = asyncio.Lock()
         self._text_lock = asyncio.Lock()
         self._turn_done: asyncio.Future[LiveTurnResult] | None = None
@@ -638,6 +684,8 @@ class LiveSessionManager:
             t.cancel()
         self._drain(self._calls)
         self._drain(self._mic)
+        self._forget_audio()
+        self._relinking, self._cut_until, self._give_up, self._replaying = False, 0.0, "", False
         self._flush_playback()
         cm, self._cm, self.session = self._cm, None, None
         self._resume_handle, self._go_away = None, False
@@ -651,8 +699,7 @@ class LiveSessionManager:
         self.task, self.interaction, self._halted, self._finish_due = None, "idle", False, False
         self._words_closed, self._ledger, self._unsent, self._unsent_note = False, None, [], False
         self._unspent = self._cut_short = False
-        if self._ear is not None:                       # the next conversation starts from a quiet room
-            self._ear = ShortUtterance(silence_ms=self.s.quick_silence_ms)
+        self._ear = ShortUtterance(silence_ms=self.s.quick_silence_ms)    # the next conversation starts from a quiet room
         self._cut_off = self._cut_heard = self._stopped = False
         self._reset_turn()
         self._burst_until = 0.0
@@ -671,8 +718,8 @@ class LiveSessionManager:
         finally:
             done.set_result(None)
         if not quiet and not (self.active or self._starting):
-            self._ui("Skydive paused", ENDED.get(reason, ""), "error" if reason == "connection_lost" else "done", "LOCAL",
-                     "error" if reason == "connection_lost" else "done")
+            self._ui("Skydive paused", ENDED.get(reason, ""), "error" if reason in LOST else "done", "LOCAL",
+                     "error" if reason in LOST else "done")
 
     async def toggle_session(self) -> None:
         if self.active or self._starting:
@@ -701,6 +748,7 @@ class LiveSessionManager:
     def halt(self) -> None:
         """The first thing a kill switch does, without yielding: nothing queued or running here gets another step."""
         self._halted, self._halted_at = True, self.clock()
+        self._forget_audio()
         self._drain(self._calls)
         self._unsent = []
         if self._exec is not None:
@@ -760,13 +808,12 @@ class LiveSessionManager:
             self.stats.audio_dropped += 1
         pcm = base64.b64decode(p["pcm_b64"])
         self._mic.put_nowait(pcm)
-        if self._ear is not None:
-            mark = self._ear.onsets
-            clip = self._ear.feed(pcm, self._last_audio)
-            if self._ear.onsets != mark:
-                self._wake_ear()
-            if clip is not None and self._quick_ready():
-                self._spawn(self._quick(clip, self._ear.last_loud_at, self._ear.onsets))
+        mark = self._ear.onsets
+        clip = self._ear.feed(pcm, self._last_audio)
+        if self._ear.onsets != mark:
+            self._wake_ear()
+        if clip is not None and self._quick_ready():
+            self._spawn(self._quick(clip, self._ear.last_loud_at, self._ear.onsets))
 
     # -- commands the Mac runs itself ----------------------------------------------------------------------
     def _probe_ear(self, first: bool = False) -> None:
@@ -801,7 +848,7 @@ class LiveSessionManager:
     def _quick_ready(self) -> bool:
         """Only when nothing else is going on: no question on screen, no action running or queued, no hand on the mouse, no
         "stop" just said, no typed request. Otherwise the sentence is Gemini's alone, as before."""
-        return bool(self._ear is not None and self.active and self._quick_errors < 2 and getattr(self.orch, "tier0", None) is not None
+        return bool(self.s.quick_commands and self.active and self._quick_errors < 2 and getattr(self.orch, "tier0", None) is not None
                     and not self._asking() and not self._halted and not self.orch.paused and not self._stopped and not self._cut_off
                     and not self.inflight and self._calls.empty() and self._turn_done is None)
 
@@ -810,6 +857,7 @@ class LiveSessionManager:
         it is queued now, for the same loop and the same gate as a call from Gemini, which is still half a second from answering."""
         epoch, self._read_at = self._epoch, self.clock()
         try:
+            self._acted_at, replays = self.clock(), self._replays    # it may run this: these words are not to be sent again
             heard = await self.daemon.call("speech.transcribe_pcm", timeout=QUICK_READ_S, pcm_b64=base64.b64encode(clip).decode())
         except Exception:  # noqa: BLE001  an older daemon, or a recogniser that will not load: Gemini does it all, as before
             if not self._waking:                # missed beside a slow wake-up: a busy Mac, not a recogniser to give up on
@@ -824,7 +872,9 @@ class LiveSessionManager:
         if cmd is None and said and hasattr(self.orch, "note"):
             self.orch.note("quick", said, why="read on the Mac: not one of its own commands")   # a word count, never the words
         # the user went on talking: it was a pause in a longer sentence, and that one is Gemini's
-        if cmd is None or epoch != self._epoch or self._ear is None or self._ear.onsets != mark or not self._quick_ready():
+        if cmd is None or epoch != self._epoch or self._ear.onsets != mark or not self._quick_ready():
+            return
+        if replays != self._replays or self._replaying:     # Gemini has been, or is being, given these words late: its to do
             return
         now, t = self.clock(), self.task
         if t is not None and t.utterance and not self._answered and now - self._heard_at <= SENTENCE_GAP_S:
@@ -837,6 +887,12 @@ class LiveSessionManager:
             self._unspent = self._quick_words = True
             self._ui(f"“{said[:60]}”", "", "running")
         self._quick_n += 1
+        self._acted_at = self.clock()
+        if self._relinking or self._kept:       # done here: the words are not also sent on the new line
+            self._drop(len(self._kept))
+            self._kept.clear()
+            self._sentence.clear()
+            self._cut_until = self.clock() + CUT_S
         self._calls.put_nowait((QuickCall(f"quick-{self._quick_n}", cmd.name, dict(cmd.args), cmd, last_sound), self.task))
 
     async def _done_already(self, fc: Any) -> bool:
@@ -858,15 +914,179 @@ class LiveSessionManager:
     async def _uplink_loop(self) -> None:
         while True:
             pcm = await self._mic.get()
-            session = self.session
-            if session is None:                 # reconnecting: that audio is stale by the time the new socket is up
-                self.stats.audio_dropped += 1
+            if self._holed():                   # the queue overflowed: a hole in what was said
+                self._holes = self.stats.audio_dropped - self._own_drops
+                self._broken = True
+                if self._relinking or self._kept:
+                    self._forget_audio()
+                    self._cut_until = self.clock() + CUT_S
+            if self._cutting():                 # part of a sentence whose rest is gone: never acted on
+                self._drop(1)
                 continue
-            try:
-                await session.send_realtime_input(audio=types.Blob(data=pcm, mime_type="audio/pcm;rate=16000"))
-                self.stats.audio_chunks += 1
-            except Exception:  # noqa: BLE001  the receive loop notices a dead socket and reconnects
-                pass
+            session = self.session
+            if session is None or self._relinking:
+                self._keep(pcm)
+            elif self._kept:
+                self._kept.append(pcm)          # behind what was said before it
+                await self._send_kept(session)
+            else:
+                self._remember(pcm)
+                await self._say(session, pcm)
+
+    async def _say(self, session: Any, pcm: bytes) -> bool:
+        try:
+            await session.send_realtime_input(audio=types.Blob(data=pcm, mime_type="audio/pcm;rate=16000"))
+        except Exception:  # noqa: BLE001  the receive loop notices a dead socket and reconnects
+            return False
+        self.stats.audio_chunks += 1
+        return True
+
+    # -- what is said while the line is down ---------------------------------------------------------------
+    def _question(self) -> int:
+        """Which question was last put; -1 while one is up. A change means an answer may be in the air."""
+        confirmer = getattr(self.orch, "confirmer", None)
+        return -1 if self._asking() else getattr(confirmer, "question", 0)
+
+    def _holed(self) -> bool:
+        return self.stats.audio_dropped - self._own_drops != self._holes
+
+    def _quiet_for(self) -> float:
+        """Seconds since the last sound that counted as speech."""
+        ear = self._ear
+        return self.clock() - ear.sound_at if ear is not None and ear.sound_at else float("inf")
+
+    def _joined(self) -> bool:
+        """A sound now would belong to the sentence before it, or one is just starting."""
+        return self._quiet_for() < JOIN_S or bool(self._ear is not None and self._ear.sounds)
+
+    def _cutting(self) -> bool:
+        if self._cut_until and (self.clock() >= self._cut_until or not self._joined()):
+            self._cut_until = 0.0
+        return bool(self._cut_until)
+
+    def _drop(self, chunks: int) -> None:
+        self.stats.audio_dropped += chunks
+        self._own_drops += chunks
+
+    def _remember(self, pcm: bytes) -> None:
+        """The sentence under way, as sent: if the line drops now, the next one is given all of it and not only its end."""
+        question = self._question()
+        if question < 0 or question != self._sentence_q:
+            self._sentence.clear()
+            self._sentence_q = question
+            self._broken = True             # its start went before the question did
+        if question >= 0:
+            if self._quiet_for() >= JOIN_S:
+                self._broken, self._sentence_at = False, self.clock()
+                while len(self._sentence) >= LEAD_CHUNKS:
+                    self._sentence.popleft()
+            self._sentence.append(pcm)
+
+    def _forget_audio(self) -> None:
+        """Nothing said up to now is sent later, and nothing more of this gap is kept: the kill switch, a hand on the mouse, the
+        end of the conversation, a question (the model never hears the answer to its own) and a gap too long."""
+        self._forgotten += 1
+        if self._kept and self._joined():       # its start goes here: the rest of it is not sent either
+            self._cut_until = self.clock() + CUT_S
+        self._drop(len(self._kept))
+        self._kept.clear()
+        self._sentence.clear()
+        self._broken = self._joined()
+        self._lost_at = None
+
+    def _too_late(self) -> bool:
+        return (self._lost_at is None or self.clock() - self._lost_at > GAP_KEEP_S or self.orch.paused
+                or self._question() != self._sentence_q)
+
+    def _keep(self, pcm: bytes) -> None:
+        if self._too_late():
+            self._forget_audio()
+            self._drop(1)
+        else:
+            self._kept.append(pcm)
+
+    def _lose_line(self) -> None:
+        """The line has just dropped. Keep what is said from here. The sentence under way goes too, from its start, only if it is
+        still being said, all of it is at hand, and nothing can have been done about it."""
+        self._relinking = True
+        question = self._question()
+        again = bool(self._kept) or self._replaying     # it dropped again before what was kept had gone
+        if again:                                       # and what queued behind a stalled send belongs to it
+            self._drop(len(self._drain(self._mic)))
+        if again or question < 0 or question != self._sentence_q or self.orch.paused:
+            joined = self._joined()
+            self._forget_audio()
+            self._sentence_q = question
+            if joined:
+                self._cut_until = self.clock() + CUT_S
+            if again or question < 0 or self.orch.paused:
+                return
+        under_way = self._quiet_for() < RESEND_S or bool(self._ear is not None and self._ear.sounds)
+        if (under_way and not self._broken and len(self._sentence) < self._sentence.maxlen
+                and self._acted_at < self._sentence_at and self._calls.empty() and not self.inflight):
+            if self._quiet_for() < JOIN_S and not self._answered:
+                self._utter = []                            # its transcript will come again, whole
+            self._kept.extend(self._sentence)
+        elif self._joined():
+            self._cut_until = self.clock() + CUT_S          # not sent again, so not its end alone either
+        self._sentence.clear()
+        self._broken = True                     # whatever continues it on the next line is never sent a second time
+        self._lost_at = self.clock()
+
+    def _two_sentences(self) -> bool:
+        """What was kept has a pause Gemini would end a sentence at, with speech on both sides."""
+        ear, quiet, heard = self._ear, 0, False
+        if ear is None:
+            return False
+        for pcm in self._kept:
+            if loudness(pcm) > max(ear.QUIET, ear.floor * ear.OVER_ROOM):
+                if heard and quiet * ear.chunk_ms >= self.s.silence_duration_ms:
+                    return True
+                heard, quiet = True, 0
+            else:
+                quiet += 1
+        return False
+
+    async def _relink(self) -> None:
+        """The new line is ready: what was kept may go, unless the gap was too long or this is no longer the moment. Two
+        sentences never go together: the second may take the first back ("open it", "stop")."""
+        if self._kept and self.daemon and await self._screen_locked():
+            self._forget_audio()
+        if self._too_late() or self._two_sentences():
+            self._forget_audio()
+            if self._joined():
+                self._cut_until = self.clock() + CUT_S
+        now = self.clock()
+        for i, (cmd, payload, _) in enumerate(self._quick_done):    # Gemini's call for it can only come from now on
+            self._quick_done[i] = (cmd, payload, now)
+        self._relinking = False
+
+    async def _send_kept(self, session: Any) -> None:
+        """All at once: Gemini finds the end of a sentence in audio time (faster than real time is untried against the real
+        service). A chunk is sent late or again once and never after that. A replay cut short takes its line with it: Gemini
+        has the start of a sentence there, and the quiet that follows would have it act on that part."""
+        sent, forgotten, self._replaying = 0, self._forgotten, True
+        while self._kept and session is self.session and not self._relinking:
+            if (self.orch.paused or self._question() != self._sentence_q or self._lost_at is None or self._holed()
+                    or self.clock() - self._lost_at > GAP_KEEP_S + 0.5):      # a send that stalls makes the rest late
+                self._forget_audio()
+                break
+            pcm = self._kept.popleft()
+            self._replays += 1
+            self._broken = True
+            if not await self._say(session, pcm):
+                self._forget_audio()
+                break
+            sent += 1
+            self.stats.audio_resent += 1
+        self._replaying = False
+        if session is not self.session or (self._forgotten == forgotten and not self._holed()):
+            return                          # its line is gone: what came after has seen to the rest
+        self._cut_until = self.clock() + CUT_S if self._joined() else 0.0      # nor the rest of a sentence still being said
+        if sent and self.active and not self._halted:
+            self._relinking = True              # nothing more goes on this line
+            self._drop(len(self._drain(self._mic)))     # what queued behind a stalled send belongs to it
+            await self._exit(self._cm)          # the receive loop finds it closed and dials again
 
     async def _player_loop(self) -> None:
         while True:
@@ -914,11 +1134,49 @@ class LiveSessionManager:
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001  the socket dropped
-                why = type(e).__name__
+                why, self._give_up = type(e).__name__, hopeless(e)
             if why and not await self._reconnect(why):
                 if epoch == self._epoch:
-                    await self.stop_session("connection_lost")
+                    await self.stop_session(self._give_up or "connection_lost")
                 return
+
+    async def _say_deaf(self, epoch: int, lost: float) -> None:
+        """A gap too long to keep is said and heard: otherwise the user talks on to nobody."""
+        await self._sleep(GAP_KEEP_S)
+        sound = "error"
+        while epoch == self._epoch and self._relinking and self.clock() - lost >= GAP_KEEP_S * 0.9:
+            self._ui("No connection: not hearing you", "Trying again", "error", earcon=sound)
+            sound = None                                    # once is enough to hear; the words stay for as long as it is true
+            await self._sleep(REMIND_S)
+
+    async def _redial(self, epoch: int, lost: float) -> tuple[Any, Any, str | None] | None:
+        """One try after another for `reconnect_window_s`. None: give up, or the conversation was ended meanwhile."""
+        refused, bare, hung, window = 0, False, False, self.s.reconnect_window_s
+        for attempt, wait in enumerate(REDIAL_S):
+            if not attempt and self._quick_drops > 1:       # it connects and dies at once: not without a pause
+                wait = BACKOFF[min(self._quick_drops - 2, len(BACKOFF) - 1)]
+            if hung:
+                wait = 0.0                                  # it has had its pause, waiting for an answer
+            if self.clock() - lost + wait >= window:
+                break
+            if wait:
+                await self._sleep(wait)
+            if epoch != self._epoch or self._give_up:
+                break
+            left = window - (self.clock() - lost)
+            # one try gives up on the handle, in case it is what the server is refusing: after two refusals, or at the very end
+            handle = self._resume_handle
+            if not bare and (refused >= 2 or attempt == len(REDIAL_S) - 1 or left <= 2.0):
+                handle, bare = None, True
+            try:
+                cm, session = await asyncio.wait_for(self._connect(handle), max(0.5, min(DIAL_S, left)))
+            except Exception as e:  # noqa: BLE001
+                self._give_up = hopeless(e)
+                refused += not isinstance(e, (OSError, asyncio.TimeoutError))
+                hung = isinstance(e, (TimeoutError, asyncio.TimeoutError))
+                continue
+            return cm, session, handle
+        return None
 
     async def _reconnect(self, why: str) -> bool:
         """Same conversation, new socket. The microphone and speaker stay as they are."""
@@ -926,39 +1184,45 @@ class LiveSessionManager:
             return False
         epoch = self._epoch
         self._quick_drops = self._quick_drops + 1 if self.clock() - self._connected_at < QUICK_DROP_S else 0
-        if self._quick_drops >= QUICK_DROPS:
+        if self._quick_drops >= QUICK_DROPS or self._give_up:
             return False
+        lost = self.clock()
         cm, self._cm, self.session = self._cm, None, None
+        self._lose_line()
         self._ui("Reconnecting…", "", "running")
-        await self._exit(cm)
-        for attempt in range(self.s.reconnect_attempts):
-            if attempt or why != "go_away":
-                await self._sleep(BACKOFF[min(attempt, len(BACKOFF) - 1)])
-            if epoch != self._epoch:
-                return False
-            # the last try gives up on the handle, in case it is what the server is refusing
-            handle = self._resume_handle if attempt < self.s.reconnect_attempts - 1 else None
-            try:
-                cm, session = await self._connect(handle)
-            except Exception:  # noqa: BLE001
-                continue
-            if epoch != self._epoch:
-                await self._exit(cm)
-                return False
-            started = self.opened_at
-            self._adopt(cm, session)
-            self.opened_at = started
-            self.stats.reconnects += 1
-            if handle is None:
-                self._unsent, self._unsent_note = [], False     # a fresh conversation does not know those calls
-                pending = [item[0] for item in self._calls._queue] + ([self._current] if self._current is not None else [])
-                self._orphans.update(fc.id for fc in pending)
-                await self._send_context()
-            await self._flush_unsent()
-            await self._send_frame(force=True)
+        notice = asyncio.ensure_future(self._say_deaf(epoch, lost))
+        try:
+            await self._exit(cm)
+            got = await self._redial(epoch, lost)
+        finally:
+            notice.cancel()
+        if got is None:
+            return False
+        cm, session, handle = got
+        if epoch != self._epoch:
+            await self._exit(cm)
+            return False
+        started, last_words = self.opened_at, self._last_words
+        self._adopt(cm, session)
+        self.opened_at, self._last_words = started, last_words      # a new socket is not someone talking
+        self.stats.reconnects += 1
+        if handle is None:
+            self._unsent, self._unsent_note = [], False     # a fresh conversation does not know those calls
+            pending = [item[0] for item in self._calls._queue] + ([self._current] if self._current is not None else [])
+            self._orphans.update(fc.id for fc in pending)
+            await self._send_context()
+            joined = self._joined()                         # nor what "it" meant: it is given nothing kept
+            self._forget_audio()
+            self._cut_until = self.clock() + CUT_S if joined else 0.0
+        await self._flush_unsent()
+        await self._send_frame(force=True)
+        missed = self.clock() - lost > GAP_KEEP_S
+        await self._relink()
+        if missed:
+            self._ui("Listening again", "say that again", "info", earcon="ack")
+        else:
             self._ui("Listening…", "", "info")
-            return True
-        return False
+        return True
 
     # -- server messages -----------------------------------------------------------------------------------
     async def _on_message(self, msg: Any) -> None:
@@ -998,6 +1262,7 @@ class LiveSessionManager:
             if self.task is None or self._words_closed:     # its own words, if any, are still on the way
                 self._new_task()
             self._unspent = self._cut_short = False
+            self._acted_at = self.clock()
             self._release()                                 # it is looking: whatever it said on the way may be heard
             self.interaction, self._answered, self._last_words = "busy", True, self.clock()
             waiting = self._asking()                        # the model must not pile up retries behind the question
@@ -1026,6 +1291,8 @@ class LiveSessionManager:
         if heard:
             self._heard(heard)
         said = sc.output_transcription.text if sc.output_transcription else None
+        if said or sc.turn_complete or (sc.model_turn and sc.model_turn.parts):
+            self._acted_at = self.clock()
         if said or (sc.model_turn and sc.model_turn.parts):
             self.interaction = "busy"       # the status only comes with turn_complete, well after the first words
             if not sc.interrupted:
@@ -1466,6 +1733,7 @@ class LiveSessionManager:
         """Cancel what is running and queued, stop talking, tell the model, and stay in the conversation."""
         if not (self.active or self.session is not None):
             return
+        self._forget_audio()
         dropped = [item[0] for item in self._drain(self._calls)]
         if self._exec is not None and not self._exec.done():
             self._exec.cancel()
@@ -1514,6 +1782,8 @@ class LiveSessionManager:
                 if temporary:
                     await self._send_context()
                 await self._send_frame(force=temporary)
+                if self.session is None:
+                    raise RuntimeError("live tier unavailable (reconnecting)")
                 await self.session.send_realtime_input(text=f"The user said: {text}")
                 return await asyncio.wait_for(done, timeout)
             except asyncio.TimeoutError:

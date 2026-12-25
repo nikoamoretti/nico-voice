@@ -143,6 +143,32 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
   (24 Dec 2026, `evals/status_bench.py`: now 0.6 to 1.6 ms; tccd about 950 to 1,300 ms of CPU a minute before, 180 to 250 after,
   170 with no look at all). Keys and clicks never waited: the event taps have their own thread. Do not poll the full status.
 - gemini-4-live, as measured at LOW (15 Dec 2026): `interaction_status` arrives only with `turn_complete`; speech over a pending tool sends `tool_call_cancellation` without `interrupted`; a `realtime_input` text makes it speak, `send_client_content(turn_complete=False)` does not; its call ids are longer than a step id may be.
+- A dropped line (25 Dec 2026) is redialled one try at a time, the first at once, for `reconnect_window_s` = 30 s (before: three
+  tries, so a 3 s outage of failing dials ended the conversation at 1.75 s). A try gets 5 s at most, and after one that hung
+  the next starts at once. An empty balance, a refused key or a used-up quota ends it at once (`hopeless`). One try goes
+  without the resume handle: after two refusals, or at the very end. Do not shorten the 30 s: where packets vanish the old
+  tries of 10 s each survived outages up to 28.5 s, and these survive up to 29.75 s. Compared at every quarter second, none is
+  lost, returns are 0.46 s sooner on average, and 44 of 114 lengths are up to 0.75 s later (where a try happens to fall).
+  A given-up conversation now ends at 30.5 s (before: 31.7 s). "Not hearing you" is redrawn every 4 s until the line is back.
+- What is said while the line is down is sent on the new one, all at once, only if the gap was 2 s or less (`GAP_KEEP_S`):
+  later it would be a command run late. A longer gap drops all of it, and the rest of a sentence under way until a pause, so
+  that the end of a sentence is never acted on alone; the HUD says "not hearing you", then "say that again".
+- Losing a sentence is what a dropped line always cost; doing one twice is not. So the sentence under way at the drop is sent
+  again only if it was still being said (a sound within `RESEND_S` = 0.3 s: Gemini needs 0.5 s of quiet to take it as over),
+  whole, under 2.2 s, and nothing was answered, queued, running or read by the Mac since it began. Dropped too: two sentences
+  together (the second may take the first back), anything for a new line with no resume handle, what a second drop finds
+  still waiting, and what has a hole (the microphone's queue overflowed). A chunk is sent late once, never twice. A replay
+  cut short closes its line: the quiet that follows would have Gemini act on the part it has. The Mac does not run a sentence
+  that is half way to Gemini. "A sound" here is over a floor that speech never raises (`ShortUtterance.sound_at`): the
+  quick commands' own room level takes a sentence past 3 s for the room. Sounds closer than `JOIN_S` = 0.7 s are one sentence. `tests/test_dropped_line_random.py` checks 2,000 random conversations (seeds reproduce; run
+  `SEED=10000 CASES=10000` after a change here): do not loosen a rule because one test still passes without it.
+- Never kept or sent later (`_forget_audio`): after the kill switch, a mouse takeover, the end of the conversation, a locked
+  screen, or with a question put during the gap (the model must not hear the answer to its own). The quick commands keep
+  working in a gap, and Gemini's call for the same words is answered "already done" as always. The 2 s limit keeps that call
+  inside `QUICK_KEEP_S`.
+- Not tried against the real service: speech sent faster than real time after a gap, and whether a resumed session remembers
+  half a sentence. If Gemini ignores the burst those words are lost, as they all were before; nothing is sent twice after a
+  send fails. Not covered: what went into a frozen line in the 6 s before it was noticed. `evals/dropped_line.py` measures it.
 - Video (`_current_video_interval`): `video_fps` idle, `video_burst_fps` for `video_burst_window_s` after speech, a tool call
   or a mutation, and a sliding cap of `video_max_frames_per_minute` automatic frames (checked before any capture is asked
   for; forced frames and the pictures that answer a tool bypass it). The FrameGate still sends nothing for an unchanged screen.

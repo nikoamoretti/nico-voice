@@ -129,6 +129,9 @@ class ShortUtterance:
         self.min_chunks, self.max_chunks = max(1, round(min_ms / chunk_ms)), round(max_ms / chunk_ms)
         self.lead: deque[bytes] = deque(maxlen=round(lead_ms / chunk_ms) + self.ONSET)    # the quiet before, and the first sound
         self.room = 100.0
+        self.floor = 100.0              # the same, but never raised by speech: a long sentence is not taken for the room
+        self.sound_at = 0.0             # when there was last a sound over the floor, two chunks or more
+        self.sounds = 0                 # how many such chunks in a row, up to now
         self.onsets = 0                 # how many times speech has started: a caller compares it to know someone went on
         self.speaking = False
         self.last_loud_at = 0.0
@@ -139,6 +142,12 @@ class ShortUtterance:
     def feed(self, pcm: bytes, now: float) -> bytes | None:
         level = loudness(pcm)
         loud = level > max(self.QUIET, self.room * self.OVER_ROOM)
+        over = level > max(self.QUIET, self.floor * self.OVER_ROOM)
+        self.sounds = self.sounds + 1 if over else 0
+        if self.sounds >= self.ONSET:
+            self.sound_at = now
+        if not over and not self.speaking:
+            self.floor = level if level < self.floor else self.floor + (level - self.floor) * 0.05
         if not self.speaking:
             if not loud:                # the room is learnt from what is not speech; the first word must not raise the bar for the rest
                 self.room = level if level < self.room else self.room + (level - self.room) * 0.05

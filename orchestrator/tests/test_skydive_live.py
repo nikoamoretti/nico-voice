@@ -343,11 +343,11 @@ async def test_a_dropped_socket_reconnects_and_retries(rig):
     await r.mgr.stop_session()
 
 
-async def test_reconnect_gives_up_after_three_tries(rig):
+async def test_reconnect_gives_up_after_its_last_try(rig):
     r, s = await live(rig)
     r.conn.fail = 99
-    s.push(DROP); await spin(400)
-    assert len(r.conn.configs) == 4 and not r.mgr.active and "live_audio.stop" in r.daemon.names()
+    s.push(DROP); await spin(3000)
+    assert len(r.conn.configs) == 37 and not r.mgr.active and "live_audio.stop" in r.daemon.names()
     assert r.daemon.huds[-1][1] == "error"
 
 
@@ -679,6 +679,7 @@ def stall_backoff(r):
             await gate.wait()
         await asyncio.sleep(0)
     r.mgr._sleep = slow
+    r.conn.fail = 1                     # the first redial is made at once: refuse it, so that there is a pause to hold
     return gate
 
 
