@@ -15,6 +15,7 @@ import pytest
 from voice_os import main as m
 from voice_os.asr.streaming_asr import SherpaASR, make_asr
 from voice_os.brain.tier2_cloud import Tier2Client
+from voice_os.plan import Step
 from voice_os.safety.policy_gate import Action, PolicyGate, Verdict
 
 from fakes import FakeDaemon, sse_plan
@@ -126,6 +127,21 @@ async def test_a_control_with_no_name_on_the_screen_is_asked_about(cfg, tmp_path
 async def test_a_harmless_control_is_pressed_by_its_real_name(cfg, tmp_path, monkeypatch):
     asked, pressed = await press(cfg, tmp_path, monkeypatch, {"element": "e1"})
     assert asked == [] and pressed == [{"op": "press", "element": "e1", "expect_label": "Reload"}]
+
+
+def test_ax_control_names_are_host_resolved_and_normalized():
+    steps = [
+        Step(id="named", driver="ax", op="press", args={"element": "e1", "label": "Send", "window_title": "model"}, label="Send"),
+        Step(id="blank", driver="ax", op="press", args={"element": "e2", "label": "Send"}, label="Send"),
+        Step(id="missing", driver="ax", op="press", args={"element": "e77", "label": "Reload"}, label="Reload"),
+    ]
+    m.Orchestrator._name_controls(steps, {"window": {"title": "Mail"}, "tree": [
+        {"id": "e1", "label": "  Reload  "}, {"id": "e2", "label": " \t "},
+    ]})
+    assert steps[0].args == {"element": "e1", "window_title": "Mail", "label": "Reload"}
+    assert steps[0].label == ""
+    assert steps[1].args == {"element": "e2", "window_title": "Mail"} and steps[1].tier_hint == 2 and steps[1].label == ""
+    assert steps[2].args == {"element": "e77"} and steps[2].tier_hint == 2 and steps[2].label == ""
 
 
 def switched_off(cfg, name):

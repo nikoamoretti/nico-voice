@@ -641,13 +641,20 @@ class Orchestrator:
     def _name_controls(steps: list[Step], world: dict[str, Any] | None) -> None:
         """The gate judges a control by its name, and the daemon checks it is still there. The name is the one on the screen the
         plan was made from, never the one a model gives it; pressing something nameless, or not on that screen, is asked about."""
-        names = {el.get("id"): str(el.get("label") or "") for el in (world or {}).get("tree") or []}
+        names = {
+            el["id"]: str(el.get("label") or "").strip()
+            for el in (world or {}).get("tree") or []
+            if isinstance(el.get("id"), str)
+        }
         for s in steps:
             if s.driver != "ax":
                 continue
+            # Never let a model-supplied label or window title reach the gate or daemon.
+            s.args.pop("label", None)
+            s.args.pop("window_title", None)
+            s.label = ""
             el = s.args.get("element")
             if isinstance(el, str) and el in names:
-                s.args.pop("label", None)
                 s.args["window_title"] = str(((world or {}).get("window") or {}).get("title") or "")
                 if names[el]:
                     s.args["label"] = names[el]
