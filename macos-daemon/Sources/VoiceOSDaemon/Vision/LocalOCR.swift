@@ -95,6 +95,12 @@ final class LocalOCR: @unchecked Sendable {
         return (out, cols, rows)
     }
 
+    private static func largest(of pid: pid_t, in content: SCShareableContent) -> SCWindow? {
+        content.windows
+            .filter { $0.owningApplication?.processID == pid && $0.windowLayer == 0 && $0.frame.width > 40 }
+            .max { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
+    }
+
     func scanWindow(pid wanted: pid_t?, requestPermission: Bool,
                     hidden: @Sendable (NSRunningApplication) -> Bool = { _ in false }) async throws -> JObj {
         let t0 = nowMs()
@@ -107,9 +113,7 @@ final class LocalOCR: @unchecked Sendable {
             throw RPCError.denied("app '\(app.localizedName ?? "?")' is in denied_apps")
         }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-        guard let win = content.windows
-            .filter({ $0.owningApplication?.processID == pid && $0.windowLayer == 0 && $0.frame.width > 40 })
-            .max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) else {
+        guard let win = Self.largest(of: pid, in: content) else {
             throw RPCError.failed("no on-screen window for pid \(pid)")
         }
         let filter = SCContentFilter(desktopIndependentWindow: win)
@@ -245,7 +249,7 @@ final class LocalOCR: @unchecked Sendable {
     }
 
     typealias Match = (text: String, x: Double, y: Double, score: Int)
-    struct Shown { let id: CGWindowID; let frame: CGRect }
+    struct Shown { let id: CGWindowID; let frame: CGRect; var layer = 0 }
 
     /// The app's windows that are on screen, front to back. A menu, a sheet, a dialog and a popover are windows of their own.
     static func shownWindows(pid: pid_t) -> [Shown] {
@@ -258,7 +262,7 @@ final class LocalOCR: @unchecked Sendable {
                   ((w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0.05,
                   let b = w[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: b),
                   r.width >= 40, r.height >= 16 else { return nil }
-            return Shown(id: id, frame: r)
+            return Shown(id: id, frame: r, layer: layer)
         }
     }
 
@@ -274,9 +278,9 @@ final class LocalOCR: @unchecked Sendable {
     /// What the app shows on the display in `area`, its windows one over the other as on screen, read without the cache.
     /// Not window by window: the picture of a menu asked for on its own is its parent window, scaled (23 Dec 2026), and words
     /// under a dialog would be found where a click lands on the dialog.
-    private static func readShown(_ wins: [SCWindow], on display: SCDisplay, area: CGRect, for query: String) async throws -> [Match] {
+    private static func readShown(_ wins: [SCWindow], on display: SCDisplay, area: CGRect, for words: [String]) async throws -> [[Match]] {
         let part = area.intersection(display.frame)
-        guard part.width >= 40, part.height >= 16 else { return [] }
+        guard part.width >= 40, part.height >= 16 else { return words.map { _ in [] } }
         let cfg = SCStreamConfiguration()
         cfg.sourceRect = part.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
         let scale = min(2.0, 1600.0 / part.width)
@@ -286,12 +290,52 @@ final class LocalOCR: @unchecked Sendable {
         cfg.showsCursor = false
         let image = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(display: display, including: wins), configuration: cfg)
         let lines = try await recognize(image, crop: nil)
-        return matchText(query, in: lines, windowFrame: part, imageSize: CGSize(width: image.width, height: image.height))
+        return words.map { matchText($0, in: lines, windowFrame: part, imageSize: CGSize(width: image.width, height: image.height)) }
     }
 
-    func findText(query: String, pid wanted: pid_t?,
+    /// The shown windows read together, when the largest one (`main`) is not all the app shows: "Don't Save" is in a dialog in
+    /// front of it, a menu can hang outside it. nil when it is all, or the reading fails.
+    private static func readAll(_ shown: [Shown], main: CGWindowID, frame: CGRect, content: SCShareableContent,
+                                for words: [String]) async -> (matches: [[Match]], read: String)? {
+        let more = alsoShowing(main, in: shown)
+        guard !more.isEmpty,
+              let display = content.displays.first(where: { $0.frame.contains(CGPoint(x: frame.midX, y: frame.midY)) }) ?? content.displays.first
+        else { return nil }
+        let ids = Set(shown.map(\.id))
+        let wins = content.windows.filter { ids.contains($0.windowID) }
+        let area = more.reduce(frame) { $0.union($1.frame) }
+        guard let all = try? await readShown(wins, on: display, area: area, for: words) else { return nil }
+        return (all, "all \(wins.count) windows")
+    }
+
+    /// With a dialog or a menu up, the largest window's own reading would be thrown away: the windows are listed first and only
+    /// what is used is read. nil for anything else, which `findText` then handles as ever (and says what is wrong).
+    private static func readAllAtOnce(pid wanted: pid_t?, hidden: @Sendable (NSRunningApplication) -> Bool,
+                                      for words: [String]) async -> (matches: [[Match]], read: String)? {
+        let pid = wanted ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        if let app = NSRunningApplication(processIdentifier: pid), hidden(app) { return nil }
+        guard CGPreflightScreenCaptureAccess() else { return nil }
+        let shown = shownWindows(pid: pid)
+        let largest = shown.filter { $0.layer == 0 && $0.frame.width > 40 }.max { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
+        guard let likely = largest, !alsoShowing(likely.id, in: shown).isEmpty,       // one window to read: nothing more is asked of macOS
+              let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true),
+              let win = Self.largest(of: pid, in: content) else { return nil }
+        return await readAll(shown, main: win.windowID, frame: win.frame, content: content, for: words)
+    }
+
+    /// `also` are other words to look for in the same reading (what the user said, when the model's words may not be on screen):
+    /// one list of matches each, under "also". Without it the answer is what it always was.
+    func findText(query: String, also: [String] = [], pid wanted: pid_t?,
                   hidden: @Sendable (NSRunningApplication) -> Bool = { _ in false }) async throws -> JObj {
         let t0 = nowMs()
+        let words = [query] + also
+        func answer(_ found: [[Match]], _ read: String) -> JObj {
+            let top = found.map { $0.prefix(5).map { ["text": $0.text, "x": ($0.x * 10).rounded() / 10, "y": ($0.y * 10).rounded() / 10, "score": $0.score] } }
+            var out: [String: Any] = ["ok": !top[0].isEmpty, "matches": top[0], "count": found[0].count, "read": read, "ms": nowMs() - t0]
+            if !also.isEmpty { out["also"] = Array(top.dropFirst()) }
+            return JObj(out)
+        }
+        if let all = await Self.readAllAtOnce(pid: wanted, hidden: hidden, for: words) { return answer(all.matches, all.read) }
         let scan = try await scanWindow(pid: wanted, requestPermission: false, hidden: hidden)
         guard let w = scan["window"] as? [String: Any],
               let wx = w["x"] as? Double, let wy = w["y"] as? Double,
@@ -305,20 +349,12 @@ final class LocalOCR: @unchecked Sendable {
             return OCRLine(text: t, rect: r)
         }
         let mainFrame = CGRect(x: wx, y: wy, width: lw, height: lh)
-        var matches = Self.matchText(query, in: lines, windowFrame: mainFrame, imageSize: CGSize(width: iw, height: ih))
-        var read = "window"
-        // The largest window is not all the app shows: "Don't Save" is in a dialog in front of it, a menu can hang outside it.
+        // A dialog can have opened while the window was read.
         let shown = Self.shownWindows(pid: pid_t(scan["pid"] as? Int ?? 0))
-        let more = Self.alsoShowing(CGWindowID(w["id"] as? Int ?? 0), in: shown)
-        if !more.isEmpty, let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true),
-           let display = content.displays.first(where: { $0.frame.contains(CGPoint(x: mainFrame.midX, y: mainFrame.midY)) }) ?? content.displays.first {
-            let ids = Set(shown.map(\.id))
-            let wins = content.windows.filter { ids.contains($0.windowID) }
-            let area = more.reduce(mainFrame) { $0.union($1.frame) }
-            if let all = try? await Self.readShown(wins, on: display, area: area, for: query) { matches = all; read = "all \(wins.count) windows" }
-        }
-        let top = matches.prefix(5).map { ["text": $0.text, "x": ($0.x * 10).rounded() / 10, "y": ($0.y * 10).rounded() / 10, "score": $0.score] }
-        return JObj(["ok": !top.isEmpty, "matches": top, "count": matches.count, "read": read, "ms": nowMs() - t0])
+        let main = CGWindowID(w["id"] as? Int ?? 0)
+        if !Self.alsoShowing(main, in: shown).isEmpty, let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true),
+           let all = await Self.readAll(shown, main: main, frame: mainFrame, content: content, for: words) { return answer(all.matches, all.read) }
+        return answer(words.map { Self.matchText($0, in: lines, windowFrame: mainFrame, imageSize: CGSize(width: iw, height: ih)) }, "window")
     }
 
     /// Loads the recogniser before the first search needs it, on a picture of our own words: nothing of the screen is read.

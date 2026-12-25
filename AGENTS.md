@@ -221,11 +221,14 @@ called `run_desktop_task` (0 times in activity.log to 23 Dec): the conversation'
   power now"). The rest of the user's sentence chooses between the lines that have it; after that a line that is exactly the words
   wins. With nothing to choose by nothing is clicked: the answer names the lines, and the model gives more words or asks which.
   A line with at most half the words asked for (score under 300: "Howard Stern" for "Howard Lutnick") is not a match.
+- One reading answers both sets of words (25 Dec 2026): `also` carries the user's own, answered beside `query`; an older daemon
+  gives no "also" and is asked again. A miss with a dialog up was four readings of the screen and is one
+  (`evals/find_text_speed.py`: same answers on 800 window layouts; times and counts there).
 - Not found by reading: a control with that accessibility name (`named_controls`: a magnifier shows no words), then the user's own
   words. Then "not found", and the answer no longer suggests click_xy. Never a guessed point.
-- `ocr.find_text` reads the largest window (cached) and, when the app shows other windows that are not hidden behind it (a dialog,
-  a menu, a second window), one picture of all of them as they overlap on the display (`readShown`), so words under a dialog are
-  not found and the dialog's own are. Never a menu window on its own: its picture is its parent window, scaled, and the points
+- `ocr.find_text` reads the largest window (cached), or, when the app shows other windows that are not hidden behind it (a dialog,
+  a menu, a second window), only one picture of all of them as they overlap on the display (`readShown`; listed first, so the
+  window's own reading is not made and thrown away), so words under a dialog are not found and the dialog's own are. Never a menu window on its own: its picture is its parent window, scaled, and the points
   come out wrong. Three browser windows of the same size on top of each other are one window (`alsoShowing`).
 - `evals/live_e2e.py clicks` replays it on a pretend question card with the real model: 7, 8 and 7 of 8. The misses: it picked
   one of three "recommended" options (before the prompt rule to ask), and a French line read by the English test voice, where
