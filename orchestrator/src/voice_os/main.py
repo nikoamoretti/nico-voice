@@ -667,7 +667,7 @@ class Orchestrator:
             steps.append(TraceStep(o.step.driver, o.step.op, dict(o.step.args), [str(c) for c in o.step.cmd] if o.step.cmd else None,
                                    d.tier if d else 0, out, bool(d and d.taint_source), {"paused": False}, {}))
         self.traces.log(Trace(intent_key, utterance, steps, slots, True, source_tier))
-        n = len(self.traces.traces_for(intent_key))
+        n = self.traces.count(intent_key)
         if n >= 3 and (n == 3 or n % 5 == 0):
             try:
                 dag_c = self.compiler.compile(intent_key)
