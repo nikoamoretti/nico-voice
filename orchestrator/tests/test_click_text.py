@@ -236,7 +236,9 @@ async def test_a_hand_on_the_mouse_or_the_kill_switch_during_the_reading_stops_t
                 if stop == "takeover":
                     r.orch.on_user_takeover({"reason": "mouse-move"})
                 else:
-                    await r.orch.abort("kill switch")
+                    # The socket delivers abort independently. Awaiting teardown from the
+                    # action it cancels would create a circular wait with the action worker.
+                    r.orch.on_aborted({"reason": "kill switch"})
                 await asyncio.sleep(0)
             return got
     d = Stopped([{"text": "chip export ban", "x": 300.0, "y": 420.0, "score": 1000}], frames=[frame_meta("a")])
@@ -244,4 +246,7 @@ async def test_a_hand_on_the_mouse_or_the_kill_switch_during_the_reading_stops_t
     s.push(server(input_text="Click on the chip export ban.", status="IN_PROGRESS"))
     s.push(tool_call("click_text", {"text": "chip export ban"}, id="c1")); await spin(150)
     assert searches(d) and clicks(d) == []
+    if stop == "kill":
+        assert r.orch.paused and not r.mgr.active
+        await asyncio.wait_for(asyncio.shield(r.mgr._teardown), timeout=1)
     await r.mgr.stop_session()

@@ -161,7 +161,12 @@ def _suid(d):
 
 
 def _sgid_dir(d):
-    os.chmod(f"{d}/sub", 0o2775)
+    # /tmp may inherit wheel. macOS silently strips setgid for a group we do not belong to.
+    sub = f"{d}/sub"
+    if os.stat(sub).st_gid not in {os.getegid(), *os.getgroups()}:
+        os.chown(sub, -1, os.getegid())
+    os.chmod(sub, 0o2775)
+    assert os.stat(sub).st_mode & stat.S_ISGID
 
 
 def _fifo(d):
