@@ -168,6 +168,9 @@ final class ActionExecutor: @unchecked Sendable {
         guard perms.isAppAllowed(app) else { throw RPCError.denied(refusal(name)) }
     }
 
+    /// "" was judged as a control with no name: one that has a name now is not it. No expectation at all asks nothing.
+    nonisolated static func stillThatControl(expected: String?, now: () -> String) -> Bool { expected.map { $0 == now() } ?? true }
+
     func axPerform(_ p: JObj) async throws -> JObj {
         guard let op = p.string("op") else { throw RPCError.invalid("op required") }
         if op == "foreground" { return try await foreground(p) }
@@ -179,7 +182,7 @@ final class ActionExecutor: @unchecked Sendable {
         }
         try checkApp(pid: ref.pid)
         // Numbers are handed out again whenever the screen changes: act only if this is still the control that was approved.
-        if let expected = p.string("expect_label"), !expected.isEmpty, AXTreeBridge.label(ref.el) != expected {
+        if !Self.stillThatControl(expected: p.string("expect_label"), now: { AXTreeBridge.label(ref.el) }) {
             throw RPCError.failed("stale_element: the screen changed; re-read world.get_snapshot")
         }
         let bridge = ax

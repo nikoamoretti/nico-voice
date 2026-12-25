@@ -230,7 +230,9 @@ class Orchestrator:
         if not self.daemon:
             return {}
         snap = self.daemon.cached_snapshot(0.3)
-        if snap is not None and (snap.get("tree") is not None or not tree):
+        # A tree read for an element id is the one last listed, however old: it does not answer for a click or a key.
+        if snap is not None and (snap.get("tree") is not None or not tree) and (
+                not (tree and fresh) or getattr(self.daemon, "latest_fresh", True)):
             return snap
         return await self.daemon.snapshot(include_tree=tree, fresh=fresh)
 
@@ -367,7 +369,7 @@ class Orchestrator:
             if not self.daemon:
                 raise StepError("daemon not connected")
             params = {kk: vv for kk, vv in a.args.items() if kk not in ("label", "window_title")}
-            if label := a.args.get("label"):
+            if (label := a.args.get("label")) is not None:
                 params["expect_label"] = str(label)         # numbers are reused: not this name any more, not this control
             return await self.daemon.call("ax.perform", op=a.op, **params)
         if k == "hid":
@@ -579,7 +581,7 @@ class Orchestrator:
                 if steps:
                     names = {el.get("id"): str(el.get("label") or "") for el in (world or {}).get("tree") or []}
                     for s in steps:                     # the gate judges a control by its name, and the daemon checks it is still there
-                        if s.driver == "ax" and names.get(s.args.get("element")):
+                        if s.driver == "ax" and s.args.get("element") in names:
                             s.args.setdefault("label", names[s.args["element"]])
                     res.route, res.intent = "tier1", r1.intent
                     dag = await self._run_steps(task, steps)

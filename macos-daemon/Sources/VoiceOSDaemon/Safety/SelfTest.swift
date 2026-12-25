@@ -480,6 +480,7 @@ extension SelfTest {
         check("world: kept warm, the change is walked before anyone asks", walks.value == 1 && !world.current().stale, "walks=\(walks.value)")
 
         await worldRaces(check)
+        await worldGate(check)
     }
 }
 
@@ -509,5 +510,47 @@ extension SelfTest {
         walks.with { $0 = [] }
         await world.readTree()
         check("world: a failed walk is tried again", walks.value.count == 1, "walks=\(walks.value.count)")
+    }
+}
+
+extension SelfTest {
+    /// What the gate is told: a caller about to act never gets a tree older than the last change, and whoever hears
+    /// `world.changed` can tell that the tree is not yet the new one.
+    @MainActor static func worldGate(_ check: (String, Bool, String) -> Void) async {
+        let walks = Locked<Int>(0), slow = Locked<Bool>(false), heard = Locked<[Bool]>([])
+        let world = WorldStateDaemon(ax: AXTreeBridge(), build: { _ in
+            let n = walks.with { $0 += 1; return $0 }
+            if slow.value { usleep(100_000) }
+            return ([AXNode(id: "e1", role: "AXButton", label: "walk \(n)", value: nil, enabled: true, focused: false, frame: [0, 0, 9, 9])], true)
+        })
+        let state = world.state
+        world.onChange = { _ in heard.with { $0.append(state.value.stale) } }
+        state.with { $0.pid = 999_999 }
+        func quiet() async { try? await Task.sleep(nanoseconds: 200_000_000) }
+
+        await world.readTree(maxAgeMs: 250)
+        world.axNotification("AXValueChanged")
+        await world.readTree(maxAgeMs: 250)
+        check("world: a change just after a walk is walked again for a fresh reader", walks.value == 2, "walks=\(walks.value)")
+        await quiet()
+        check("world: world.changed is said with the tree marked out of date", heard.value == [true], "\(heard.value)")
+
+        walks.with { $0 = 0 }; slow.with { $0 = true }
+        world.axNotification("AXValueChanged"); await quiet()
+        async let first: Void = world.readTree(maxAgeMs: 250)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        world.axNotification("AXValueChanged")
+        await world.readTree(maxAgeMs: 250)
+        await first
+        check("world: a fresh reader does not take a walk begun before a change", walks.value == 2, "walks=\(walks.value)")
+
+        slow.with { $0 = false }; heard.with { $0 = [] }
+        world.keepWarm(true); await quiet()
+        world.axNotification("AXValueChanged"); await quiet()
+        check("world: kept warm, world.changed is said after the walk", heard.value.last == false, "\(heard.value)")
+
+        check("ax: a nameless control that has a name now is refused", !ActionExecutor.stillThatControl(expected: "", now: { "Send" })
+              && ActionExecutor.stillThatControl(expected: "", now: { "" }) && ActionExecutor.stillThatControl(expected: nil, now: { "Send" })
+              && !ActionExecutor.stillThatControl(expected: "Next", now: { "Send" }), "")
     }
 }

@@ -47,6 +47,7 @@ class DaemonClient:
         self._handlers: dict[str, list[Handler]] = {}
         self._read_task: asyncio.Task[None] | None = None
         self._latest: dict[str, Any] | None = None
+        self.latest_fresh = True          # whether `_latest` was read for a caller about to act
         self._latest_ts = 0.0
         self.connected = False
         self.lost = asyncio.Event()             # the daemon hung up, or we did
@@ -149,7 +150,7 @@ class DaemonClient:
     async def snapshot(self, include_tree: bool = True, fresh: bool = False) -> dict[str, Any]:
         """`fresh`: read the controls now. Scrolling moves them without the daemon being told."""
         snap = await self.call("world.get_snapshot", include_tree=include_tree, fresh=fresh)
-        self._latest, self._latest_ts = snap, time.monotonic()
+        self._latest, self._latest_ts, self.latest_fresh = snap, time.monotonic(), fresh
         return snap
 
     def forget_snapshot(self) -> None:

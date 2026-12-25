@@ -142,7 +142,15 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
   wait together share one walk, `ax.perform` does not read again (an element's number means what its caller saw), and with the on-device
   recogniser listening to the room (`--local-only`) it is walked at every change as before. The price: the first read after a
   change waits for the walk (tens of ms; a hung front app, up to about 0.5 s). A Chromium process is still walked once when it
-  first comes to the front. `--selftest` counts the walks. `evals/world_idle.py OLD NEW` measures it on the real screen; it has
+  first comes to the front. Who waits now: a click,
+  key, typing and the numbered picture asked `fresh` before and walk as they did (`tests/test_fresh_tree.py` counts one read a
+  call); only `ax_action` and the typed or offline paths, which ask for the tree as last read, can newly wait. Nothing is read
+  ahead: a `fresh` caller takes nothing older than 250 ms, and a walk in between would renumber the elements `ax_action` was
+  given. The orchestrator's 0.3 s memory of a tree does not answer a `fresh` caller unless it was read `fresh`, and a control
+  judged with no name is refused if it has one when pressed. Chromium, read in its source (25 Dec): querying the app turns
+  accessibility on and idleness does not turn it off by default (`AutoDisableAccessibility`, up to Chromium 14x, is off unless
+  a field trial sets it); not yet checked on a real app: `evals/world_sparse.py DAEMON`, a minute, screen unlocked.
+  `--selftest` counts the walks. `evals/world_idle.py OLD NEW` measures it on the real screen; it has
   not yet run with an app at work (the screen was locked).
 - The daemon leaves only when no picture is being taken (`Capturing.finish`). Stopped in the middle of one, macOS cannot tell who
   asked and shows the user "allow … to record the screen" (24 Dec 2026).
