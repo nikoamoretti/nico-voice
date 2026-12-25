@@ -195,10 +195,16 @@ alone needs 0.8 to 1.1 s. Nico's own design: the Tier-0 alias list and the on-de
   looked at; one at a time, about 12 a minute at the most; none with a question up, halted, paused or with no recogniser.
   The real clip does not queue behind it: sent 250 to 800 ms after the wake-up began it was as fast as warm when the wake-up
   was quick, and on a loaded Mac finished about when the wake-up did (15 of 18 no slower than the cold read beside it).
-  On a very busy Mac (load to 162, 25 Dec) a slow wake-up and the clip hold each other up: 4 of 16 clips missed the 1.5 s
-  limit, 1 of 16 with no wake-up; the median was still 0.4 s against 1.3. Gemini then does the command, and a clip missed
-  beside a wake-up does not count towards giving the recogniser up (two of those had ended it for the conversation). Having the
-  clip wait for the wake-up was slower (0.5 s) and not clearly safer (1 of 10 missed).
+  On a very busy Mac (load to 162, 25 Dec) a slow wake-up and the clip held each other up: 4 of 16 clips missed the 1.5 s
+  limit, 1 of 16 with no wake-up. Every read is a full 15 s encoder pass (FluidAudio pads any clip to that), so a wake-up
+  costs as much as the read it saves, and the Neural Engine does one and then the other. So after a wake-up slower than
+  `WAKE_SLOW_S` (0.8 s) speech starts none; it is tried again in silence every 30 s, and once as a conversation starts
+  (after `ocr.warm`). The first one after the Mac turns busy can still collide. A clip missed beside a wake-up does not count
+  towards giving the recogniser up. Same script, load 5 to 57, 28 a side: missed 2 (both with no wake-up) against 3 with
+  no change at all, last sound to action median 620 ms against 1185. Load over 57 was not measured with this rule.
+  Not used: a read of silence every 7 s instead (0 of 14 missed, median 553 ms, but it holds the model's 468 MB on the
+  Neural Engine for the whole conversation and cost 1.2 s of CPU a minute; macOS drops the model within 8 to 20 s unread).
+  Do not make the clip wait for the wake-up: slower (0.5 s) and no safer.
   A ping or `system.status` did not wake it (2 tries each). It costs the daemon about 0.13 s of CPU a wake-up (one run).
   `evals/wake_bench.py` (real daemon, `say` clips, 12 s pauses, load 7 to 26): read median 229 ms (p95 825) → 76 (p95 110),
   last sound to action 435 ms (p95 1036) → 287 (p95 344), 16 each. Made-up voice, not the real microphone.
