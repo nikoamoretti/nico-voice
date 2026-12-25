@@ -52,7 +52,14 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - What macOS itself asks (`ActionExecutor.askers`: permissions, passwords, "open this download?") is the user's to answer. The
   daemon refuses a click on such a window, and any key while one is on the screen: it takes the keyboard without being the app in
   front, and Return presses its first button. A test click aimed at a button under one had answered it (24 Dec 2026).
-- Reversibility gate: Tier 0 read-only auto-runs. Tier 1 reversible mutation auto-runs after an APFS `cp -cR` snapshot into `~/.voice-os/snapshots/<task_id>`; "undo last" is a Tier-0 alias. Tier 2 (irreversible, or tainted data reaching a sink) hard-pauses, shows the diff in the HUD, plays the confirm earcon, and needs a spoken "confirm" or physical Return.
+- Reversibility gate: Tier 0 read-only auto-runs. Tier 1 reversible mutation auto-runs after an APFS snapshot into `~/.voice-os/snapshots/<task_id>`; "undo last" is a Tier-0 alias. Tier 2 (irreversible, or tainted data reaching a sink) hard-pauses, shows the diff in the HUD, plays the confirm earcon, and needs a spoken "confirm" or physical Return.
+- Snapshots (`safety/apfs_rollback.py`, typed and offline commands only, not the Skydive conversation): one clonefile(2) of the
+  whole tree, then the folders' times put back (clonefile stamps them "now"). 10,000 files, the whole call under load: snapshot
+  3.2 s with `cp -cRp` -> 0.33 s, undo 2.6 -> 0.35 s; 10 files 13 -> 2 ms (`evals/snapshot_speed.py`, 25 Dec 2026). `cp -cRp`
+  still copies whatever one clone would copy otherwise (`_plain`), and on any error. Do not drop those checks: with another volume
+  mounted inside, clonefile succeeds and leaves that folder empty; it also loses a folder's ACL and setgid, gives folders their
+  parent's group and copies sockets. copyfile(3) clones file by file, as slow as cp. Old snapshots are renamed away and deleted
+  by a background thread (10,000 files had cost the next command 0.9 s).
 - Kill switch (`KillSwitch.swift`): double-tap Escape within 300 ms or ⌃⌥⌘K. Clears actuation queues, SIGTERM then SIGKILL on children, pauses the orchestrator, red HUD banner. No LLM involved.
 - Mouse takeover (`Takeover.swift`): while the agent is operating the desktop (or `takeover.arm` is on), moving the real mouse more than 90 points or clicking cancels what is running and refuses new actuation until 1.5 s after the mouse stops. Not a pause: listening continues. Every event the daemon synthesizes goes through `emit` and carries the `VOS1` tag; a confirmation Return must be untagged and from the keyboard.
 
