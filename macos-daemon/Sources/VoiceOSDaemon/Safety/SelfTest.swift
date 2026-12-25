@@ -547,12 +547,21 @@ extension SelfTest {
     /// Chrome turns `AXManualAccessibility` down (only Electron has it) and is still a browser that builds its tree when asked.
     @MainActor static func worldPrime(_ check: (String, Bool, String) -> Void) async {
         let walks = Locked<Int>(0)
-        let world = WorldStateDaemon(ax: AXTreeBridge(), build: { _ in walks.with { $0 += 1 }; return ([], true) })
+        let world = WorldStateDaemon(ax: AXTreeBridge(), build: { _ in
+            let n = walks.with { $0 += 1; return $0 }
+            let nodes = (1...5).map { AXNode(id: "e\($0)", role: "AXButton", label: "Button \($0)", value: nil,
+                                          enabled: true, focused: false, frame: [0, 0, 9, 9]) }
+            return (n == 2 ? Array(nodes.prefix(1)) : nodes, true)
+        })
         world.looksChromium = { _ in true }                 // this process takes no AXManualAccessibility either
         for _ in 0..<3 {
             world.cameForward(NSRunningApplication.current)
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
         check("world: a Chromium app that refuses the setting is still walked once", walks.value == 1, "walks=\(walks.value)")
+        world.state.with { $0.treeTs = nowMs() - 31_000 }
+        await world.readTree()
+        check("world: first sparse answer after a long pause is retried even when the setting was refused",
+              walks.value == 3 && world.current().tree.count == 5, "walks=\(walks.value)")
     }
 }
