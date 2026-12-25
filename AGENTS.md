@@ -57,6 +57,7 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - Model-written JXA and terminal input run unasked only in recognised harmless shapes (`harmless_script`, `risky_shell_line`). Do not turn either back into a list of bad patterns.
 - Commands run through `sandbox-exec` (`cli_driver.py`: denied paths, no network unless allowed). There is no check beforehand and no
   way round it: if the sandbox cannot start, the command does not run. Only `CLIDriver(sandbox=False)`, used by tests, goes without.
+  Keep /etc/localtime denied. The time alias passes the current UTC offset to date because the sandbox otherwise reports UTC.
 - Browser automation: isolated profile `~/.voice-os/chrome-profile`, debugging pipe or loopback port for that profile only.
 - What macOS itself asks (`ActionExecutor.askers`: permissions, passwords, "open this download?") is the user's to answer. The
   daemon refuses a click on such a window, and any key while one is on the screen: it takes the keyboard without being the app in

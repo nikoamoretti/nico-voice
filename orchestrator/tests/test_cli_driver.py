@@ -111,3 +111,18 @@ async def test_running_without_a_sandbox_stays_an_explicit_choice(workspace, tmp
     monkeypatch.setattr(cli_driver, "SANDBOX_EXEC", str(tmp_path / "gone"))
     r = await CLIDriver(sandbox=False).run(["/bin/echo", "fine"], cwd=workspace)
     assert r.ok and not r.sandboxed and r.stdout.strip() == "fine"
+
+
+@pytest.mark.skipif(not sandbox_available(), reason="sandbox-exec not usable here")
+@pytest.mark.parametrize("zone", ["UTC-5:45", "UTC+3:30"])
+async def test_time_alias_keeps_local_clock_without_access_to_etc(workspace, monkeypatch, zone):
+    try:
+        with monkeypatch.context() as m:
+            m.setenv("TZ", zone)
+            time.tzset()
+            before = time.strftime("%H:%M")
+            result = await CLIDriver(deny_paths=["/etc"]).run(["date", "+%H:%M"], cwd=workspace)
+            assert result.ok and result.sandboxed
+            assert result.stdout.strip() in {before, time.strftime("%H:%M")}
+    finally:
+        time.tzset()
