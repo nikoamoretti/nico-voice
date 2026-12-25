@@ -137,7 +137,7 @@ def tour_call(method: str, kw: dict):
         if "windows().map" in js:
             return {"ok": True, "output": json.dumps([[{"w": 1, "t": i + 1, "title": t, "url": u, "active": i == TOUR["at"]} for i, (t, u) in enumerate(TOUR["tabs"])]])}
         if "activeTabIndex=to+1" in js:                 # next, previous, first, last: read, switched and named in one script
-            at, go = TOUR["at"], js.split("var to=")[1].split(",t=")[0]
+            at, go = TOUR["at"], re.search(r"\bto=(.+?)[,;]t=", js)[1]
             to = {"(at+1)%n": (at + 1) % n, "(at+n-1)%n": (at - 1) % n, "0": 0, "n-1": n - 1}[go]
             TOUR["at"] = to; SCENE.update(tour_scene("Google Chrome"))
             return {"ok": True, "output": json.dumps({"n": n, "at": at, "to": to, "id": str(to + 1), "title": TOUR["tabs"][to][0], "url": TOUR["tabs"][to][1]})}
