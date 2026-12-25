@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
 import re
 import time
 import unicodedata
@@ -50,6 +51,7 @@ QUICK_READ_S = 1.5                      # the Mac's recogniser answers in about 
 WAKE_IDLE_S = 5.0                       # nothing read for this long: the next speech onset wakes the recogniser
 WAKE_SLOW_S = 0.8                       # a wake-up this slow is a busy Mac: one running beside a command would make it late
 WAKE_RETRY_S = 30.0                     # and it is tried again, in silence, this much later
+BUSY_LOAD_PER_CORE = 2.0                # 1-minute load from this many per core up: no wake-up at all
 WAKE_CLIP = base64.b64encode(bytes(9600)).decode()     # 0.3 s of silence; the daemon pads any clip to the 1.1 s it needs
 ANSWER_AFTER_S = 1.0                    # words this soon after a question appears are still the request that caused it
 ANSWER_GAP_S = 1.5                      # an answer is said on its own: a pause starts it afresh
@@ -76,6 +78,14 @@ STOPPED = "not run: the user said stop; do nothing more until they ask for somet
 STOP_CLAUSES = {" ".join(normalize(p)) for p in ("stop", "stop it", "stop that", "stop everything", "stop stop", "cancel", "cancel it",
                                                  "cancel that", "never mind", "nevermind", "don't do that", "don't do it")}
 SOFTENERS = {" ".join(normalize(p)) for p in ("no", "nope", "wait", "hold on", "okay", "ok")}
+
+
+def busy_mac() -> bool:
+    """Too busy to be given extra work before a command. A load that cannot be read counts as busy."""
+    try:
+        return os.getloadavg()[0] >= BUSY_LOAD_PER_CORE * os.cpu_count()
+    except (AttributeError, OSError, TypeError):
+        return True
 
 
 def bare_stop(said: str) -> bool:
@@ -755,7 +765,7 @@ class LiveSessionManager:
         now = self.clock()
         if (not self.s.quick_commands or self._waking or (self._wake_slow and not probe) or now - self._read_at < WAKE_IDLE_S
                 or not self.active or self._asking() or self._halted
-                or self.orch.paused or self.model_hears_answers or self._quick_errors >= 2 or getattr(self.orch, "tier0", None) is None):
+                or self.orch.paused or self.model_hears_answers or self._quick_errors >= 2 or getattr(self.orch, "tier0", None) is None or busy_mac()):
             return
         self._read_at = self._woke_at = now
         self._spawn(self._wake_read())

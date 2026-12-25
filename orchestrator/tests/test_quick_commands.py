@@ -8,6 +8,7 @@ Everything here uses made-up audio (a tone for speech) and a pretend recogniser.
 import asyncio
 import base64
 import math
+import os
 import struct
 
 import pytest
@@ -176,6 +177,8 @@ class Ears(FakeDaemon):
 
 @pytest.fixture()
 def rig(cfg, tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "getloadavg", lambda: (1.0, 1.0, 1.0), raising=False)     # a quiet Mac, whatever this one is doing
+    monkeypatch.setattr(os, "cpu_count", lambda: 12)
     def make(daemon=None, **kw):
         r = make_rig(cfg, tmp_path, monkeypatch, daemon=daemon or Ears(frames=[frame_meta("a")]), **kw)
         r.orch.tier0 = Tier0(cfg.aliases, apps=APPS)
@@ -678,4 +681,43 @@ async def test_a_quiet_mac_is_not_probed(rig):
         r.mgr.on_mic_chunk(mic(QUIET))
         await r.mgr.tick(); await spin(50)
     assert r.daemon.wakes == []
+    await r.mgr.stop_session()
+
+
+def load_is(monkeypatch, how):
+    def fails():
+        raise OSError("no load average")
+    if how == "missing":
+        monkeypatch.delattr(os, "getloadavg")
+    elif how == "failing":
+        monkeypatch.setattr(os, "getloadavg", fails)
+    elif how == "no core count":
+        monkeypatch.setattr(os, "cpu_count", lambda: None)
+    else:
+        monkeypatch.setattr(os, "getloadavg", lambda: (how, how, how))
+
+
+@pytest.mark.parametrize("how, woken", [(23.9, 1), (24.0, 0), (162.0, 0), ("missing", 0), ("failing", 0), ("no core count", 0)])
+async def test_no_wake_up_of_any_kind_on_a_very_busy_mac(rig, monkeypatch, how, woken):
+    """Two per core (12 cores here): at speech onset, as a conversation starts, and the retry after a slow one."""
+    load_is(monkeypatch, how)
+    r = rig()
+    assert await r.mgr.start_session()
+    await spin(100)
+    assert len(r.daemon.wakes) == woken                     # the start's own
+    r.clock.advance(WAKE_IDLE_S)
+    onset(r); hush(r); await spin(100)
+    assert len(r.daemon.wakes) == 2 * woken
+    r.mgr._wake_slow = True
+    r.clock.advance(WAKE_RETRY_S)
+    await r.mgr.tick(); await spin(100)
+    assert len(r.daemon.wakes) == 3 * woken
+    await r.mgr.stop_session()
+
+
+async def test_a_very_busy_mac_still_reads_the_command_itself(rig, monkeypatch):
+    load_is(monkeypatch, 162.0)
+    r, s = await live(rig)
+    say(r); await spin(200)
+    assert r.daemon.wakes == [] and len(r.daemon.clips) == 1 and scrolls(r.daemon) == [-500]
     await r.mgr.stop_session()

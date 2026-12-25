@@ -202,6 +202,9 @@ alone needs 0.8 to 1.1 s. Nico's own design: the Tier-0 alias list and the on-de
   (after `ocr.warm`). The first one after the Mac turns busy can still collide. A clip missed beside a wake-up does not count
   towards giving the recogniser up. Same script, load 5 to 57, 28 a side: missed 2 (both with no wake-up) against 3 with
   no change at all, last sound to action median 620 ms against 1185. Load over 57 was not measured with this rule.
+  With the 1-minute load at 2 per core or more (`BUSY_LOAD_PER_CORE`; unreadable counts as busy) there is no wake-up at all.
+  From those samples and earlier ones: below 24 on 12 cores, 0 of 48 clips missed with the wake-up (2 of 44 without) and the
+  median was far better; from 24 to 48, 4 of 8 missed (1 of 12 without).
   Not used: a read of silence every 7 s instead (0 of 14 missed, median 553 ms, but it holds the model's 468 MB on the
   Neural Engine for the whole conversation and cost 1.2 s of CPU a minute; macOS drops the model within 8 to 20 s unread).
   Do not make the clip wait for the wake-up: slower (0.5 s) and no safer.
