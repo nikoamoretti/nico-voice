@@ -23,6 +23,10 @@ Skydive runs only the daemon and the orchestrator: about 100 to 120 MB resident 
 - **Tier 1**: local router, `json_schema` constrained decoding, calibrated confidence. Escalate to Tier 2 if confidence < 0.92 or the JSON fails validation.
 - **Tier 2**: cloud (Anthropic `claude-sonnet-5-5`, or OpenAI-compatible endpoint). Emits 5 to 10 steps with preconditions.
 - **Tier 3**: escalation to `claude-opus-5-5` when Tier 2 fails or a precondition breaks.
+- Learning (typed and offline mode only, never in a Skydive conversation): a command that worked is logged, and its intent is compiled
+  at 3 traces and at every 5th. The traces are counted in SQL (`TraceStore.count`), never by loading them: 0.2 ms instead of 7 at 1,000
+  traces of one intent, 1 instead of 87 at 10,000 (25 Dec 2026). Compiling still loads them all, since every one has to agree:
+  124 ms at 10,000, one command in five. `tests/test_learning.py` compares with the old way over random histories.
 
 ## Action ladder
 Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extension-free CDP in an isolated profile. Rung 4: foreground fallback. No Space switching. Never rely on `CGEvent.postToPid` for Chrome. `SLEventPostToPid` stays behind `enable_private_skylight: false`.

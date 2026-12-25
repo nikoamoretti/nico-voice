@@ -131,6 +131,10 @@ class TraceStore:
             out.append(Trace(ik, utt, [TraceStep(**s) for s in json.loads(steps)], json.loads(slots), bool(ok), st, ts))
         return out
 
+    def count(self, intent_key: str) -> int:
+        """How many successful traces an intent has, from the index alone: no trace is loaded or parsed."""
+        return int(self.db.execute("SELECT COUNT(*) FROM traces WHERE intent_key=? AND success=1", (intent_key,)).fetchone()[0])
+
     def intents(self) -> list[str]:
         return [r[0] for r in self.db.execute("SELECT DISTINCT intent_key FROM traces WHERE success=1")]
 
