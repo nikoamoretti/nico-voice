@@ -114,6 +114,10 @@ async def test_while_it_is_busy_another_call_gets_its_own_process(daemon):
 async def test_a_script_that_takes_too_long_ends_the_host_and_its_late_answer_is_never_given(daemon):
     host = await daemon.started()
     assert "osascript exit 15" in await error(daemon.run, "delay(5); 'late'", timeout_ms=600)
+    for _ in range(40):                                              # the answer does not wait for it to be gone
+        if not alive(host):
+            break
+        await asyncio.sleep(0.05)
     assert not alive(host)
     assert [await daemon.run("'next'") for _ in range(3)] == ["next"] * 3
 
