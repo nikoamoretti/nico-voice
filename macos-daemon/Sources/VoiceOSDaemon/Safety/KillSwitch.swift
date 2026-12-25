@@ -14,11 +14,11 @@ final class AbortGate: @unchecked Sendable {
     func bump() { s.with { $0.generation += 1 } }
 }
 
-/// Tracks processes the daemon started plus the orchestrator's descendants, so the kill switch can
+/// Tracks processes the daemon started plus the descendants of every orchestrator that is connected, so the kill switch can
 /// SIGTERM then SIGKILL them without involving any model.
 final class ChildRegistry: @unchecked Sendable {
     private let procs = Locked<[Process]>([])
-    private let orchestratorPid = Locked<pid_t>(0)
+    private let orchestrators = Locked<[ObjectIdentifier: pid_t]>([:])      // one per connection, only while it is open
 
     func add(_ p: Process) {
         procs.with { list in
@@ -27,7 +27,12 @@ final class ChildRegistry: @unchecked Sendable {
         }
     }
 
-    func setOrchestrator(_ pid: pid_t) { orchestratorPid.with { $0 = pid } }
+    /// Not for a client that has already left: `forget` has been and will not come again, and pids are given out anew.
+    func setOrchestrator(_ pid: pid_t, of client: AnyObject, isOpen: () -> Bool) {
+        orchestrators.with { if isOpen() { $0[ObjectIdentifier(client)] = pid } }
+    }
+
+    func forget(_ client: AnyObject) { orchestrators.with { _ = $0.removeValue(forKey: ObjectIdentifier(client)) } }
 
     static func children(of pid: pid_t) -> [pid_t] {
         var buf = [pid_t](repeating: 0, count: 1024)
@@ -53,8 +58,7 @@ final class ChildRegistry: @unchecked Sendable {
             list.removeAll()
             return r
         }
-        let orch = orchestratorPid.value
-        if orch > 0 { pids += Self.descendants(of: orch) }
+        for orch in orchestrators.value.values where orch > 0 { pids += Self.descendants(of: orch) }
         let me = getpid()
         pids = Array(Set(pids)).filter { $0 != me && $0 > 1 }
         for p in pids { kill(p, SIGTERM) }

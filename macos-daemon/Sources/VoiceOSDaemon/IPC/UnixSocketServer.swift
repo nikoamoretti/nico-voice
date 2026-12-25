@@ -10,11 +10,13 @@ final class UnixSocketServer: @unchecked Sendable {
         let fd: Int32
         private let writeLock = NSLock()
         private let topicSet = Locked<Set<String>>([])
+        private let leaving = Locked<Bool>(false)         // its own lock: writeLock can be held by a write to a client that reads slowly
         private var closed = false                        // guarded by writeLock: a queued write must never reach a reused fd
         private let outbox = DispatchQueue(label: "voiceos.ipc.outbox")
         private let backlog = Locked<Int>(0)
         static let maxAudioBacklog = 100, maxBacklog = 2000
         init(fd: Int32) { self.fd = fd }
+        var isOpen: Bool { !leaving.value }
 
         func subscribe(_ topics: [String]) { topicSet.with { $0.formUnion(topics) } }
         func isSubscribed(_ topic: String) -> Bool { topicSet.value.contains(topic) }
@@ -53,6 +55,7 @@ final class UnixSocketServer: @unchecked Sendable {
         }
 
         func shut() {
+            leaving.with { $0 = true }
             shutdown(fd, SHUT_RDWR)                       // releases a write blocked on a client that stopped reading
             writeLock.lock(); defer { writeLock.unlock() }
             if !closed { closed = true; close(fd) }
