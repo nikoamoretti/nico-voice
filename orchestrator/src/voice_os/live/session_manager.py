@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
 import re
 import time
 import unicodedata
@@ -48,6 +49,11 @@ FOLLOWS_AT_ONCE = frozenset({"click_text", "click_control", "click_number", "cli
 LOADS = frozenset({"open_app", "open_url", "browser_nav", "run_desktop_task"})
 QUICK_KEEP_S = 5.0                      # Gemini's own call for words the Mac already acted on comes within about a second
 QUICK_READ_S = 1.5                      # the Mac's recogniser answers in about 0.1 s; past this the moment has gone
+WAKE_IDLE_S = 5.0                       # nothing read for this long: the next speech onset wakes the recogniser
+WAKE_SLOW_S = 0.8                       # a wake-up this slow is a busy Mac: one running beside a command would make it late
+WAKE_RETRY_S = 30.0                     # and it is tried again, in silence, this much later
+BUSY_LOAD_PER_CORE = 2.0                # 1-minute load from this many per core up: no wake-up at all
+WAKE_CLIP = base64.b64encode(bytes(9600)).decode()     # 0.3 s of silence; the daemon pads any clip to the 1.1 s it needs
 ANSWER_AFTER_S = 1.0                    # words this soon after a question appears are still the request that caused it
 ANSWER_GAP_S = 1.5                      # an answer is said on its own: a pause starts it afresh
 ANSWER_SILENCE_S = 1.2                  # and it is judged only once nothing more has followed it
@@ -73,6 +79,14 @@ STOPPED = "not run: the user said stop; do nothing more until they ask for somet
 STOP_CLAUSES = {" ".join(normalize(p)) for p in ("stop", "stop it", "stop that", "stop everything", "stop stop", "cancel", "cancel it",
                                                  "cancel that", "never mind", "nevermind", "don't do that", "don't do it")}
 SOFTENERS = {" ".join(normalize(p)) for p in ("no", "nope", "wait", "hold on", "okay", "ok")}
+
+
+def busy_mac() -> bool:
+    """Too busy to be given extra work before a command. A load that cannot be read counts as busy."""
+    try:
+        return os.getloadavg()[0] >= BUSY_LOAD_PER_CORE * os.cpu_count()
+    except (AttributeError, OSError, TypeError):
+        return True
 
 
 def bare_stop(said: str) -> bool:
@@ -241,6 +255,8 @@ class LiveSessionManager:
         self._ear = ShortUtterance(silence_ms=settings.quick_silence_ms) if settings.quick_commands else None
         self.answer_error = ""                  # why the last answer to a call could not be sent
         self._quick_n = self._quick_errors = 0
+        self._read_at, self._waking = float("-inf"), False    # the recogniser's last read, and a wake-up in flight
+        self._woke_at, self._wake_slow = float("-inf"), False    # the last wake-up, and whether it took too long
         self._resume_handle: str | None = None
         self._go_away = False
         self._connected_at = 0.0
@@ -603,6 +619,7 @@ class LiveSessionManager:
             await self.daemon.call("ocr.warm", timeout=30.0)
         except Exception:  # noqa: BLE001  an older daemon has no such call; the first search is slow, as before
             pass
+        self._probe_ear(first=True)     # after it, not beside it: how busy the Mac is, known before the first command
 
     async def stop_session(self, reason: str = "user", quiet: bool = False) -> None:
         """End the conversation, or the short session of a typed request. Nothing in flight survives."""
@@ -710,6 +727,7 @@ class LiveSessionManager:
             return
         if not self.active or self.inflight or self._asking():
             return
+        self._probe_ear()
         now = self.clock()
         if now - self._last_audio >= self.s.inactivity_close_seconds:
             await self.stop_session("inactive")
@@ -743,11 +761,43 @@ class LiveSessionManager:
         pcm = base64.b64decode(p["pcm_b64"])
         self._mic.put_nowait(pcm)
         if self._ear is not None:
+            mark = self._ear.onsets
             clip = self._ear.feed(pcm, self._last_audio)
+            if self._ear.onsets != mark:
+                self._wake_ear()
             if clip is not None and self._quick_ready():
                 self._spawn(self._quick(clip, self._ear.last_loud_at, self._ear.onsets))
 
     # -- commands the Mac runs itself ----------------------------------------------------------------------
+    def _probe_ear(self, first: bool = False) -> None:
+        """A wake-up while nobody is talking: at the start, and every so often while the last one was slow."""
+        if self._ear is not None and not self._ear.speaking and (first or (self._wake_slow and self.clock() - self._woke_at >= WAKE_RETRY_S)):
+            self._wake_ear(probe=True)
+
+    def _wake_ear(self, probe: bool = False) -> None:
+        """Speech has just started. After a pause the recogniser's first read takes several times longer than the next, which
+        would lose a quick command its head start, so it is given silence to read while the sentence is still being said. Not after a
+        slow one: on a busy Mac it is still running when the clip arrives, which then misses its time (25 Dec 2026)."""
+        now = self.clock()
+        if (not self.s.quick_commands or self._waking or (self._wake_slow and not probe) or now - self._read_at < WAKE_IDLE_S
+                or not self.active or self._asking() or self._halted
+                or self.orch.paused or self.model_hears_answers or self._quick_errors >= 2 or getattr(self.orch, "tier0", None) is None or busy_mac()):
+            return
+        self._read_at = self._woke_at = now
+        self._spawn(self._wake_read())
+
+    async def _wake_read(self) -> None:
+        """What it "hears" in the silence is never looked at: no command, no log line, no answer, no count."""
+        self._waking = True                     # here, not by the caller: a task cancelled before it begins never reaches `finally`
+        began = self.clock()
+        try:
+            await self.daemon.call("speech.transcribe_pcm", timeout=5.0, pcm_b64=WAKE_CLIP)
+        except Exception:  # noqa: BLE001  the real clip says what is wrong, if anything is
+            pass
+        finally:
+            self._waking = False
+            self._wake_slow = self.clock() - began > WAKE_SLOW_S
+
     def _quick_ready(self) -> bool:
         """Only when nothing else is going on: no question on screen, no action running or queued, no hand on the mouse, no
         "stop" just said, no typed request. Otherwise the sentence is Gemini's alone, as before."""
@@ -758,11 +808,12 @@ class LiveSessionManager:
     async def _quick(self, clip: bytes, last_sound: float, mark: int) -> None:
         """A short sentence has just ended. The Mac's own recogniser reads it, and if the whole of it is one of the quick commands
         it is queued now, for the same loop and the same gate as a call from Gemini, which is still half a second from answering."""
-        epoch = self._epoch
+        epoch, self._read_at = self._epoch, self.clock()
         try:
             heard = await self.daemon.call("speech.transcribe_pcm", timeout=QUICK_READ_S, pcm_b64=base64.b64encode(clip).decode())
         except Exception:  # noqa: BLE001  an older daemon, or a recogniser that will not load: Gemini does it all, as before
-            self._quick_errors += 1
+            if not self._waking:                # missed beside a slow wake-up: a busy Mac, not a recogniser to give up on
+                self._quick_errors += 1
             return
         self._quick_errors = 0
         self.stats.quick_read += 1
