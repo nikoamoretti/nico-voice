@@ -137,7 +137,9 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
   from Gemini have followed a noticed sound within 3 s, and words that come unannounced end it again (`notices`). After three
   sounds without words the room counts as noisy: a sound must last 0.4 s to be taken for talk, and the cap holds for it too.
   Long sounds without words (music) cost what they did before. The price: with something else moving, a notice that comes and
-  goes in silence can fall between two pictures. Not yet tried with the real model or a real microphone (25 Dec 2026).
+  goes in silence can fall between two pictures. Real model, drawn screen with a spinner, a
+  square that changes just before the question (25 Dec 2026, one run each): 5 of 6 right, 3 of 6 without the pacing, where the
+  cap had left the model with pictures 10 and 14 s old. Not yet tried with a real microphone.
 - The overlay (`VirtualCursorOverlay.swift`) is one panel per display, rebuilt when displays change; `overlay.highlight`
   takes global top-left points, so a display left of or above the main one has negative coordinates. Screen capture leaves
   out the daemon's own windows, so neither the overlay nor the HUD is ever in a frame. It is cleared on stop, takeover and abort.
