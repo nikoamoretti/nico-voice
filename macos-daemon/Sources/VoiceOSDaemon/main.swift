@@ -261,6 +261,7 @@ final class Daemon {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 250_000_000)
             await Capturing.finish()
+            self.executor.cancelScripts(hostToo: true)
             self.server?.stop()
             exit(0)
         }
@@ -375,6 +376,7 @@ final class Daemon {
         takeover.arm(false)
         Task { await speech?.abort(); await resumeLocalMics() }    // drop any in-flight utterance or PTT stream; the orchestrator closes the live session
         let killed = children.killAll()   // 3. SIGTERM -> SIGKILL children
+        executor.cancelScripts(hostToo: true)   // the script host is one of them: no later call is written to it
         kill.armConfirm(false)
         let key = ptt.toggleKeyName.replacingOccurrences(of: "_", with: " ").capitalized
         let again = listening ? "Say \"resume\" to carry on." : "Double-tap \(key) to start again."
@@ -432,7 +434,8 @@ final class Daemon {
 
         case "jxa.run":
             guard let src = p.string("script") else { throw RPCError.invalid("script required") }
-            return try await executor.runJXA(src, isolated: p.bool("isolated") ?? false, timeoutMs: p.int("timeout_ms") ?? 8000)
+            return try await executor.runJXA(src, isolated: p.bool("isolated") ?? false, timeoutMs: p.int("timeout_ms") ?? 8000,
+                                             warm: p.bool("warm") ?? false)
 
         case "ocr.scan_window":
             if gate.paused { throw RPCError.paused() }
@@ -674,6 +677,7 @@ final class Daemon {
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 100_000_000)
                 await Capturing.finish()
+                self.executor.cancelScripts(hostToo: true)
                 self.server.stop(); exit(0)
             }
             return JObj(["ok": true])
@@ -722,7 +726,7 @@ app.delegate = delegate
 let sigSources: [DispatchSourceSignal] = [SIGTERM, SIGINT].map { sig in
     signal(sig, SIG_IGN)
     let s = DispatchSource.makeSignalSource(signal: sig, queue: .main)
-    s.setEventHandler { Task { @MainActor in await Capturing.finish(); delegate.daemon?.server?.stop(); exit(0) } }
+    s.setEventHandler { Task { @MainActor in await Capturing.finish(); delegate.daemon?.executor.cancelScripts(hostToo: true); delegate.daemon?.server?.stop(); exit(0) } }
     s.resume()
     return s
 }

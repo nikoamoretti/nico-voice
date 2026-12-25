@@ -53,16 +53,20 @@ final class ActionExecutor: @unchecked Sendable {
     /// A click ripple on the overlay where a press or click really landed (after the events were posted).
     var onRipple: (@Sendable (Double, Double) -> Void)?
     private let jxa: JXARunner
+    private let host: ScriptHost
 
     @MainActor init(ax: AXTreeBridge, perms: Permissions, gate: AbortGate, children: ChildRegistry, takeover: Takeover = Takeover()) {
         self.ax = ax; self.perms = perms; self.gate = gate; self.children = children; self.takeover = takeover
         self.jxa = JXARunner()
+        let host = ScriptHost(spawned: { children.add($0) })
+        self.host = host
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: nil) { _ in host.retire() }
     }
 
     var pending: Int { pendingCount.value }
     private let scripts = Locked<[Process]>([])
     /// A script already typing or clicking in its own process does not look at the gate: end it.
-    func cancelScripts() { scripts.with { list in for p in list where p.isRunning { p.terminate() }; list.removeAll() } }
+    func cancelScripts(hostToo: Bool = false) { scripts.with { list in for p in list where p.isRunning { p.terminate() }; list.removeAll() }; host.cancel(idleToo: hostToo) }
 
     /// Serialise work; anything still queued when the kill switch trips or the person takes the mouse is discarded unrun.
     /// `reading` work moves nothing, so a takeover does not refuse it.
@@ -112,7 +116,8 @@ final class ActionExecutor: @unchecked Sendable {
         perms.isAppDenied(name) ? "app '\(name)' is in denied_apps" : "app '\(name)' is not in allowed_apps"
     }
 
-    func runJXA(_ source: String, isolated: Bool, timeoutMs: Int) async throws -> JObj {
+    /// `warm`: one of the orchestrator's own fixed scripts, which may run in the kept-running host. Never set for a model's.
+    func runJXA(_ source: String, isolated: Bool, timeoutMs: Int, warm: Bool = false) async throws -> JObj {
         let gen = gate.generation
         try vetJXA(source)
         let t0 = nowMs()
@@ -120,7 +125,15 @@ final class ActionExecutor: @unchecked Sendable {
         takeover.begin()
         defer { takeover.end() }
         if isolated {
-            do { out = try await runOsascript(source, timeoutMs: timeoutMs) } catch {
+            do {
+                let gate = self.gate
+                if warm, let v = try await host.run(source, timeoutMs: timeoutMs, stillWanted: { gate.generation == gen }) {
+                    out = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    if warm && gate.generation != gen { throw RPCError.takenOver() }
+                    out = try await runOsascript(source, timeoutMs: timeoutMs)
+                }
+            } catch {
                 if gate.generation != gen { throw gate.paused ? RPCError.paused() : RPCError.takenOver() }
                 throw error
             }
@@ -140,6 +153,9 @@ final class ActionExecutor: @unchecked Sendable {
         p.arguments = ["-l", "JavaScript", "-e", source]
         let out = Pipe(), err = Pipe()
         p.standardOutput = out; p.standardError = err
+        // Not `waitUntilExit`: on a background thread it can miss the end and never return, and the call was never answered.
+        let ended = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in ended.signal() }
         try p.run()
         children.add(p)
         scripts.with { $0.removeAll { !$0.isRunning }; $0.append(p) }
@@ -149,7 +165,7 @@ final class ActionExecutor: @unchecked Sendable {
             DispatchQueue.global().async {
                 let o = out.fileHandleForReading.readDataToEndOfFile()
                 let e = err.fileHandleForReading.readDataToEndOfFile()
-                p.waitUntilExit(); c.resume(returning: (o, e))
+                ended.wait(); c.resume(returning: (o, e))
             }
         }
         kill.cancel()

@@ -2,6 +2,8 @@
 and Arc over jxa.run. And the gate: what a page says taints the turn, even in interactive mode."""
 import json
 import re
+import shutil
+import subprocess
 
 import pytest
 
@@ -17,11 +19,64 @@ from skydive_rig import make_rig
 ALL = ("Google Chrome", "Safari", "Brave Browser", "Arc")
 
 
+# A pretend browser for the scripts that act (the step to the tab beside, back/forward, the checks): they run for real in node.
+# `asked` counts what would be Apple Events.
+SYNTHETIC = """
+var S = %(state)s, APP = %(app)s, JS_OFF = %(js_off)s, DENIED = %(denied)s, asked = 0;
+function ask(v){ asked++; if (DENIED) throw new Error("not authorised to send Apple events"); return v }
+function cur(w){ return w.tabs[w.active] }
+function nav(t, how){
+  if (how === "back" && (t.back || []).length) { (t.fwd = t.fwd || []).push(t.url); t.url = t.back.pop() }
+  else if (how === "forward" && (t.fwd || []).length) { (t.back = t.back || []).push(t.url); t.url = t.fwd.pop() }
+  else if (how === "reload") t.reloads = (t.reloads || 0) + 1 }
+function tab(w, at){
+  function t(){ return w.tabs[at()] }
+  var o = function(){ ask(); return o };                               // a specifier is also callable, as in JXA
+  o.url = function(){ return ask(t().url) }; o.title = o.name = undefined;
+  Object.defineProperty(o, "name", {value: function(){ return ask(t().title) }});
+  o.title = function(){ return ask(t().title) };
+  o.id = function(){ return ask(APP === "Arc" ? String(t().id) : String(t().id)) };
+  o.index = function(){ return ask(at() + 1) };
+  o.goBack = function(){ ask(); nav(t(), "back") }; o.goForward = function(){ ask(); nav(t(), "forward") };
+  o.reload = function(){ ask(); nav(t(), "reload") };
+  o.select = function(){ ask(); w.active = at() };
+  return o }
+function win(w){
+  var tabs = [];
+  w.tabs.forEach(function(_, k){ tabs.push(tab(w, function(){ return k })) });
+  tabs.id = function(){ return ask(w.tabs.map(function(t){ return String(t.id) })) };
+  tabs.url = function(){ return ask(w.tabs.map(function(t){ return t.url })) };
+  tabs.byId = function(i){ return tab(w, function(){ return w.tabs.findIndex(function(t){ return String(t.id) === String(i) }) }) };
+  var o = {tabs: tabs, id: function(){ return ask(w.id) }};
+  var here = tab(w, function(){ if (!w.tabs.length) throw new Error("no tabs"); return w.active });
+  Object.defineProperty(o, "activeTab", {get: function(){ return here }});
+  Object.defineProperty(o, "currentTab", {get: function(){ return here }, set: function(t){ ask(); w.active = t.index() - 1 }});
+  Object.defineProperty(o, "activeTabIndex", {set: function(n){ ask(); w.active = n - 1 }});
+  Object.defineProperty(o, "index", {set: function(n){ ask(); S.splice(S.indexOf(w), 1); S.unshift(w) }});
+  return o }
+function Application(){
+  var c = {running: function(){ return S !== null }};
+  Object.defineProperty(c, "windows", {get: function(){
+    var f = function(){ return ask(S.map(win)) }; S.forEach(function(w, i){ Object.defineProperty(f, i, {get: function(){ return win(S[i]) }}) });
+    Object.defineProperty(f, "length", {get: function(){ return ask(S.length) }});
+    return f }});
+  c.doJavaScript = function(js, o){
+    ask(); if (JS_OFF) throw new Error("You must enable 'Allow JavaScript from Apple Events'");
+    nav(cur(S[0]), {"history.back()": "back", "history.forward()": "forward", "location.reload()": "reload"}[js]) };
+  return c }
+var out = null, err = null;
+try { out = (0, eval)(%(script)s) } catch (e) { err = String(e) }
+console.log(JSON.stringify([out, err, S, asked]));
+"""
+needs_node = pytest.mark.skipif(not shutil.which("node"), reason="needs node to run the script")
+
+
 class Browsers(FakeDaemon):
     """Each browser: a list of windows, front first; a window: {"id", "tabs": [{"id", "title", "url", "back", "fwd"}], "active"}."""
 
     def __init__(self, browsers=None, js_off=(), raise_on_read=(), front="Google Chrome", **kw):
         super().__init__(front=front, **kw)
+        self.asked, self.denied = 0, set()        # Apple Events sent by the scripts run in node; browsers macOS refuses
         self.b = browsers if browsers is not None else {}
         self.js_off, self.raise_on_read = set(js_off), set(raise_on_read)
         self.pages: dict[str, str] = {}          # url -> page text
@@ -52,20 +107,32 @@ class Browsers(FakeDaemon):
             if app not in self.b:
                 return {"output": "null"}
             if "c.windows().map" in s:
+                if app in self.denied:
+                    raise RuntimeError("osascript exit 1: execution error: not authorised to send Apple events")
                 return {"output": json.dumps(self._listing(app))}
             if "PAGE" in s or "innerText" in s:
                 return self._read(app)
-            if ".url()||\"\")})()" in s:
-                return {"output": json.dumps(self._front_tab(app)["url"])}
-            for verb, (method_name, js, _keys) in T.NAV.items():
-                if f".{method_name}()" in s or json.dumps(js) in s:
-                    if app == "Safari" and "Safari" in self.js_off:
-                        raise RuntimeError("jxa error: Error: You must enable 'Allow JavaScript from Apple Events'")
-                    self._nav(app, verb)
-                    return {"output": "ok"}
+            return self._run(app, s)
         if "activeTabIndex" in s or ".select()" in s or "currentTab=t" in s:
             return self._switch(app, s)
         return {"output": "ok"}
+
+    def _run(self, app, script):
+        js = SYNTHETIC % {"state": json.dumps(self.b.get(app)), "app": json.dumps(app), "js_off": json.dumps(app in self.js_off),
+                          "denied": json.dumps(app in self.denied), "script": json.dumps(script)}
+        out, err, state, asked = json.loads(subprocess.run([shutil.which("node"), "-e", js], capture_output=True, text=True, check=True).stdout)
+        self.asked += asked
+        if app in self.b:
+            mine = {str(w["id"]): w for w in self.b[app]}           # the same dicts, changed: tests hold on to them
+            for new in state:
+                old = mine[str(new["id"])]
+                for t, moved in zip(old["tabs"], new["tabs"]):
+                    t.update(moved)
+                old["active"] = new["active"]
+            self.b[app][:] = [mine[str(w["id"])] for w in state]
+        if err:
+            raise RuntimeError(f"osascript exit 1: execution error: Error: {err} (-2700)")
+        return {"output": out}
 
     def _listing(self, app):
         out = []
@@ -391,6 +458,97 @@ async def test_nav_needs_a_browser_in_front_and_a_known_action():
     with pytest.raises(T.TabError, match="must be back, forward or reload"):
         await T.browser_nav(d, "home", "Google Chrome", ALL, sleep=nosleep)
     assert d.ran == []
+
+
+# -- round trips --------------------------------------------------------------------------------------------------------------
+# A new osascript costs about 190 ms for one Chrome request, the daemon's warm host 8: what is counted is calls and Apple Events.
+@needs_node
+async def test_back_reads_the_address_and_navigates_in_one_script_and_looks_soon():
+    b = setup_browsers()
+    b["Google Chrome"][0]["tabs"][0]["back"] = ["https://www.nytimes.com/"]
+    d, waits = Browsers(b), []
+
+    async def sleep(s):
+        waits.append(s)
+    assert (await T.browser_nav(d, "back", "Google Chrome", ALL, sleep=sleep))["output"] == "went back"
+    assert [m for m, _ in d.calls] == ["jxa.run", "jxa.run"] and waits == [0.03]
+    waits.clear()
+    with pytest.raises(T.TabError, match="no page to go back to"):
+        await T.browser_nav(d, "back", "Google Chrome", ALL, sleep=sleep)
+    assert waits[0] == 0.03 and sum(waits) == pytest.approx(1.5)             # as patient as before
+
+
+@needs_node
+@pytest.mark.parametrize("browser", ["Google Chrome", "Safari", "Brave Browser", "Arc"])
+async def test_the_tab_beside_is_one_script_and_one_check_however_many_tabs_there_are(browser):
+    def many(n):
+        return {browser: [{"id": "w-1" if browser == "Arc" else 1, "active": n - 1,
+                           "tabs": [tab(f"t{i}" if browser == "Arc" else i, f"Page {i}", f"https://s{i}.example.com/") for i in range(n)]},
+                          {"id": "w-2" if browser == "Arc" else 2, "active": 0, "tabs": [tab("tz" if browser == "Arc" else 999, "Other", "https://o.example.com/")]}]}
+    asked = []
+    for n in (3, 300):
+        d = Browsers(many(n), front=browser)
+        out = await T.switch_tab(d, "", browser, {}, ALL, direction="next")
+        assert out["output"] == f"switched to Page 0 in {T.SHORT[browser]} (tab 1 of {n})" and d.b[browser][0]["active"] == 0
+        assert [m for m, _ in d.calls] == ["jxa.run", "app.open", "jxa.run"]
+        asked.append(d.asked)
+    assert asked[0] == asked[1] <= 12
+
+
+@needs_node
+async def test_the_tab_beside_keeps_its_refusals():
+    pinned = {"id": 7, "active": 0, "tabs": []}                              # Safari's settings window has no tabs
+    real = setup_browsers()["Safari"][0]
+    d = Browsers({"Safari": [pinned, real]}, front="Safari")
+    out = await T.switch_tab(d, "", "Safari", {}, ALL, direction="previous")
+    assert out["output"] == "switched to Hacker News in Safari (tab 2 of 2)" and d.b["Safari"][0]["id"] == 21
+    for browsers, why in (({}, "no browser tab is open"), ({"Google Chrome": []}, "no browser tab is open")):
+        d = Browsers(browsers)
+        with pytest.raises(T.TabError, match=why):
+            await T.switch_tab(d, "", "Google Chrome", {}, ALL, direction="next")
+        assert not any(m == "app.open" for m, _ in d.calls)                  # a closed browser is never launched
+    d = Browsers(x_tabs())
+    d.denied.add("Google Chrome")
+    with pytest.raises(T.TabError, match="couldn't read the tabs of Google Chrome"):
+        await T.switch_tab(d, "", "Google Chrome", {}, ALL, direction="next")
+    assert [m for m, _ in d.calls] == ["jxa.run"]
+
+
+async def test_the_tab_beside_stops_at_a_takeover():
+    d = Browsers(x_tabs())
+
+    async def refuse(method, timeout=10.0, **params):
+        d.calls.append((method, params))
+        raise RuntimeError("cancelled: the user took over the mouse")
+    d.call = refuse
+    with pytest.raises(T.TabError, match="took over"):
+        await T.switch_tab(d, "", "Google Chrome", {}, ALL, direction="next")
+    assert [m for m, _ in d.calls] == ["jxa.run"]
+
+
+@needs_node
+async def test_only_the_tab_scripts_ask_for_the_warm_script_host():
+    d = Browsers(setup_browsers())
+    b = d.b["Google Chrome"][0]["tabs"][0]
+    b["back"] = ["https://www.nytimes.com/"]
+    await T.summarize_tabs(d, None, None, "Google Chrome", ALL)
+    await T.switch_tab(d, "gmail", "Google Chrome", {}, ALL)
+    await T.switch_tab(d, "", "Google Chrome", {}, ALL, direction="next")
+    await T.browser_nav(d, "back", "Google Chrome", ALL, sleep=nosleep)
+    await T.read_page(d, "Google Chrome", ALL)
+    with pytest.raises(T.TabError, match="still open"):                      # the close itself goes out; this fake keeps the tab
+        await T.close_tab(d, "gmail", "Google Chrome", {}, ALL)
+    sent = [p for m, p in d.calls if m == "jxa.run"]
+    assert len(sent) > 10 and all(p["warm"] is True and p["isolated"] is True for p in sent)
+
+
+async def test_a_model_written_script_cannot_ask_for_the_warm_host(rig):
+    from voice_os.live.tools import LiveToolRouter
+    r = rig()
+    spec = next(t for t in TOOL_SPECS if t["name"] == "jxa_run")
+    assert set(spec["properties"]) == {"script"}
+    await r.orch._dispatch(Action(kind="jxa", args={"script": "1", "isolated": True, "warm": True}), None, None)
+    assert [p for m, p in r.daemon.calls if m == "jxa.run"] == [{"script": "1", "isolated": True}]
 
 
 # -- the gate and the live tools ----------------------------------------------------------------------------------------------
