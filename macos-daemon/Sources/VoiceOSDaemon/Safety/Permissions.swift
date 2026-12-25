@@ -17,6 +17,8 @@ struct Permissions: Sendable {
     var interactive: Bool { scalars["policy_mode"] == "interactive" && !deniedApps.isEmpty }
     var killDoubleTapMs: Int { Int(scalars["safety.kill_switch_double_escape_ms"] ?? "") ?? 300 }
     var privateSkylight: Bool { flags["feature_flags.enable_private_skylight"] ?? false }
+    var screenCapture: Bool { flags["feature_flags.enable_screen_capture"] ?? false }
+    var hidActuation: Bool { flags["feature_flags.enable_hid_actuation"] ?? false }
 
     static func load(from path: String) -> Permissions {
         var p = Permissions()

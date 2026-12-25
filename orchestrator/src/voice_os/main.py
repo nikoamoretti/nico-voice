@@ -580,10 +580,7 @@ class Orchestrator:
             elif not r1.escalate and (not hands_free or supports_intent(u, r1.intent, self.tier0, self.cfg.aliases.get("intent_words"))):
                 steps = self.tier1.to_steps(r1, self.tier0)
                 if steps:
-                    names = {el.get("id"): str(el.get("label") or "") for el in (world or {}).get("tree") or []}
-                    for s in steps:                     # the gate judges a control by its name, and the daemon checks it is still there
-                        if s.driver == "ax" and s.args.get("element") in names:
-                            s.args.setdefault("label", names[s.args["element"]])
+                    self._name_controls(steps, world)
                     res.route, res.intent = "tier1", r1.intent
                     dag = await self._run_steps(task, steps)
                     self._finish(res, dag)
@@ -607,6 +604,7 @@ class Orchestrator:
                 failure = str(e)
             if r2 and r2.plan:
                 res.route = "tier2"
+                self._name_controls(r2.plan.steps, world)
                 dag = await self._run_steps(task, r2.plan.steps)
                 self._finish(res, dag)
                 if dag.ok:
@@ -620,9 +618,15 @@ class Orchestrator:
             failure = "no local route matched and cloud tiers are unavailable (offline or no API key)"
         # Tier 3
         if self.tier3 and failure and not (task.denied or task.declined):
-            esc = await self.tier3.handle(task.id, u, failure, lambda: self.world(True))
+            seen: dict[str, Any] = {}
+
+            async def look() -> dict[str, Any]:
+                seen.update(await self.world(True))
+                return seen
+            esc = await self.tier3.handle(task.id, u, failure, look)
             if esc.kind == "replan" and esc.result and esc.result.plan:
                 res.route = "tier3"
+                self._name_controls(esc.result.plan.steps, seen)
                 dag = await self._run_steps(task, esc.result.plan.steps)
                 self._finish(res, dag)
                 return
@@ -632,6 +636,25 @@ class Orchestrator:
         if not res.message:
             res.message = failure or "no route"
         res.ok = False
+
+    @staticmethod
+    def _name_controls(steps: list[Step], world: dict[str, Any] | None) -> None:
+        """The gate judges a control by its name, and the daemon checks it is still there. The name is the one on the screen the
+        plan was made from, never the one a model gives it; pressing something nameless, or not on that screen, is asked about."""
+        names = {el.get("id"): str(el.get("label") or "") for el in (world or {}).get("tree") or []}
+        for s in steps:
+            if s.driver != "ax":
+                continue
+            el = s.args.get("element")
+            if isinstance(el, str) and el in names:
+                s.args.pop("label", None)
+                s.args["window_title"] = str(((world or {}).get("window") or {}).get("title") or "")
+                if names[el]:
+                    s.args["label"] = names[el]
+                elif s.op == "press":                       # nameless on the screen: nothing says what it does
+                    s.tier_hint = 2
+            elif s.op == "press":
+                s.tier_hint = 2
 
     async def _live_route(self, task: "TaskRun", res: RunResult) -> bool:
         """Escalate one transcript to gemini-4-live with a fresh screen frame. True when the live tier produced the answer."""
@@ -772,7 +795,7 @@ def build(cfg: Config, daemon: DaemonClient | None, confirm_decider: Callable[[s
     snaps = SnapshotManager(snapshot_dir or cfg.snapshot_dir, int(cfg.safety.get("snapshot_max_bytes", 512 * 1024 * 1024)))
     use_llama = use_llama and bool(cfg.models.get("tier1", {}).get("enable_local_llm", True))
     t1 = Tier1Router(cfg.models, tier0, cfg.tau, allowed_apps=cfg.allowed_apps) if use_llama else None
-    t2 = Tier2Client(cfg.models, offline=cfg.offline_only)
+    t2 = Tier2Client(cfg.models, offline=cfg.offline_only or not cfg.flags.get("enable_cloud_tier2", True))
     confirmer = Confirmer(daemon, cfg.safety.get("confirm_phrases", ["confirm"]), decider=confirm_decider)
     return Orchestrator(cfg, daemon, drivers, gate, snaps, tier0, t1, t2, Tier3(t2), TraceStore(traces_path), confirmer,
                         supervised=supervised)
@@ -822,8 +845,35 @@ async def connect_daemon(cfg: Config, wait: bool = True) -> DaemonClient:
     return d
 
 
+async def _obey_kill_switch(orch: Orchestrator) -> None:
+    def on_resumed(_p: dict[str, Any]) -> None:
+        orch.paused = False
+    if orch.daemon:
+        orch.daemon.on("system.aborted", orch.on_aborted)
+        orch.daemon.on("system.resumed", on_resumed)
+        await orch.daemon.subscribe(["system.aborted", "system.resumed"])
+
+
+async def _typed(orch: Orchestrator, text: str) -> RunResult:
+    """One typed command, as a task the kill switch can cancel: also while its plan is still being made."""
+    await _obey_kill_switch(orch)
+    return await _run_typed(orch, text)
+
+
+async def _run_typed(orch: Orchestrator, text: str) -> RunResult:
+    tid = orch.submit(text, "text")
+    task = orch.tasks[tid]
+    try:
+        return await task
+    except asyncio.CancelledError:
+        if not task.cancelled():                    # this program is being stopped, not the command
+            raise
+        return RunResult(tid, text, False, message="stopped")
+
+
 async def _text_loop(orch: Orchestrator) -> None:
     loop = asyncio.get_running_loop()
+    await _obey_kill_switch(orch)
     print("voice-os text mode. Type a command, 'quit' to exit.")
     while True:
         line = await loop.run_in_executor(None, sys.stdin.readline)
@@ -831,8 +881,13 @@ async def _text_loop(orch: Orchestrator) -> None:
             return
         if orch.confirmer.offer_transcript(line):
             continue
-        r = await orch.handle(line.strip(), "text")
+        if orch.paused and means_resume(line):
+            await orch.resume()
+            continue
+        r = await _run_typed(orch, line.strip())
         print(json.dumps({"ok": r.ok, "route": r.route, "ms": round(r.ms, 1), "message": r.message}))
+        if orch.paused:
+            print("Stopped by the kill switch. Type 'resume' to go on.")
 
 
 async def run_voice(orch: Orchestrator, cfg: Config) -> None:
@@ -843,7 +898,7 @@ async def run_voice(orch: Orchestrator, cfg: Config) -> None:
     snap = await d.snapshot(include_tree=True)
     keyterms = KeytermBuilder.build(snap, os.listdir(orch.project_dir) if os.path.isdir(orch.project_dir) else [],
                                     KeytermBuilder.git_branch(orch.project_dir))
-    asr = make_asr(cfg.models, cfg.offline_only, keyterms)
+    asr = make_asr(cfg.models, cfg.speech_stays_here, keyterms)
     await asr.start()
     eou_cfg = cfg.models["eou"]
     known = {" ".join(normalize(p)) for p, _ in orch.tier0.phrases}
@@ -1124,7 +1179,7 @@ async def amain(args: argparse.Namespace) -> int:
     orch.activity_log = expand("~/.voice-os/activity.log")
     try:
         if args.cmd == "say":
-            r = await orch.handle(" ".join(args.text_words))
+            r = await _typed(orch, " ".join(args.text_words))
             print(json.dumps({"ok": r.ok, "route": r.route, "ms": round(r.ms, 1), "message": r.message, "outcomes": r.outcomes}, indent=2))
             return 0 if r.ok else 1
         if args.cmd == "run":

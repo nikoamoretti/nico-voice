@@ -163,7 +163,7 @@ SYSTEM_CMDS = {"dd", "mkfs", "newfs", "diskutil", "shutdown", "reboot", "halt", 
 GIT_READ = {"status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "describe", "shortlog",
             "ls-tree", "cat-file", "rev-list", "grep", "reflog", "whatchanged", "version"}
 GIT_LOCAL = {"add", "commit", "checkout", "switch", "restore", "stash", "merge", "rebase", "tag",
-             "cherry-pick", "mv", "rm", "init", "revert", "branch", "config", "remote", "apply", "am"}
+             "cherry-pick", "mv", "rm", "init", "revert", "branch", "remote", "apply", "am"}   # not config: it can name programs git runs
 GIT_NETWORK = {"push", "pull", "fetch", "clone", "submodule", "ls-remote", "send-email", "request-pull"}
 TAINT_SOURCE_PATH_HINTS = ("/Downloads/", "/Mail/", "/Messages/")
 TAINT_SOURCE_EXT = (".pdf", ".eml", ".emlx", ".html", ".htm", ".mbox", ".webarchive")
@@ -273,6 +273,102 @@ _SHELL_SEGMENTS = re.compile(r"&&|\|\||[<>]\(|[;|\n\r]|\$\(|`|(?<![>&])&(?![>&])
 _SECRET_FOLDER = re.compile(r"""(?:^|[\s/='"])(\.ssh|\.aws|\.gnupg|\.kube|\.config/gcloud)(?=$|[/\s'";|&)])""", re.I)
 
 
+GIT_GLOBAL_SAFE = {"--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs"}
+
+
+def _long(arg: str, option: str, shortest: int) -> bool:
+    """`arg` is this long option or an abbreviation of it: "--outp=x" is "--output=x" to sort and git."""
+    name = arg.split("=", 1)[0]
+    return len(name) >= shortest and option.startswith(name)
+
+
+def _short(arg: str, letters: str, valued: str = "") -> bool:
+    """One of `letters` is among the short options glued together in `arg`. A `valued` one takes the rest as its value."""
+    if arg.startswith("-") and not arg.startswith("--"):
+        for x in arg[1:]:
+            if x in letters or x in valued:
+                return x in letters
+    return False
+
+
+def not_just_reading(cmd: str, rest: list[str]) -> str | None:
+    """Why a command that normally only reads (or, for git, only changes the work tree) does more with these arguments."""
+    if cmd == "find" and any(x in ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fls") or x.startswith("-fprint") for x in rest):
+        return "find deletes, writes or runs things"
+    if cmd == "rg" and any(_long(x, "--pre", 5) or _long(x, "--hostname-bin", 14) for x in rest):
+        return "rg runs a program"
+    if cmd == "sort" and any(_short(x, "o", "ktST") or _long(x, "--output", 3) or _long(x, "--compress-program", 4) for x in rest):
+        return "sort writes a file or runs a program"
+    if cmd == "uniq":
+        words = [x for before, x in zip([""] + rest, rest)
+                 if (x == "-" or not x.startswith("-")) and before not in ("-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars")]
+        if len(words) > 1:
+            return "uniq writes its second file"
+    if cmd == "tree" and any(_short(x, "oR") for x in rest):
+        return "tree writes a file"
+    if cmd == "git":
+        at = next((i for i, x in enumerate(rest) if not x.startswith("-")), len(rest))
+        sub, args = rest[at] if at < len(rest) else "", rest[at + 1:]
+        if not set(rest[:at]) <= GIT_GLOBAL_SAFE:
+            return "a git option before the subcommand can run programs"
+        if any(_long(x, "--output", 5) for x in args):
+            return f"git {sub} writes a file"
+        if sub == "grep" and any(_short(x, "O", "efmABC") or _long(x, "--open-files-in-pager", 4) for x in args):
+            return "git grep opens the files in a program"
+        if sub == "rebase" and any(_short(x, "x", "sXCS") or _long(x, "--exec", 4) for x in args):
+            return "git rebase runs a program"
+        if sub == "reflog" and {"expire", "delete"} & set(args):
+            return "git reflog discards history"
+    return None
+
+
+# sed is a language that can write files ("w") and run programs ("e"): as for scripts, only recognised shapes go unasked.
+def _sed_pattern(end: str) -> str:
+    # The two seds disagree on whether a delimiter inside [...] ends the pattern, so a pattern with one there is not recognised.
+    return rf"(?:\\[^\n]|\[\^?\]?(?:\[:\w+:\]|(?!{end})[^\]\[\n])*\]|(?!{end})[^\\\[\n])*"
+
+
+_SED_ADDRESS = rf"(?:\d+|\$|/{_sed_pattern('/')}/)"
+_SED_STATEMENT = re.compile(
+    rf"\s*(?:{_SED_ADDRESS}\s*(?:,\s*{_SED_ADDRESS}\s*)?!?\s*)?"
+    rf"(?:[pdPDgGhHxnN=]|q\d*|s(?P<s>[^\w\s\\\[\]]){_sed_pattern('(?P=s)')}(?P=s)(?:\\[^\n]|(?!(?P=s))[^\\\n])*(?P=s)[gpIi\d]*"
+    r"|y/[^/\\\n]*/[^/\\\n]*/)[ \t]*(?:[;\n]|$)")
+
+
+def _harmless_sed(script: str) -> bool:
+    at = 0
+    while at < len(script):
+        m = _SED_STATEMENT.match(script, at)
+        if not m:
+            return False
+        at = m.end()
+    return True
+
+
+def sed_call(rest: list[str]) -> tuple[bool, list[str]] | None:
+    """(edits in place, its files), or None when an option or the script is not a recognised harmless one."""
+    in_place, scripts, words, args = False, [], [], list(rest)
+    while args:
+        x = args.pop(0)
+        if x == "-" or not x.startswith("-"):
+            words.append(x)
+        elif re.fullmatch(r"-[nErsu]+|--(?:quiet|silent|regexp-extended|posix)", x):
+            continue
+        elif m := re.fullmatch(r"(?:-[nErsu]*e|--expression=?)(.*)", x, re.S):
+            if not m[1] and "=" not in x and not args:
+                return None
+            scripts.append(m[1] if m[1] or "=" in x else args.pop(0))
+        elif re.fullmatch(r"-i[\w.]*", x):
+            in_place = True
+            if x == "-i" and args and re.fullmatch(r"(?:\.\w+)?", args[0]):     # the Mac's sed takes the backup's ending as a word
+                args.pop(0)
+        else:
+            return None
+    if not scripts:
+        scripts, words = words[:1], words[1:]
+    return (in_place, words) if scripts and all(map(_harmless_sed, scripts)) else None
+
+
 def risky_shell_line(line: str) -> str | None:
     """Why a line typed into a terminal needs a yes. None only if the command word of every part of it is a known safe one."""
     if re.search(r"(?<![>\d&])>(?![>&])", line):
@@ -281,24 +377,29 @@ def risky_shell_line(line: str) -> str | None:
         return "uses a wildcard on a hidden folder"
     for seg in _SHELL_SEGMENTS.split(line):
         words = [w.strip("'\"()") for w in seg.split()]
-        while words and re.fullmatch(r"\w+=.*", words[0]):
-            words = words[1:]
+        assigned = 0
+        while assigned < len(words) and re.fullmatch(r"\w+=.*", words[assigned]):
+            assigned += 1
+        words = words[assigned:]
         if not words or not words[0]:
             continue
+        if assigned:
+            return "sets a variable for a command"                  # PAGER, GIT_EXTERNAL_DIFF, PATH: which program it runs
         cmd, rest = os.path.basename(words[0]), words[1:]
         if "/" in words[0] and not words[0].startswith(("/usr/bin/", "/bin/")):
             return f"runs {words[0]}"
         if cmd == "git":
             sub = rest[0] if rest else ""
             if sub not in SHELL_SAFE_GIT or {"-D", "-d", "--delete", "drop", "clear", "--force", "-f"} & set(rest) \
-                    or any(x.startswith("--output") for x in rest):
+                    or not_just_reading(cmd, rest):
                 return "is a git command that can leave the machine, run code or discard work"
         elif cmd not in SHELL_SAFE:
             return f"runs '{cmd}'"
-        elif cmd == "find" and {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fls"} & set(rest):
-            return "is a find that deletes or runs things"
-        elif cmd == "rg" and any(x == "--pre" or x.startswith("--pre=") for x in rest):
-            return "runs a preprocessor"
+        elif why := not_just_reading(cmd, rest):
+            return f"is more than reading: {why}"
+        if cmd in ("git", "sort", "uniq", "tree", "find", "rg") and any(
+                "$" in x or x.startswith(("{", "\\")) or re.match(r"-[^=]*[\\'\"{]", x) for x in rest):
+            return f"gives '{cmd}' an option only the shell can read"
     return None
 
 
@@ -492,20 +593,14 @@ class PolicyGate:
         if cmd == "git":
             return self._classify_git(rest, cwd, c)
         if cmd == "find":
-            if any(x in ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fls") for x in rest):
-                c.tier = Tier.IRREVERSIBLE
-                c.sinks.add("shell_exec")
-                c.reasons.append("find with exec/delete")
-                return c
+            if why := not_just_reading(cmd, rest):
+                return self._more_than_reading(why, rest, cwd, c)
             self._scan_paths(rest, cwd, c)
             c.taint_source = any(h in p for p in c.paths for h in TAINT_SOURCE_PATH_HINTS)
             return c
-        if cmd == "rg" and any(x == "--pre" or x.startswith("--pre=") for x in rest):
-            c.tier = Tier.IRREVERSIBLE
-            c.sinks.add("shell_exec")
-            c.reasons.append("rg --pre runs a program")
-            return c
         if cmd in READ_ONLY_CMDS:
+            if why := not_just_reading(cmd, rest):
+                return self._more_than_reading(why, rest, cwd, c)
             self._scan_paths(rest, cwd, c, skip_first_arg=cmd in ("rg", "grep", "egrep", "fgrep"))
             if c.deny:
                 return c
@@ -524,6 +619,13 @@ class PolicyGate:
             return c
         c.tier = Tier.IRREVERSIBLE
         c.reasons.append(f"unknown command '{cmd}' (fail closed)")
+        return c
+
+    def _more_than_reading(self, why: str, rest: list[str], cwd: str, c: _Class) -> _Class:
+        self._scan_paths([re.sub(r"^-\w*o(?=[/~.])", "", x) for x in rest], cwd, c)       # "-o/etc/x" names a file as well
+        c.tier = Tier.IRREVERSIBLE
+        c.sinks.add("shell_exec")
+        c.reasons.append(why)
         return c
 
     def _classify_local_mutation(self, cmd: str, rest: list[str], cwd: str, c: _Class, interactive: bool = False) -> _Class:
@@ -557,8 +659,14 @@ class PolicyGate:
                 self._scan_paths([x for x in rest if x not in ("-g", "-j", "-n")], cwd, c)
             c.paths = []  # opening something never rewrites it: nothing to snapshot
             return c
-        if cmd == "sed" and "-i" not in rest and not any(x.startswith("-i") for x in rest):
-            return self._classify_local_mutation_read_only(rest, cwd, c)
+        if cmd == "sed":
+            if (call := sed_call(rest)) is None:
+                return self._more_than_reading("sed script or option that may write a file or run a program", [], cwd, c)
+            in_place, rest = call
+            if not in_place:
+                c.tier = Tier.READ
+                self._scan_paths(rest, cwd, c)
+                return c
         if cmd in ("swift", "make", "uv", "pytest"):
             c.tier = Tier.IRREVERSIBLE
             c.sinks.add("shell_exec")
@@ -579,17 +687,14 @@ class PolicyGate:
         c.snapshot_paths = list(c.paths)
         return c
 
-    def _classify_local_mutation_read_only(self, rest: list[str], cwd: str, c: _Class) -> _Class:
-        c.tier = Tier.READ
-        self._scan_paths(rest, cwd, c, skip_first_arg=True)
-        return c
-
     def _classify_git(self, rest: list[str], cwd: str, c: _Class) -> _Class:
         sub = next((x for x in rest if not x.startswith("-")), "")
         if sub in GIT_NETWORK:
             c.tier = Tier.IRREVERSIBLE
             c.sinks.add("network_request")
             c.reasons.append(f"git {sub} talks to a remote")
+        elif why := not_just_reading("git", rest):
+            return self._more_than_reading(why, rest, cwd, c)
         elif sub in GIT_READ or (sub == "branch" and not any(x in rest for x in ("-d", "-D", "-m", "-M", "-c", "-C", "--delete"))) \
                 or (sub in ("remote", "config") and any(x in rest for x in ("-v", "--get", "--list", "-l", "show"))):
             c.tier = Tier.READ
@@ -829,6 +934,9 @@ class PolicyGate:
         """Clicks, drags, scrolls, typing, hotkeys. `app`, `target_label` and `window_title` are resolved by the host from the
         daemon's world snapshot; the model only supplies coordinates or text, so it cannot label a button as harmless."""
         c = _Class()
+        if not self.cfg.flags.get("enable_hid_actuation", True):
+            c.deny = "enable_hid_actuation is false in config/permissions.yaml"
+            return c
         app = (a.app or "").lower()
         if app and self.is_denied_app(app):
             c.deny = f"app '{a.app}' is in denied_apps"
