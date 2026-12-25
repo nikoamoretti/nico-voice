@@ -462,22 +462,14 @@ extension SelfTest {
         check("world: five readers at once, one walk", walks.value == 1, "walks=\(walks.value)")
         await world.readTree()
         check("world: nothing changed, nothing walked", walks.value == 1, "walks=\(walks.value)")
-        await world.readTree(maxAgeMs: 250)
         await quiet(); await quiet()
-        await world.readTree(maxAgeMs: 250)
-        check("world: fresh walks an old tree only", walks.value == 2, "walks=\(walks.value)")
+        await world.readTree()
+        check("world: silence proves nothing, an old tree is walked again", walks.value == 2, "walks=\(walks.value)")
         world.axNotification("AXTitleChanged")
         await world.readTree()
         await quiet()
         await world.readTree()
         check("world: read while the app settles, then read again after", walks.value == 4, "walks=\(walks.value)")
-
-        walks.with { $0 = 0 }
-        world.keepWarm(true)
-        await quiet()
-        world.axNotification("AXTitleChanged"); await quiet()
-        await world.readTree()
-        check("world: kept warm, the change is walked before anyone asks", walks.value == 1 && !world.current().stale, "walks=\(walks.value)")
 
         await worldRaces(check)
         await worldGate(check)
@@ -529,26 +521,21 @@ extension SelfTest {
         state.with { $0.pid = 999_999 }
         func quiet() async { try? await Task.sleep(nanoseconds: 200_000_000) }
 
-        await world.readTree(maxAgeMs: 250)
+        await world.readTree()
         world.axNotification("AXValueChanged")
-        await world.readTree(maxAgeMs: 250)
+        await world.readTree()
         check("world: a change just after a walk is walked again for a fresh reader", walks.value == 2, "walks=\(walks.value)")
         await quiet()
         check("world: world.changed is said with the tree marked out of date", heard.value == [true], "\(heard.value)")
 
         walks.with { $0 = 0 }; slow.with { $0 = true }
         world.axNotification("AXValueChanged"); await quiet()
-        async let first: Void = world.readTree(maxAgeMs: 250)
+        async let first: Void = world.readTree()
         try? await Task.sleep(nanoseconds: 30_000_000)
         world.axNotification("AXValueChanged")
-        await world.readTree(maxAgeMs: 250)
+        await world.readTree()
         await first
         check("world: a fresh reader does not take a walk begun before a change", walks.value == 2, "walks=\(walks.value)")
-
-        slow.with { $0 = false }; heard.with { $0 = [] }
-        world.keepWarm(true); await quiet()
-        world.axNotification("AXValueChanged"); await quiet()
-        check("world: kept warm, world.changed is said after the walk", heard.value.last == false, "\(heard.value)")
 
         check("ax: a nameless control that has a name now is refused", !ActionExecutor.stillThatControl(expected: "", now: { "Send" })
               && ActionExecutor.stillThatControl(expected: "", now: { "" }) && ActionExecutor.stillThatControl(expected: nil, now: { "Send" })

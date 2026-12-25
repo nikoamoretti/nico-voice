@@ -10,6 +10,9 @@ if [ "$mode" = build ]; then
     for f in State/AXTreeBridge State/WorldStateDaemon IPC/RPC; do
       git show "$rev:macos-daemon/Sources/VoiceOSDaemon/$f.swift" > "$out/$name/$(basename $f).swift" || exit 1
     done
+    # Nothing is written to anybody's app: the daemon's one attribute write is taken out, and a build that still has one is refused.
+    sed -i '' 's/AXUIElementSetAttributeValue(el, "AXManualAccessibility" as CFString, kCFBooleanTrue)/AXError.success/' "$out/$name/AXTreeBridge.swift"
+    ! grep -q "AXUIElementSetAttributeValue" "$out/$name"/*.swift || { echo "$name still writes to apps"; exit 1; }
     cp evals/world_reader.swift "$out/$name/main.swift"
     flag=; grep -q "func readTree" "$out/$name/WorldStateDaemon.swift" && flag="-D LAZY"
     swiftc -O -swift-version 6 $flag "$out/$name"/*.swift -o "$out/reader_$name" || exit 1

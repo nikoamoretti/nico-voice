@@ -1,6 +1,7 @@
 // Reads the app in front with the daemon's own AXTreeBridge and WorldStateDaemon, and nothing else of the daemon: no window, event
-// tap, hotkey, HUD, microphone or socket, so it can run while somebody is at the Mac. It presses and types nothing; the one thing
-// it sets is AXManualAccessibility, as the daemon does. It prints counts and times only: never a name, title or label.
+// tap, hotkey, HUD, microphone or socket, so it can run while somebody is at the Mac. It presses, types and sets nothing:
+// `world_real.sh` takes the daemon's one write (AXManualAccessibility) out of the copy it compiles, so an Electron app nobody has
+// set it on may show few controls here. It prints counts and times only: never a name, title or label.
 // `world_real.sh` compiles it against two revisions (-D LAZY for a tree read on demand) and runs it.
 import AppKit
 import Darwin
@@ -32,7 +33,7 @@ func stop(_ why: String, _ code: Int32) -> Never { print(why); exit(code) }
 @MainActor func read(_ world: WorldStateDaemon) async -> (count: Int, complete: Bool, ms: Double) {
     let t = Date()
     #if LAZY
-    await world.readTree(maxAgeMs: 250)
+    await world.readTree()
     #else
     await world.freshen(maxAgeMs: 250)
     #endif

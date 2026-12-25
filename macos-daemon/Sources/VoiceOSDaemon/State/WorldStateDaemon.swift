@@ -49,17 +49,18 @@ struct WorldState: Sendable {
     var treePid: Int32 = 0      // whose controls `tree` holds
     var walks = 0               // walks begun
     var treeWalk = 0            // which of them `tree` came from
-    var keepWarm = false        // walk at every change, so that the next command finds the tree read
     var stale: Bool { treeChanges != changes || treePid != pid }
 }
 
 /// Keeps app, window and battery warm so `world.get_snapshot` is a lock + dictionary build (well under 5 ms). The tree of controls
 /// is not: apps send notifications all day (70 to 90 title changes a minute from one browser), so a notification only marks the
-/// tree out of date and the next caller that asks for it walks it.
+/// tree out of date and the next caller that asks for it walks it. A kept tree answers only while nothing has been heard and it
+/// is at most `shortAgeMs` old: apps send notifications late, twice or never, so silence proves nothing.
 @MainActor
 final class WorldStateDaemon {
     let ax: AXTreeBridge
     let state = Locked<WorldState>(WorldState())    // internal for the self-test
+    nonisolated static let shortAgeMs = 250.0
     typealias Walk = @Sendable (pid_t) -> (nodes: [AXNode], complete: Bool)
     private let build: Walk
     private let axQueue = DispatchQueue(label: "voiceos.ax", qos: .userInitiated)
@@ -255,11 +256,10 @@ final class WorldStateDaemon {
     /// A burst of notifications says `world.changed` once, 120 ms after its last one.
     private func changed(_ reason: String) {
         pending?.cancel()
-        let st = state, walk = build, cb = onChange
+        let st = state, cb = onChange
         st.with { $0.changes += 1 }
         let item = DispatchWorkItem { @Sendable in
             st.with { $0.changes += 1 }             // what was read while the app was still settling is read again
-            if st.value.keepWarm { Self.read(st, walk) }
             cb?(reason)
         }
         pending = item
@@ -269,22 +269,15 @@ final class WorldStateDaemon {
     /// Something of our own acted: a press may change the controls without a word from the app.
     func touched() {
         state.with { $0.changes += 1 }
-        if state.value.keepWarm { Task { await readTree() } }
     }
 
-    /// While this Mac's recogniser hears the room, the first command should not pay for a walk.
-    func keepWarm(_ on: Bool) {
-        state.with { $0.keepWarm = on }
-        if on { Task { await readTree() } }
-    }
-
-    /// Walks the tree if something may have changed it since it was read, or if it is older than `maxAgeMs` (for a caller about
-    /// to act on what it says). Callers who wait together share one walk.
-    func readTree(maxAgeMs: Double? = nil) async {
+    /// The tree as it is now: walked unless nothing was heard since a walk at most `shortAgeMs` ago. Callers who wait together
+    /// share one walk.
+    func readTree() async {
         let st = state, walk = build, asked = state.value.walks
         let good: @Sendable (WorldState) -> Bool = { s in
             (s.treeWalk > asked && s.treePid == s.pid)          // walked since this caller asked
-                || (!s.stale && maxAgeMs.map { nowMs() - s.treeTs <= $0 } ?? true)
+                || (!s.stale && nowMs() - s.treeTs <= Self.shortAgeMs)
         }
         if good(st.value) { return }
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
@@ -298,8 +291,13 @@ final class WorldStateDaemon {
     /// Only on the AX queue, so walks come one after another.
     private nonisolated static func read(_ st: Locked<WorldState>, _ walk: Walk) {
         for _ in 0..<2 {                            // once more if another app came to the front while this one was read
-            let (pid, changes, n) = st.with { s in s.walks += 1; return (s.pid, s.changes, s.walks) }
-            let got = walk(pid)
+            let (pid, changes, n, cold) = st.with { s in
+                s.walks += 1
+                return (s.pid, s.changes, s.walks, s.chromium && (s.treePid != s.pid || nowMs() - s.treeTs > 30_000))
+            }
+            var got = walk(pid)
+            // Chromium may have nothing built for a first reader after a long quiet: a near-empty answer then is asked again.
+            if cold, got.nodes.count < 5 { usleep(150_000); got = walk(pid) }
             let kept = st.with { s -> Bool in
                 guard s.pid == pid else { return false }
                 s.tree = got.nodes; s.treeComplete = got.complete; s.treePid = pid; s.treeWalk = n

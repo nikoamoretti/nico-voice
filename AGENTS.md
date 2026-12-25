@@ -139,20 +139,20 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
   CPU a minute, and about 96 ms of the front app's per walk. A notification now only marks the tree out of date
   (`world.changed` comes as before); `get_snapshot` without the tree never walks, and then gives no `tree_count` if the tree
   is out of date. The mark is made again 120 ms after the last notification, so what was read while an app was settling is
-  read again: keep that. Callers who wait together share one walk, `ax.perform` does not read again (an element's number means
-  what its caller saw), and with the on-device recogniser listening to the room (`--local-only`) it is walked at every change
-  as before. The price: the first read after a change waits for the walk (tens of ms; a hung front app, up to about 0.5 s). A
-  Chromium process is still walked once when it first comes to the front. Who waits now: a click, key, typing and the numbered
-  picture asked `fresh` before and walk as they did (`tests/test_fresh_tree.py` counts one read a call); only `ax_action` and
-  the typed or offline paths, which ask for the tree as last read, can newly wait. Nothing is read ahead: a `fresh` caller
-  takes nothing older than 250 ms, and a walk in between would renumber the elements `ax_action` was given. The orchestrator's
-  0.3 s memory of a tree does not answer a `fresh` caller unless it was read `fresh`, and a control judged with no name is
-  refused if it has one when pressed. Chromium, read in its source (25 Dec): querying the app turns accessibility on and
-  idleness does not turn it off by default (`AutoDisableAccessibility`, up to Chromium 14x, is off unless a field trial sets
-  it); not yet checked on a real app. So the once-per-process first walk goes by what the app is, not by whether it took
-  `AXManualAccessibility`: Chrome refuses it. `--selftest` counts the walks. `evals/world_real.sh` measures both on the real
-  screen (idle cost, and a read after 60 s unread) with two small readers built from the old and new sources and no daemon, so
-  it can run while somebody is at the Mac; not yet run unlocked.
+  read again: keep that. Who gets what: a caller that asks for the tree gets one read at that moment, or one at most 250 ms
+  old with nothing heard since (`shortAgeMs`; apps notify late, twice or never, so silence proves nothing). Never serve an
+  older one, and never keep one warm for later. Callers who wait together share one walk; `ax.perform` does not read again (an
+  element's number means what its caller saw, `expect_label` checks the name, and `ax_action` refuses a number that had
+  another name when it was listed). The price: a read waits for the walk (tens of ms; a hung front app, up to about 0.5 s),
+  also on a screen that has not changed, and `world.changed` now comes about a walk sooner. Chromium, read in its source (25
+  Dec): querying the app turns accessibility on and idleness does not turn it off by default (`AutoDisableAccessibility`, up
+  to Chromium 14x, is off unless a field trial sets it); not yet checked on a real app. So the once-per-process first walk
+  goes by what the app is, not by whether it took `AXManualAccessibility`: Chrome refuses it. A Chromium walk after 30 s with
+  no read that finds under 5 controls is walked again 150 ms later. `--selftest` counts the walks. `evals/world_random.sh`
+  drives the old and new reader through thousands of made-up sequences and fails on an out-of-date tree. `evals/world_real.sh`
+  measures both on the real screen (idle cost, and a read after 60 s unread) with two small readers built from the old and new
+  sources and no daemon, so it can run while somebody is at the Mac; they write nothing to any app (not
+  `AXManualAccessibility` either). Not yet run unlocked.
 - The daemon leaves only when no picture is being taken (`Capturing.finish`). Stopped in the middle of one, macOS cannot tell who
   asked and shows the user "allow … to record the screen" (24 Dec 2026).
 - If the daemon goes away the orchestrator says so and exits. File locks are held for one step, never for a whole task.

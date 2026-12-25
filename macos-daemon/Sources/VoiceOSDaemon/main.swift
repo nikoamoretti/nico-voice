@@ -68,9 +68,7 @@ final class Daemon {
     private var confirmOwner: UnixSocketServer.Connection?
     private var resumeSpeechMic = false
     private var resumePipelineMic = false
-    private var listening = false {     // the on-device recogniser was asked to hear the room (local-only mode)
-        didSet { if listening != oldValue { world.keepWarm(listening) } }
-    }
+    private var listening = false       // the on-device recogniser was asked to hear the room (local-only mode)
     private var voiceReplies = true     // true = spoken + HUD, false = text-only silent HUD
     private var persistPrefs = false    // only persist ~/.voice-os/prefs.json for real user sessions (not temp-socket tests)
     var server: UnixSocketServer!
@@ -397,10 +395,10 @@ final class Daemon {
             return JObj(["pong": true, "pid": Int(getpid()), "paused": gate.paused, "version": "1.0"])
 
         case "world.get_snapshot":
-            // The tree is walked only for a caller that wants it. Scrolling and page changes send no notification: with `fresh`,
-            // labels a click will be judged by are read now, not remembered.
+            // The tree is walked only for a caller that wants it. Scrolling and page changes send no notification: what a caller
+            // gets is read now, not remembered (`WorldStateDaemon.shortAgeMs`).
             let withTree = p.bool("include_tree") ?? true
-            if withTree { await world.readTree(maxAgeMs: (p.bool("fresh") ?? false) ? 250 : nil) }
+            if withTree { await world.readTree() }
             return world.snapshot(includeTree: withTree, paused: gate.paused)
 
         case "events.subscribe":

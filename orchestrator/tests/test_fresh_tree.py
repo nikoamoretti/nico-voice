@@ -30,7 +30,7 @@ def rig(cfg, tmp_path, monkeypatch):
 
 
 JUDGED = [("click_xy", {"x": 500, "y": 500}), ("drag_xy", {"x1": 1, "y1": 1, "x2": 9, "y2": 9}), ("click_text", {"text": "Send"}),
-          ("click_control", {"what": "Send"}), ("click_number", {"number": 12}), ("type_text", {"text": "a"}),
+          ("click_control", {"what": "Send"}), ("click_number", {"number": 12}), ("type_text", {"text": "a", "press_enter": True}),
           ("press_hotkey", {"keys": "return"})]
 
 
@@ -87,3 +87,14 @@ async def test_a_tree_remembered_from_an_older_read_does_not_answer_for_a_fresh_
     await rig.orch.world(tree=True, fresh=True)                 # one read now is good for the next moment, as before
     await rig.orch.world(tree=True, fresh=False)
     assert client.asked == [False, True]
+
+
+async def test_a_number_handed_to_another_control_since_the_listing_is_refused(rig):
+    """The daemon walks again for an old tree, so e1 can be something else by the time the model uses the number it was given."""
+    task = rig.orch.new_task("t", "press it")
+    await rig.mgr.router.list_controls(task)
+    listed = rig.daemon.snap()["tree"][0]["label"]
+    assert (await rig.mgr.router.to_step("ax_action", {"element_id": "e1", "action": "press"}, "c1", task)).args["label"] == listed
+    rig.daemon.snap = lambda old=rig.daemon.snap: {**old(), "tree": [{**old()["tree"][0], "label": "Delete all"}]}
+    refused = await rig.mgr.router.to_step("ax_action", {"element_id": "e1", "action": "press"}, "c2", task)
+    assert not refused.ok and "the screen changed" in refused.error

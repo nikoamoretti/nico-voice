@@ -328,6 +328,7 @@ class LiveToolRouter:
     pressing: Any = None        # frame and name of the control the click by name or number under way is on
     clicked_from: bytes | None = None           # the screen, without the pointer, just before the last click on a point
     notes: dict[str, str] = field(default_factory=dict)
+    _listed: dict[str, str] = field(default_factory=dict)   # element id -> name, as `list_controls` last said them
 
     def set_geometry(self, g: DisplayGeometry | None) -> None:
         if g:
@@ -339,11 +340,12 @@ class LiveToolRouter:
         world = await self._world()
         if self.orch.gate.is_denied_app((world.get("frontmost") or {}).get("name") or ""):
             return ToolResult(False, error="this app's controls are not available")
-        rows = []
+        rows, self._listed = [], {}
         for el in world.get("tree", []) or []:                  # the daemon lists interactive elements only
             if not el.get("enabled", True):
                 continue
             label = str(el.get("label") or "").strip()
+            self._listed[el.get("id")] = str(el.get("label") or "")
             rows.append(f"{el.get('id')} {str(el.get('role', '')).removeprefix('AX')} {label[:50]!r}"
                         + self._where(el.get("frame")) + (" (focused)" if el.get("focused") else ""))
             if len(rows) >= MAX_CONTROLS:
@@ -617,7 +619,7 @@ class LiveToolRouter:
             if not ELEMENT_ID.match(el):
                 return ToolResult(False, error="element_id must look like e12")
             label = self.element_label(world, el)
-            if label is None:
+            if label is None or self._listed.get(el, label) != label:     # the number was handed to another control since
                 return ToolResult(False, error="unknown element id; the screen changed, use the latest snapshot or click_xy")
             action = str(a.get("action", "press"))
             if action == "press":
