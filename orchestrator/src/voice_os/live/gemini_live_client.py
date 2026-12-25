@@ -13,6 +13,7 @@ Rules enforced here, because the API rejects or breaks on the alternatives:
 """
 from __future__ import annotations
 
+import asyncio
 import os
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
@@ -116,6 +117,21 @@ def dial_both_routes() -> None:
         return dial(*a, **kw)
     both.both_routes = True  # type: ignore[attr-defined]
     live.ws_connect = both  # type: ignore[assignment]
+
+
+def ping_behind(session: Any) -> "asyncio.Future[float] | None":
+    """A ping behind what was just sent, as a task that ends with the seconds until its pong: by then the other end has read
+    it. Nobody waits for it here. The socket is private to google-genai; without it (a stand-in in a test, another SDK) the
+    answer is None and no picture is ever held back."""
+    ping = getattr(getattr(session, "_ws", None), "ping", None)
+    if ping is None:
+        return None
+
+    async def round_trip() -> float:
+        return await (await ping())
+    trip = asyncio.ensure_future(round_trip())
+    trip.add_done_callback(lambda t: t.cancelled() or t.exception())     # a closed socket fails it: nobody else reads that
+    return trip
 
 MAX_BURST_FPS = 5.0                             # above this the frames would crowd the microphone's uplink
 

@@ -102,6 +102,20 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - A dead line looks open. `LINE_CHECK` (ping every 2 s, 4 s to answer, 1 s to close) notices a frozen one in 6 s and resumes the
   conversation; the library's own timers took 49 s. A good line answers in 32 ms, at worst 1.5 s with frames going up: do not go
   below 3 s. `tests/test_stalled_line.py` freezes a real socket, at no cost.
+- A slow uplink (24 Dec 2026): voice and pictures share one socket and a send returns once the bytes are buffered, so pictures
+  piled up in front of the voice. A ping goes behind each picture (`ping_behind`, the SDK's private `_ws`; `live/uplink.py`)
+  and while the line is behind no new automatic one is captured: it uses none of the cap and is not marked seen, so the
+  newest screen goes next. Forced frames and tool pictures are never held (they are counted). Far is not slow: a second may
+  be out while the last round trip, and the wait for this one, are within `BEHIND_S` (0.25 s) of the best seen on the
+  socket (holding on one outstanding ping alone halved the pictures on a 300 ms line that was never behind). Nothing waits
+  for a ping: it is a task, so one that hangs or raises holds up no picture and no tool answer. A new socket, a closed one
+  or `FRAME_ACK_S` (10 s) releases it.
+  `evals/slow_uplink.py` (stand-in Gemini and relay, no compression: Google's endpoint takes none), 100 ms round trip, 100 KB
+  pictures at the burst rate, microphone delay median before -> after: 1 Mbit/s 5.5 -> 0.74 s (and 2 false reconnects -> 0),
+  2 Mbit/s 2.4 -> 0.21 s, 5 Mbit/s and up unchanged. The price: fewer pictures while the line is busy (93 -> 63 a minute at
+  2 Mbit/s, each 0.7 s old instead of 2.5 s); with a 300 ms round trip, 5 Mbit/s and up lose none. A picture in a tool
+  answer costs the voice too: one every 4 s at 2 Mbit/s, median 361 ms uncounted and 268 ms counted. Do not hold tool
+  pictures, and do not replace the ping with the socket's write buffer (the kernel hides the backlog).
 - "Prepayment credits are depleted" (1011 at connect) means the Gemini balance is empty. The live evals spend that same balance:
   do not loop them (22 Dec 2026: a day of repeats emptied it).
 - Free tier (a key from a project with no billing), 22 Dec 2026: gemini-4-live understood and acted as on the paid key, and five
