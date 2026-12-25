@@ -220,3 +220,22 @@ while True:
     assert not [p for p in (home / ".voice-os").iterdir() if stat.S_ISFIFO(p.stat().st_mode)], "and gone afterwards"
     for f in ("plist", "log"):
         assert secret not in (tmp_path / f).read_text()
+
+
+async def test_abort_blocks_already_queued_text_before_cleanup_runs(cfg, tmp_path, monkeypatch):
+    desk = Desk()
+    orch = make(cfg, tmp_path, desk)
+    await m._obey_kill_switch(orch)
+    acted = []
+
+    async def record(task, result):
+        acted.append(task.utterance)
+
+    monkeypatch.setattr(orch, "_route", record)
+    tid = orch.submit("queued", "text")
+    desk.emit("system.aborted", reason="test")
+    paused_at_return = orch.paused
+    await asyncio.gather(orch.tasks[tid], return_exceptions=True)
+    assert paused_at_return and not acted
+    assert not (await m._run_typed(orch, "next")).ok
+    assert not acted

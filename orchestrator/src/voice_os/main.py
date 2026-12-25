@@ -745,21 +745,27 @@ class Orchestrator:
 
     async def abort(self, reason: str = "kill switch") -> None:
         """Host-side emergency stop: no LLM involved. Cancel tasks, kill children, pause."""
+        self._stop_now()
+        await self._finish_abort(reason)
+
+    def _stop_now(self) -> None:
         self.paused = True
         if self.live is not None:
             self.live.halt()            # before anything yields: a declined question must not let the next queued call start
         self.confirmer.cancel()
         self.drop_prefetch()
-        for t in list(self.tasks.values()):
-            if not t.done():
-                t.cancel()
+        self.cancel_running()
+
+    async def _finish_abort(self, reason: str) -> None:
         await self.drivers.cli.kill_all()
         await self.drivers.cdp.close()
         if self.live is not None:
             await self.live.abort(reason)
 
     def on_aborted(self, params: dict[str, Any]) -> None:
-        self._spawn(self.abort(params.get("reason", "daemon")))
+        # A queued command can run before a newly scheduled cleanup coroutine.
+        self._stop_now()
+        self._spawn(self._finish_abort(params.get("reason", "daemon")))
 
     async def resume(self) -> None:
         self.paused = False
