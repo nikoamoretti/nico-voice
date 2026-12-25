@@ -29,7 +29,7 @@ from google.genai import types
 
 from ..brain.tier0_aliases import normalize
 from .coord_mapper import DisplayGeometry
-from .frames import FrameGate
+from .frames import FrameGate, Pace
 from .gemini_live_client import GeminiLiveClient, LiveSettings
 from .quick import ALREADY, QuickCommand, ShortUtterance, loudness, quick_command, same_action, starts_like
 from .aim import pixels, unchanged
@@ -217,6 +217,7 @@ class LiveStats:
     closes: list[str] = field(default_factory=list)
     frames_sent: int = 0
     frames_suppressed: int = 0
+    frames_paced: int = 0               # looks not taken: nobody was speaking or acting, and the last picture was recent
     frames_rate_limited: int = 0        # automatic frames held back by the per-minute cap
     frames_held: int = 0                # automatic frames not taken while the line was behind
     audio_chunks: int = 0               # microphone chunks sent
@@ -260,6 +261,8 @@ class LiveSessionManager:
         self.recent: deque[str] = deque(maxlen=3)
         self.active = False                     # the user's conversation is on (the socket may be reconnecting)
         self.session: Any = None
+        self.pace = Pace(settings.silence_duration_ms)      # which of the video loop's looks are worth taking
+        self._spoke = asyncio.Event()           # a sentence has just begun: the model needs the screen as it is now
         self._burst_until = 0.0                 # clock time until which the video loop polls at the burst rate
         self._frame_times: deque[float] = deque()  # when each frame of the last 60 s was sent
         self._last_frame_sent_at = 0.0
@@ -454,8 +457,11 @@ class LiveSessionManager:
     def _trigger_burst(self, seconds: float | None = None) -> None:
         self._burst_until = max(self._burst_until, self.clock() + (seconds or self.s.video_burst_window_s))
 
+    def _acting(self) -> bool:
+        return self.inflight > 0 or self.clock() < self._burst_until
+
     def _current_video_interval(self) -> float:
-        if self.inflight > 0 or self.clock() < self._burst_until:
+        if self._acting():
             return 1.0 / max(self.s.video_burst_fps, self.s.video_fps, 0.1)
         return 1.0 / max(self.s.video_fps, 0.1)
 
@@ -597,7 +603,7 @@ class LiveSessionManager:
     def _start_tasks(self, video: bool) -> None:
         loops = [self._receive_loop(), self._tool_loop()]
         if video:
-            loops += [self._uplink_loop(), self._player_loop(), self._video_loop(), self._watchdog()]
+            loops += [self._uplink_loop(), self._player_loop(), self._video_loop(), self._speech_look_loop(), self._watchdog()]
         self._tasks = [asyncio.ensure_future(c) for c in loops]
 
     async def _open_both(self) -> tuple[Any, Any]:
@@ -704,6 +710,8 @@ class LiveSessionManager:
         self._reset_turn()
         self._burst_until = 0.0
         self._frame_times.clear()
+        self.pace = Pace(self.s.silence_duration_ms, self.pace.notices)
+        self._spoke.clear()
         previous = self._teardown
         done = self._teardown = asyncio.get_running_loop().create_future()
         self._spawn(self._rpc("overlay.clear"))                    # fire and forget: highlights go with the session
@@ -790,7 +798,29 @@ class LiveSessionManager:
         while epoch == self._epoch:             # a loop that ended the session itself cannot be cancelled from inside it
             await self._tick(self._current_video_interval())
             if epoch == self._epoch:
-                await self.tick_video()
+                await self._paced_look()
+
+    async def _paced_look(self) -> None:
+        now, last = self.clock(), self._last_frame_sent_at
+        if not self.pace.due(now, last, self._acting()):
+            self.stats.frames_paced += 1        # not even a capture
+            return
+        await self.tick_video()
+        if self._last_frame_sent_at != last:
+            self.pace.sent(now, last)
+
+    async def _speech_look_loop(self) -> None:
+        """One look as each sentence begins: held back neither by the pacing nor by the cap, so that what the model aims from is the
+        screen the user is talking about."""
+        epoch = self._epoch
+        while epoch == self._epoch:
+            await self._spoke.wait()
+            self._spoke.clear()
+            if self._asking():                  # an answer on this Mac, not a sentence for the model
+                continue
+            while self._frame_times and len(self._frame_times) >= self.s.video_max_frames_per_minute and not self.pace.noisy:
+                self._frame_times.popleft()     # room for this one, and no more than this one
+            await self.tick_video()
 
     async def _watchdog(self) -> None:
         epoch = self._epoch
@@ -807,6 +837,8 @@ class LiveSessionManager:
             self._mic.get_nowait()
             self.stats.audio_dropped += 1
         pcm = base64.b64decode(p["pcm_b64"])
+        if self.pace.hear(pcm, self._last_audio):
+            self._spoke.set()
         self._mic.put_nowait(pcm)
         mark = self._ear.onsets
         clip = self._ear.feed(pcm, self._last_audio)
@@ -1413,6 +1445,8 @@ class LiveSessionManager:
             confirmer.offer_transcript(said)        # only the exact words approve or decline
 
     def _heard(self, text: str) -> None:
+        if self.pace.words(self.clock()):           # too quiet to be noticed as it began
+            self._spoke.set()
         self._trigger_burst()                       # someone is talking: what they point at may be about to change
         if self._asking():
             self._heard_answer(text)
