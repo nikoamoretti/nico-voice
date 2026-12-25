@@ -139,7 +139,7 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
   minute, and about 96 ms of the front app's per walk. A notification now only marks the tree out of date (`world.changed` comes
   as before); `get_snapshot` without the tree never walks, and then gives no `tree_count` if the tree is out of date. The mark is
   made again 120 ms after the last notification, so what was read while an app was settling is read again: keep that. Callers who
-  wait together share one walk, `ax.perform` reads first (element numbers are those of the tree as it is), and with the on-device
+  wait together share one walk, `ax.perform` does not read again (an element's number means what its caller saw), and with the on-device
   recogniser listening to the room (`--local-only`) it is walked at every change as before. The price: the first read after a
   change waits for the walk (tens of ms; a hung front app, up to about 0.5 s). A Chromium process is still walked once when it
   first comes to the front. `--selftest` counts the walks. `evals/world_idle.py OLD NEW` measures it on the real screen; it has

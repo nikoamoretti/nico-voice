@@ -430,7 +430,7 @@ final class Daemon {
             return JObj(["ok": true, "voice_replies": voiceReplies, "mode": voiceReplies ? "voice" : "text"])
 
         case "ax.perform":
-            if p.string("op") != "foreground" { await world.readTree() }     // element numbers are those of the tree as it is now
+            // Not read again first: a number then still means the control its caller saw, and `expect_label` checks it is that one.
             let r = try await executor.axPerform(p)
             if p.string("op") != "access" { world.touched() }
             return r
