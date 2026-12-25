@@ -124,6 +124,20 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
   for; forced frames and the pictures that answer a tool bypass it). The FrameGate still sends nothing for an unchanged screen.
 - "Unchanged" is measured against the picture the caller last saw (`since_hash`) and with a tolerance (`ScreenCapture.noise`):
   macOS scales a still screen slightly differently each time, so exact hashes never matched at 1440 wide (22 Dec 2026).
+- Pictures while nobody speaks or acts (`Pace` in `live/frames.py`, 25 Dec 2026): a spinner or a caret sent a whole picture a
+  second, 45 a minute, and used up the cap, so the picture at the next sentence could be 10 s old. Now the video loop's looks
+  are 4, 8, 16, then 20 s apart after the last picture; a change on a screen that had been still still goes within a second.
+  As a sentence begins one fresh picture goes at once (`_speech_look_loop`), held back by neither the pacing nor the cap, and
+  while someone talks, acts or has just done so the loop looks as often as it did. `evals/idle_pictures.py` (made-up
+  screens and voices, clock that jumps), pictures a minute before -> after: spinner in silence 45 -> 3.2, a sentence every 60 s
+  45 -> 12, every 20 s 45 -> 30, every 8 s unchanged, a blinking caret 10 -> 3. Age of the newest picture 0.3 s into a sentence (every 20 s), median / p95: 0.81 / 8.85 -> 0.24 / 0.26 s;
+  at the instant it begins it is older than before (0.76 -> 3.89 s median), which is why the look at the onset must stay.
+- What keeps that safe, do not undo: speech is found by loudness (`ShortUtterance`, its own copy, so it works without quick
+  commands), and a voice it does not notice would leave the model with an old picture. So nothing is spaced out until words
+  from Gemini have followed a noticed sound within 3 s, and words that come unannounced end it again (`notices`). After three
+  sounds without words the room counts as noisy: a sound must last 0.4 s to be taken for talk, and the cap holds for it too.
+  Long sounds without words (music) cost what they did before. The price: with something else moving, a notice that comes and
+  goes in silence can fall between two pictures. Not yet tried with the real model or a real microphone (25 Dec 2026).
 - The overlay (`VirtualCursorOverlay.swift`) is one panel per display, rebuilt when displays change; `overlay.highlight`
   takes global top-left points, so a display left of or above the main one has negative coordinates. Screen capture leaves
   out the daemon's own windows, so neither the overlay nor the HUD is ever in a frame. It is cleared on stop, takeover and abort.

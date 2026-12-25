@@ -76,7 +76,7 @@ live:
   proactive_audio: true             # Gemini may leave a remark unanswered (with the prompt rule: 10 of 12 remarks, 23 Dec 2026)
   hold_unfinished_s: 1.0            # "Open ... the New York Times": what Gemini says at the pause waits this long and is dropped if you go on
   media_resolution: "HIGH"          # LOW | MEDIUM | HIGH (HIGH keeps small headlines and buttons readable)
-  video_fps: 1.0                    # at most one frame a second, and none while the screen is still
+  video_fps: 1.0                    # at most one frame a second, and none while the screen is still. With nobody speaking or acting: every 4 to 20 s (live/frames.py)
   video_burst_fps: 2.5              # faster polling while acting, right after a mutation, or while speaking (still 0 fps if unchanged)
   video_burst_window_s: 3.0         # how long burst mode stays active after a UI action or user speech
   video_max_frames_per_minute: 45   # hard sliding-window cap on automatic frames (force=True frames bypass this)
