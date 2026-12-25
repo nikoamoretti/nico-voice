@@ -5,6 +5,7 @@ Mac's own recogniser needs about 0.1 s for a short command, so for these few it 
 the same words and usually asks for the same thing a moment later: that call is answered "already done" and never run again.
 Everything here uses made-up audio (a tone for speech) and a pretend recogniser.
 """
+import asyncio
 import base64
 import math
 import struct
@@ -16,6 +17,7 @@ from live_fakes import server, tool_call
 from skydive_rig import APPS, make_rig, spin
 from voice_os.brain.tier0_aliases import Tier0
 from voice_os.live.quick import ALREADY, QuickCommand, ShortUtterance, quick_command, same_action
+from voice_os.live.session_manager import WAKE_IDLE_S
 
 CHUNK = 640                                     # 40 ms at 16 kHz
 
@@ -155,13 +157,18 @@ class Ears(FakeDaemon):
     def __init__(self, text="Scroll down.", during=None, deaf=False, **kw):
         super().__init__(**kw)
         self.text, self.during, self.deaf, self.clips = text, during, deaf, []
+        self.wakes = []                                     # the clips of pure silence that only wake the recogniser
 
     async def call(self, method, timeout=10.0, **kw):
         if method != "speech.transcribe_pcm":
             return await super().call(method, timeout=timeout, **kw)
         if self.deaf:
             raise RuntimeError("method not found: speech.transcribe_pcm")
-        self.clips.append(base64.b64decode(kw["pcm_b64"]))
+        pcm = base64.b64decode(kw["pcm_b64"])
+        if not any(pcm):
+            self.wakes.append(pcm)
+            return {"text": self.text}
+        self.clips.append(pcm)
         if self.during:
             self.during()
         return {"text": self.text, "confidence": 0.98, "audio_ms": len(self.clips[-1]) // 32, "asr_ms": 90}
@@ -451,4 +458,116 @@ async def test_the_activity_log_says_the_mac_did_it_and_how_soon(rig, tmp_path):
     s.push(server(turn_complete=True, status="IDLE")); await spin(200)
     line = (tmp_path / "activity.log").read_text()
     assert "'Scroll down.'" in line and "on the Mac" in line and "ms after the last sound, ok" in line and line.count("scroll_xy") == 1
+    await r.mgr.stop_session()
+
+
+# -- waking the recogniser ----------------------------------------------------------------------------------------------
+def onset(r, chunks=2):
+    """Speech starts and has not ended yet."""
+    for _ in range(chunks):
+        r.clock.advance(0.04)
+        r.mgr.on_mic_chunk(mic(LOUD))
+
+
+def hush(r, seconds=0.4):
+    for _ in range(round(seconds / 0.04)):
+        r.clock.advance(0.04)
+        r.mgr.on_mic_chunk(mic(QUIET))
+
+
+async def test_speech_starting_after_a_pause_wakes_the_recogniser_before_the_clip_is_over(rig):
+    r, s = await live(rig)
+    onset(r); await spin(100)
+    assert len(r.daemon.wakes) == 1 and r.daemon.clips == []
+    await r.mgr.stop_session()
+
+
+async def test_what_the_wake_up_hears_is_nothing(rig, tmp_path):
+    """The pretend recogniser "hears" a command in the silence: nothing is done, logged or counted."""
+    r, s = await live(rig)
+    r.orch.activity_log = str(tmp_path / "activity.log")
+    onset(r); await spin(100)
+    assert len(r.daemon.wakes) == 1
+    assert scrolls(r.daemon) == [] and r.mgr.task is None and r.mgr.stats.quick_read == 0 and not r.mgr._quick_done
+    assert not (tmp_path / "activity.log").exists() and ticks(r.daemon) == 0
+    await r.mgr.stop_session()
+
+
+async def test_a_recogniser_that_has_just_read_is_not_woken(rig):
+    r, s = await live(rig)
+    say(r); await spin(200)
+    say(r); await spin(200)
+    assert len(r.daemon.wakes) == 1 and len(r.daemon.clips) == 2
+    r.clock.advance(WAKE_IDLE_S)
+    say(r); await spin(200)
+    assert len(r.daemon.wakes) == 2
+    await r.mgr.stop_session()
+
+
+async def test_a_noisy_room_wakes_it_once_per_idle_period_and_no_more(rig):
+    """Ten minutes of something that starts "talking" every half second, on the session's clock."""
+    r, s = await live(rig)
+    for _ in range(1200):
+        onset(r, chunks=3)                                  # 120 ms: an onset, never a clip worth reading
+        hush(r, 0.4)
+        await spin(3)
+    await spin(100)
+    assert r.daemon.clips == [] and 600 / (WAKE_IDLE_S + 1) <= len(r.daemon.wakes) <= 624 / WAKE_IDLE_S + 1
+    await r.mgr.stop_session()
+
+
+async def test_one_wake_up_at_a_time_and_it_holds_nothing_up(rig):
+    class Stuck(Ears):
+        async def call(self, method, timeout=10.0, **kw):
+            if method == "speech.transcribe_pcm" and not any(base64.b64decode(kw["pcm_b64"])):
+                self.wakes.append(b"")
+                await asyncio.Event().wait()                # the daemon never answers the wake-up
+            return await super().call(method, timeout=timeout, **kw)
+    d = Stuck(frames=[frame_meta("a")])
+    r, s = await live(rig, daemon=d)
+    onset(r); hush(r); await spin(50)
+    r.clock.advance(WAKE_IDLE_S * 3)
+    say(r); await spin(200)
+    assert len(d.wakes) == 1 and len(d.clips) == 1 and scrolls(d) == [-500]      # the real clip did not wait for it
+    assert len(s.realtime("audio")) > 0
+    await r.mgr.stop_session()
+
+
+async def test_a_wake_up_that_fails_is_silent_and_costs_nothing(rig):
+    class NoWake(Ears):
+        async def call(self, method, timeout=10.0, **kw):
+            if method == "speech.transcribe_pcm" and not any(base64.b64decode(kw["pcm_b64"])):
+                self.wakes.append(b"")
+                raise ConnectionError("daemon restarting")
+            return await super().call(method, timeout=timeout, **kw)
+    d = NoWake(frames=[frame_meta("a")])
+    r, s = await live(rig, daemon=d)
+    for _ in range(3):
+        onset(r); hush(r); await spin(100)
+        r.clock.advance(WAKE_IDLE_S)
+    assert len(d.wakes) == 3 and r.mgr._quick_errors == 0
+    say(r); await spin(200)
+    assert scrolls(d) == [-500]
+    await r.mgr.stop_session()
+
+
+@pytest.mark.parametrize("state", ["question", "halted", "paused", "deaf", "no_recogniser", "off", "stopped"])
+async def test_no_wake_up_when_the_mac_is_not_listening_for_commands(rig, monkeypatch, state):
+    r, s = await live(rig)
+    if state == "question":
+        monkeypatch.setattr(r.mgr, "_asking", lambda: True)
+    elif state == "halted":
+        r.mgr.halt()                                        # the kill switch, or a hand on the mouse
+    elif state == "paused":
+        r.orch.paused = True
+    elif state == "deaf":
+        r.mgr._quick_errors = 2
+    elif state == "no_recogniser":
+        r.mgr.model_hears_answers = True
+    elif state == "off":
+        r.mgr._ear = None
+    else:
+        await r.mgr.abort()
+    onset(r); await spin(100)
+    assert r.daemon.wakes == []
     await r.mgr.stop_session()

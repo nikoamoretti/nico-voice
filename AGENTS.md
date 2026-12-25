@@ -189,6 +189,15 @@ alone needs 0.8 to 1.1 s. Nico's own design: the Tier-0 alias list and the on-de
   larger: by level alone "open notes" ended at "note" and "next tab" fell in two. The room's level is learnt only from what is
   not speech (learnt from the first word, it raised the bar for the rest of the sentence).
 - The clip goes to the daemon (`speech.transcribe_pcm`, base64 PCM over the socket, never a file) and is read in about 70 ms.
+- The recogniser is slow after a pause (24 Dec 2026): the first read after some seconds of nothing takes several times a
+  warm one, 75 ms to over 1 s, and commands are usually further apart than that, so the Mac answered no sooner than Gemini.
+  As speech starts, with nothing read for `WAKE_IDLE_S` (5 s), `_wake_ear` has it read 0.3 s of silence. Its text is never
+  looked at; one at a time, about 12 a minute at the most; none with a question up, halted, paused or with no recogniser.
+  The real clip does not queue behind it: sent 250 to 800 ms after the wake-up began it was as fast as warm when the wake-up
+  was quick, and on a loaded Mac finished about when the wake-up did (15 of 18 no slower than the cold read beside it).
+  A ping or `system.status` did not wake it (2 tries each). It costs the daemon about 0.13 s of CPU a wake-up (one run).
+  `evals/wake_bench.py` (real daemon, `say` clips, 12 s pauses, load 7 to 26): read median 229 ms (p95 825) → 76 (p95 110),
+  last sound to action 435 ms (p95 1036) → 287 (p95 344), 16 each. Made-up voice, not the real microphone.
 - `quick_command`: the whole sentence must be one of those aliases in `config/aliases.yaml`, exactly; an app only by "open" or
   "launch" plus its exact name or a synonym. No fuzzy phrase, no app that sounds alike, no site, nothing that closes, deletes or
   sends. "Chrome" alone, "scroll down to the", and anything the gate would refuse are not quick commands. Keep the list to
