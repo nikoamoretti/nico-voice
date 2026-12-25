@@ -565,6 +565,7 @@ class Orchestrator:
         if live_ok and VISUAL_INTENT.search(u):
             if await self._live_route(task, res):
                 return
+            live_ok = False                             # a line that never answers takes 10 s to say so: once a request
         # Tier 1
         if self.tier1:
             r1 = await self.tier1.route(u, world)
@@ -798,9 +799,23 @@ def build_live(orch: Orchestrator, cfg: Config, connector: Any = None, **manager
     return mgr
 
 
-async def connect_daemon(cfg: Config) -> DaemonClient:
+def daemon_starting() -> bool:
+    """Whether a daemon of this user is running, whatever its socket says. Only a clear no counts as no."""
+    try:
+        return subprocess.run(["pgrep", "-x", "-U", str(os.getuid()), "voiceos-daemon"], capture_output=True, timeout=2).returncode != 1
+    except (OSError, subprocess.SubprocessError):
+        return True
+
+
+async def connect_daemon(cfg: Config, wait: bool = True) -> DaemonClient:
+    """`wait=False`: with nobody at the socket and no daemon starting up, give up at once instead of after 5 s."""
     d = DaemonClient(cfg.socket_path)
-    await d.connect()
+    try:
+        await d.connect(**({} if wait else {"retries": 1, "delay": 0}))
+    except ConnectionError:
+        if wait or not daemon_starting():
+            raise
+        await d.connect()
     await d.call("system.register_orchestrator", pid=os.getpid())
     return d
 
@@ -1086,7 +1101,7 @@ async def amain(args: argparse.Namespace) -> int:
         return 0
     daemon = None
     try:
-        daemon = await connect_daemon(cfg)
+        daemon = await connect_daemon(cfg, wait=args.cmd != "say")
     except (ConnectionError, FileNotFoundError):
         print("warning: macos-daemon not reachable; JXA/AX/HUD/earcons are unavailable", file=sys.stderr)
 
@@ -1100,7 +1115,9 @@ async def amain(args: argparse.Namespace) -> int:
     spoken = bool(daemon) and args.cmd == "run" and not args.text
     orch = build(cfg, daemon, confirm_decider=None if spoken else stdin_confirm, supervised=True,
                  use_llama=not (spoken and voice_mode(cfg, local, True) == "skydive"))     # Gemini does that work
-    if not local and cfg.flags.get("enable_live_tier", True):
+    # Loading google-genai takes 0.2 s, and `_route` never gets as far as Gemini with a command Tier 0 knows.
+    known = args.cmd == "say" and orch.tier0.match(" ".join(args.text_words)) is not None
+    if not local and not known and cfg.flags.get("enable_live_tier", True):
         build_live(orch, cfg)
     orch.activity_log = expand("~/.voice-os/activity.log")
     try:

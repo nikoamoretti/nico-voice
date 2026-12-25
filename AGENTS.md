@@ -55,6 +55,12 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - `--local-only` is the old on-device hands-free loop (Tier 0/1, llama-server). Skydive starts no llama-server. A missing key is an error, never a silent fall back to an always-open microphone.
 - While a question is up no new tool call runs. A conversation ends by the toggle, "goodbye" / "go to sleep" / "stop listening" as a whole sentence, or the `end_session` tool.
 - Gemini is not offered the hidden CDP browser. `close_tab` works on Chrome, Safari, Brave and Arc (`drivers/tabs.py`), only those the gate allows. If the browser in front cannot be read, nothing is closed elsewhere.
+- `voice-os say` does not wait for what is not there (25 Dec 2026, whole processes, `evals/typed_waits.py`). No daemon: one try at the
+  socket, then `daemon_starting` (is a process of that name running?), and only then the 5 s of tries: 5.9 -> 0.45 s. A
+  daemon that has just been launched is seen before its socket exists. One that is about to be launched is not: that `say` runs without
+  it, and says so. Every other mode keeps its tries. A command Tier 0 knows is run without loading google-genai: 0.56 -> 0.32 s.
+- A Gemini that failed once in a typed request (`say`, `--text`) is not dialled again in that request, only in the next one: a line
+  that accepts and never answers costs 21.2 -> 11.3 s. The 10 s it is given is unchanged.
 
 ## Live conversation (`LiveAudioIO.swift`, `live_audio.*`)
 - One `AVAudioEngine` with voice processing for mic (16 kHz, 40 ms chunks) and playback (24 kHz), so the Mac does not hear itself. On this Mac it only initialises with the mixer connected to the output as mono at the mic's rate, and it stops once just after starting: restart the same engine, never build a new one for that.
