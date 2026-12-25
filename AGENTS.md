@@ -139,6 +139,8 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - The daemon leaves only when no picture is being taken (`Capturing.finish`). Stopped in the middle of one, macOS cannot tell who
   asked and shows the user "allow … to record the screen" (24 Dec 2026).
 - If the daemon goes away the orchestrator says so and exits. File locks are held for one step, never for a whole task.
+- The kill switch stops the child processes of every orchestrator connected at that moment (`ChildRegistry`): one pid per connection, dropped
+  as it closes. Never keep one longer: macOS gives pids out anew.
 
 ## Speed against OpenAI's Skydive (explored 23 Dec 2026)
 What OpenAI says of its own Skydive (ChatGPT voice computer control, 14 Dec 2026): a live video of the desktop instead of

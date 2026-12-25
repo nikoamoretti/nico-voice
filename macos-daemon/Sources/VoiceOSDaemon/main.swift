@@ -86,7 +86,11 @@ final class Daemon {
         server = UnixSocketServer(path: path) { [self] method, params, conn in
             try await self.dispatch(method, params, conn)
         }
-        server.onDisconnect = { [self] conn in Task { @MainActor in await self.disconnected(conn) } }
+        let processes = children
+        server.onDisconnect = { [self] conn in
+            processes.forget(conn)                        // here, not on the main thread: its pid may soon be another program's
+            Task { @MainActor in await self.disconnected(conn) }
+        }
         try server.start()
         log("listening on \(path) (0600), perms from \(permissionsPath()), AX trusted=\(AXTreeBridge.isTrusted())")
 
@@ -650,7 +654,7 @@ final class Daemon {
 
         case "system.register_orchestrator":
             guard let pid = p.int("pid") else { throw RPCError.invalid("pid required") }
-            children.setOrchestrator(pid_t(pid))
+            children.setOrchestrator(pid_t(pid), of: conn, isOpen: { conn.isOpen })
             return JObj(["ok": true])
 
         case "system.status":

@@ -157,7 +157,7 @@ enum SelfTest {
         do {
             try sh.run()
             try await Task.sleep(nanoseconds: 300_000_000)
-            reg.setOrchestrator(sh.processIdentifier)  // children of the "orchestrator" must die, sh itself is spared
+            reg.setOrchestrator(sh.processIdentifier, of: reg, isOpen: { true })  // children of the "orchestrator" must die, sh itself is spared
             let kids = ChildRegistry.descendants(of: sh.processIdentifier)
             let killed = reg.killAll(grace: 0.2)
             try await Task.sleep(nanoseconds: 600_000_000)
@@ -166,6 +166,8 @@ enum SelfTest {
                   "kids=\(kids.count) alive=\(alive.count)")
             sh.terminate()
         } catch { check("kill switch reaches descendants", false, "\(error)") }
+
+        await severalOrchestrators(check)
 
         // 7. Abort gate.
         let gate = AbortGate()
