@@ -73,11 +73,18 @@ class CLIDriver:
         cwd = os.path.expanduser(cwd or self.default_cwd)
         os.makedirs(cwd, exist_ok=True)
         sandboxed = self.sandbox                                     # if sandbox-exec cannot start, neither does the command
+        env = self.env()
+        if sandboxed and argv == ["date", "+%H:%M"]:
+            # /etc/localtime is denied. Pass only the current offset to the clock alias.
+            # POSIX TZ signs are opposite to tm_gmtoff. Recompute for travel and DST.
+            offset = time.localtime().tm_gmtoff
+            hours, minutes = divmod(abs(offset) // 60, 60)
+            env["TZ"] = f"UTC{'-' if offset >= 0 else '+'}{hours}:{minutes:02d}"
         full = [SANDBOX_EXEC, "-p", sbpl_profile(self.deny_paths, allow_network), *argv] if sandboxed else argv
         t0 = time.perf_counter()
         try:
             proc = await asyncio.create_subprocess_exec(
-                *full, cwd=cwd, env=self.env(), stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
+                *full, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
         except FileNotFoundError:
             if sandboxed:
