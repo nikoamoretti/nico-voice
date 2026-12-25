@@ -1,7 +1,10 @@
 """What a dropped line costs: the real conversation code, a made-up voice in real time, a stand-in for Gemini. No network, no
-microphone, nothing done on this Mac, no cost. About a minute and a half for each version measured.
+microphone, nothing done on this Mac, no cost. About a minute for each version measured.
 
     cd orchestrator && uv run python ../evals/dropped_line.py --compare <older commit>
+
+The rows with fakes run on a clock that jumps to the next timer (`tests/virtual_time.py`): outages are exact, a busy Mac
+changes nothing, and they take seconds. The frozen socket is real and runs in real time.
 
 The voice says a 1.2 s sentence every 2 s. A sentence counts as heard when one connection was given all of it, as "in part"
 when a connection opened after the drop was given some of it and none was given all: that is the one that can be acted on
@@ -30,7 +33,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "orchestrator" / "tests"))
 CONNECT, CAPTURE, SENTENCE, PERIOD = 0.45, 0.115, 30, 50      # seconds, seconds, then 40 ms chunks
 DROPS_AT = (2.2, 2.6, 3.0)                                    # three runs a row: early, middle and late in a sentence
-now = time.monotonic
+
+
+def now() -> float:
+    return asyncio.get_running_loop().time()        # the fakes run on a clock that jumps, the real socket on the real one
 
 
 def pcm(i: int, loud: bool) -> bytes:
@@ -79,7 +85,7 @@ def build():
                         await asyncio.sleep(0.02)
                         raise ConnectionError("unreachable")
                     else:
-                        again = next((r for r in (1, 2, 3, 4, 5, 7) if start + r >= net.down_until), None)
+                        again = next((r for r in (1, 2, 3, 4, 5, 7) if start + r >= net.down_until - 1e-6), None)
                         await asyncio.sleep(10 if again is None else again + CONNECT)
                         if again is None:
                             raise TimeoutError("open timeout")
@@ -252,18 +258,25 @@ def build():
 ROWS = [("go_away while speaking", "go_away", 0, "refuse", 7, ""), ("go_away while a reply plays", "go_away", 0, "refuse", 7, "reply"),
         ("socket reset", "reset", 0, "refuse", 7, ""), ("drops again just after resuming", "reset", 0, "refuse", 8, "again"),
         ("tool running at the drop", "reset", 1, "refuse", 8, "tool"), ("question up at the drop", "reset", 0, "refuse", 7, "question"),
-        *[(f"outage {o} s, dials fail", "reset", o, "refuse", min(o, 15) + 7, "") for o in (1, 3, 8, 14, 30)],
-        *[(f"outage {o} s, packets vanish", "reset", o, "hole", min(o, 16) + 11, "") for o in (1, 3, 8, 14, 30)],
+        *[(f"outage {o} s, dials fail", "reset", o, "refuse", min(o, 32) + 11, "") for o in (1, 3, 8, 14, 20, 28, 35)],
+        *[(f"outage {o} s, packets vanish", "reset", o, "hole", min(o, 32) + 11, "") for o in (1, 3, 8, 14, 20, 28, 35)],
         ("stop 1 s into an outage", "reset", 8, "refuse", 8, "stop"), ("kill switch 1 s into an outage", "reset", 8, "refuse", 8, "kill")]
 
 
-async def measure() -> dict[str, list[dict]]:
+def measure() -> dict[str, list[dict]]:
+    import virtual_time
     one, frozen = build()
-    with tempfile.TemporaryDirectory() as tmp:
+
+    async def made_up(tmp):
         jobs = [one(tmp, kind, outage, mode, at, total, extra) for _, kind, outage, mode, total, extra in ROWS for at in DROPS_AT]
         done = await asyncio.gather(*jobs)
-        out = {row[0]: done[i * 3:i * 3 + 3] for i, row in enumerate(ROWS)}
-        out["real socket freezes"] = [await frozen(tmp, at) for at in DROPS_AT]
+        return {row[0]: done[i * 3:i * 3 + 3] for i, row in enumerate(ROWS)}
+
+    async def real(tmp):
+        return [await frozen(tmp, at) for at in DROPS_AT]
+    with tempfile.TemporaryDirectory() as tmp:
+        out = virtual_time.run(made_up(tmp))
+        out["real socket freezes"] = asyncio.run(real(tmp))
     return out
 
 
@@ -289,7 +302,7 @@ def main() -> None:
     a = p.parse_args()
     sys.path.insert(0, str(pathlib.Path(a.code) if a.code else ROOT / "orchestrator" / "src"))
     if a.json:
-        print(json.dumps(asyncio.run(measure())))
+        print(json.dumps(measure()))
         return
     print(f"load {os.getloadavg()[0]:.1f}")
     if a.compare:
@@ -300,7 +313,7 @@ def main() -> None:
             run = subprocess.run([sys.executable, __file__, "--json", "--code", f"{old}/orchestrator/src"],
                                  check=True, capture_output=True, text=True)
             show(f"before ({a.compare})", json.loads(run.stdout.splitlines()[-1]))
-    show("this code", asyncio.run(measure()))
+    show("this code", measure())
     print(f"\nload {os.getloadavg()[0]:.1f}")
 
 

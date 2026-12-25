@@ -159,10 +159,11 @@ LOST = ("connection_lost", "no_balance", "no_quota", "bad_key")     # endings sh
 # A dropped line. What is said while it is down is kept and sent on the next one, but only over a short gap: a command that
 # arrives late is a command run late. Over a longer one all of it is dropped, never its end alone.
 GAP_KEEP_S = 2.0
+REMIND_S = 4.0                          # the HUD drops the notice after about 5 s: it is drawn again before that
 SENTENCE_CHUNKS = 55                    # 40 ms each: the sentence under way when a line drops is sent again if it fits in this
 LEAD_CHUNKS = 5                         # of quiet kept before it, so that its first sound is whole
 CUT_S = 5.0                             # the rest of a sentence that was dropped is not waited for longer than this (a noisy room)
-REDIAL_S = (0.0, 0.25, 0.25, 0.5, 0.5, 0.5) + (1.0,) * 12       # the wait before each try, one at a time
+REDIAL_S = (0.0, 0.25, 0.25, 0.5, 0.5, 0.5) + (1.0,) * 30       # the wait before each try, one at a time; none after one that hung
 DIAL_S = 5.0                            # on a line whose packets vanish one try is not left to run the whole window
 
 
@@ -993,15 +994,20 @@ class LiveSessionManager:
     async def _say_deaf(self, epoch: int, lost: float) -> None:
         """A gap too long to keep is said and heard: otherwise the user talks on to nobody."""
         await self._sleep(GAP_KEEP_S)
-        if epoch == self._epoch and self._relinking and self.clock() - lost >= GAP_KEEP_S * 0.9:
-            self._ui("No connection: not hearing you", "Trying again", "error", earcon="error")
+        sound = "error"
+        while epoch == self._epoch and self._relinking and self.clock() - lost >= GAP_KEEP_S * 0.9:
+            self._ui("No connection: not hearing you", "Trying again", "error", earcon=sound)
+            sound = None                                    # once is enough to hear; the words stay for as long as it is true
+            await self._sleep(REMIND_S)
 
     async def _redial(self, epoch: int, lost: float) -> tuple[Any, Any, str | None] | None:
         """One try after another for `reconnect_window_s`. None: give up, or the conversation was ended meanwhile."""
-        refused, bare, window = 0, False, self.s.reconnect_window_s
+        refused, bare, hung, window = 0, False, False, self.s.reconnect_window_s
         for attempt, wait in enumerate(REDIAL_S):
             if not attempt and self._quick_drops > 1:       # it connects and dies at once: not without a pause
                 wait = BACKOFF[min(self._quick_drops - 2, len(BACKOFF) - 1)]
+            if hung:
+                wait = 0.0                                  # it has had its pause, waiting for an answer
             if self.clock() - lost + wait >= window:
                 break
             if wait:
@@ -1018,6 +1024,7 @@ class LiveSessionManager:
             except Exception as e:  # noqa: BLE001
                 self._give_up = hopeless(e)
                 refused += not isinstance(e, (OSError, asyncio.TimeoutError))
+                hung = isinstance(e, (TimeoutError, asyncio.TimeoutError))
                 continue
             return cm, session, handle
         return None

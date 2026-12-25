@@ -7,6 +7,7 @@ import pytest
 
 from voice_os.live import session_manager as SM
 
+import virtual_time
 from fakes import FakeDaemon
 from live_fakes import DROP, FakeSession, go_away, resumption, server, tool_call
 from skydive_rig import chunk, make_rig, spin
@@ -290,23 +291,6 @@ async def test_an_outage_of_many_tries_keeps_the_conversation(rig):
     await r.mgr.stop_session()
 
 
-async def test_it_gives_up_when_the_window_is_over(rig):
-    r = rig()
-
-    async def sleep(seconds):
-        r.clock.advance(seconds)
-        await asyncio.sleep(0)
-    r.mgr._sleep = sleep
-    assert await r.mgr.start_session(); await spin()
-    t = r.clock()
-    r.conn.fail = 999
-    r.conn.sessions[0].push(DROP); await spin(1500)
-    assert not r.mgr.active and 12 <= r.clock() - t <= r.mgr.s.reconnect_window_s + 2
-    assert 10 <= len(r.conn.configs) - 1 <= 19 and r.mgr.stats.closes == ["connection_lost"]
-    assert any(h[0] == "No connection: not hearing you" for h in r.daemon.huds)
-    assert r.daemon.huds[-1][1] == "error"
-
-
 class Refused(Exception):
     pass
 
@@ -399,3 +383,80 @@ async def test_a_line_back_on_the_first_sound_of_a_sentence_does_not_send_the_re
     await g.say(4, 5, 6, loud=True)
     assert g.late() == []
     await g.m.stop_session()
+
+
+# ---- long outages, on a clock that jumps -----------------------------------------------------------------------------
+async def outage(rig, seconds, mode):
+    """A line down for `seconds`: dials fail at once ("fail"), or their packets vanish ("vanish") and macOS sends them again
+    after 1, 2, 3, 4, 5 and 7 s. Returns (seconds until back or None, the rig, when it dropped)."""
+    loop = asyncio.get_running_loop()
+    r = rig()
+    m = r.mgr
+    m.clock = m.router.clock = loop.time
+    m._sleep = m.router.sleep = asyncio.sleep
+    shown: list[tuple[float, str]] = []
+    hud = r.daemon.hud
+
+    async def timed(title, *a, **k):
+        shown.append((loop.time(), title))
+        await hud(title, *a, **k)
+    r.daemon.hud = timed
+    r.shown = shown
+    assert await m.start_session()
+    await asyncio.sleep(10)                             # not a line that dies at once
+    dial, dropped = m._connect, loop.time()
+
+    async def connect(resume=None):
+        start = loop.time()
+        if start < dropped + seconds:
+            if mode == "fail":
+                raise ConnectionError("unreachable")
+            again = next((x for x in (1, 2, 3, 4, 5, 7) if start + x >= dropped + seconds - 1e-6), None)
+            await asyncio.sleep(10 if again is None else again)
+            if again is None:
+                raise TimeoutError
+        await asyncio.sleep(0.45)
+        return await dial(resume)
+    m._connect = connect
+    r.conn.sessions[0].push(DROP)
+    back = None
+    while m.active and back is None:
+        await asyncio.sleep(0.01)
+        back = loop.time() - dropped if m.stats.reconnects else None
+    await m.stop_session()
+    return back, r, dropped
+
+
+def before(seconds):
+    """When the three tries of 10 s each that came before this were back (they survived up to 28.6 s of vanishing packets)."""
+    for start in (0.25, 10.75, 21.65):
+        again = next((x for x in (1, 2, 3, 4, 5, 7) if start + x >= seconds), None)
+        if start >= seconds:
+            return start + 0.45
+        if again is not None:
+            return start + again + 0.45
+    return None
+
+
+@pytest.mark.parametrize("seconds", [1, 5, 9.5, 14, 17, 20, 24, 28, 28.5])
+def test_no_outage_of_vanishing_packets_ends_worse_than_with_three_long_tries(rig, seconds):
+    back, _, _ = virtual_time.run(outage(rig, seconds, "vanish"))
+    assert back is not None and back <= before(seconds) + 1.0
+
+
+@pytest.mark.parametrize("mode", ["fail", "vanish"])
+def test_the_notice_stays_on_screen_for_the_whole_gap_and_is_heard_once(rig, mode):
+    back, r, dropped = virtual_time.run(outage(rig, 25, mode))
+    assert back is not None
+    told = [t - dropped for t, title in r.shown if title == "No connection: not hearing you"]
+    assert told[0] <= SM.GAP_KEEP_S + 0.1 and back - told[-1] <= 4.8
+    assert max(b - a for a, b in zip(told, told[1:])) <= 4.8    # the HUD keeps an error for 4.8 s at this length
+    assert r.daemon.earcons.count("error") == 1
+
+
+def test_it_gives_up_when_the_window_is_over(rig):
+    back, r, _ = virtual_time.run(outage(rig, 60, "fail"))
+    assert back is None and r.mgr.stats.closes == ["connection_lost"]
+    assert r.daemon.huds[-1][1] == "error" and any(h[0] == "No connection: not hearing you" for h in r.daemon.huds)
+    told = [t for t, title in r.shown if title == "No connection: not hearing you"]
+    assert r.mgr.s.reconnect_window_s - 6 <= told[-1] - told[0] + SM.GAP_KEEP_S <= r.mgr.s.reconnect_window_s + 1

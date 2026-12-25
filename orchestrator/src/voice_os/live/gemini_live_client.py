@@ -148,7 +148,7 @@ class LiveSettings:
     inactivity_close_seconds: float = 90.0      # no microphone audio at all (under the server's 120 s)
     quiet_close_seconds: float = 300.0          # audio flows but nobody has said or done anything
     max_session_seconds: float = 3600.0
-    reconnect_window_s: float = 15.0           # how long a dropped line is redialled before the conversation ends
+    reconnect_window_s: float = 30.0           # how long a dropped line is redialled before the conversation ends
     frame_max_width: int = 1280
     jpeg_quality: int = 70
     api_version: str = "v1beta"

@@ -346,8 +346,8 @@ async def test_a_dropped_socket_reconnects_and_retries(rig):
 async def test_reconnect_gives_up_after_its_last_try(rig):
     r, s = await live(rig)
     r.conn.fail = 99
-    s.push(DROP); await spin(1500)
-    assert len(r.conn.configs) == 19 and not r.mgr.active and "live_audio.stop" in r.daemon.names()
+    s.push(DROP); await spin(3000)
+    assert len(r.conn.configs) == 37 and not r.mgr.active and "live_audio.stop" in r.daemon.names()
     assert r.daemon.huds[-1][1] == "error"
 
 

@@ -119,18 +119,21 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 - A locked screen ends the conversation (`system.status.screen_locked`, looked at once a second): an open microphone behind the
   lock would still run commands and open addresses.
 - gemini-4-live, as measured at LOW (15 Dec 2026): `interaction_status` arrives only with `turn_complete`; speech over a pending tool sends `tool_call_cancellation` without `interrupted`; a `realtime_input` text makes it speak, `send_client_content(turn_complete=False)` does not; its call ids are longer than a step id may be.
-- A dropped line (25 Dec 2026) is redialled one try at a time, the first at once, for `reconnect_window_s` = 15 s (before: three
-  tries, so a 3 s outage ended the conversation at 1.75 s). A try gets 5 s at most. An empty balance, a refused key or a used-up
-  quota ends it at once (`hopeless`). One try goes without the resume handle: after two refusals, or at the very end. Where
-  packets vanish (no error at all) the old three tries of 10 s each had lasted about 31 s: an outage of 15 to 30 s now ends it.
+- A dropped line (25 Dec 2026) is redialled one try at a time, the first at once, for `reconnect_window_s` = 30 s (before: three
+  tries, so a 3 s outage of failing dials ended the conversation at 1.75 s). A try gets 5 s at most, and after one that hung
+  the next starts at once. An empty balance, a refused key or a used-up quota ends it at once (`hopeless`). One try goes
+  without the resume handle: after two refusals, or at the very end. Do not shorten the 30 s: where packets vanish the old
+  tries of 10 s each survived outages up to 28.5 s, and these survive up to 29.75 s. Compared at every quarter second, none is
+  lost, returns are 0.46 s sooner on average, and 44 of 114 lengths are up to 0.75 s later (where a try happens to fall).
+  A given-up conversation now ends at 30.5 s (before: 31.7 s). "Not hearing you" is redrawn every 4 s until the line is back.
 - What is said while the line is down is sent on the new one, all at once, only if the gap was 2 s or less (`GAP_KEEP_S`):
   later it would be a command run late. A longer gap drops all of it, and the rest of a sentence under way until a pause, so
   that the end of a sentence is never acted on alone; the HUD says "not hearing you", then "say that again". A sentence under
   way at the drop is sent again from its start (2 s of it at most; longer ones are dropped whole).
 - Never kept or sent later (`_forget_audio`): after the kill switch, a mouse takeover, the end of the conversation, a locked
   screen, or with a question put during the gap (the model must not hear the answer to its own). The quick commands keep
-  working in a gap, and Gemini's call for the same words is answered "already done" as always. The longer redial and the 2 s
-  must stay inside `QUICK_KEEP_S`.
+  working in a gap, and Gemini's call for the same words is answered "already done" as always. The 2 s limit keeps that call
+  inside `QUICK_KEEP_S`.
 - Not tried against the real service: speech sent faster than real time after a gap, and whether a resumed session remembers
   half a sentence. If Gemini ignores the burst those words are lost, as they all were before; nothing is sent twice after a
   send fails. Not covered: what went into a frozen line in the 6 s before it was noticed. `evals/dropped_line.py` measures it.
