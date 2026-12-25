@@ -571,3 +571,16 @@ async def test_no_wake_up_when_the_mac_is_not_listening_for_commands(rig, monkey
     onset(r); await spin(100)
     assert r.daemon.wakes == []
     await r.mgr.stop_session()
+
+
+async def test_a_wake_up_cancelled_before_it_began_does_not_stop_the_next_ones(rig):
+    r, s = await live(rig)
+    onset(r)
+    for t in list(r.mgr._spawned):                          # the conversation ends in the same instant
+        t.cancel()
+    hush(r); await spin(50)
+    assert r.daemon.wakes == []
+    r.clock.advance(WAKE_IDLE_S)
+    onset(r); await spin(100)
+    assert len(r.daemon.wakes) == 1
+    await r.mgr.stop_session()

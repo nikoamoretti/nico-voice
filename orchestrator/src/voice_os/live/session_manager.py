@@ -745,11 +745,12 @@ class LiveSessionManager:
         if (self._waking or now - self._read_at < WAKE_IDLE_S or not self.active or self._asking() or self._halted
                 or self.orch.paused or self.model_hears_answers or self._quick_errors >= 2 or getattr(self.orch, "tier0", None) is None):
             return
-        self._waking, self._read_at = True, now
+        self._read_at = now
         self._spawn(self._wake_read())
 
     async def _wake_read(self) -> None:
         """What it "hears" in the silence is never looked at: no command, no log line, no answer, no count."""
+        self._waking = True                     # here, not by the caller: a task cancelled before it begins never reaches `finally`
         try:
             await self.daemon.call("speech.transcribe_pcm", timeout=5.0, pcm_b64=WAKE_CLIP)
         except Exception:  # noqa: BLE001  the real clip says what is wrong, if anything is
