@@ -24,6 +24,12 @@ final class EarconPlayer: @unchecked Sendable {
     var awake: Bool { queue.sync { engine?.isRunning == true } }
     private let rest: Double
     private let mayRest: @Sendable () -> Bool
+    // Queue ordering lets any ongoing teardown finish before mic setup starts.
+    // Count overlapping starts because permission and model loads can suspend.
+    private var startingMics = 0
+    func beginMicSetup() { queue.sync { startingMics += 1 } }
+    func endMicSetup() { queue.sync { startingMics -= 1 } }
+
     private var restDue = 0             // only the newest wait counts
     /// For the tests: each new engine before it starts, to silence it and choose where it plays.
     private let prepare: (@Sendable (AVAudioEngine, AVAudioPlayerNode) throws -> Void)?
@@ -100,7 +106,7 @@ final class EarconPlayer: @unchecked Sendable {
         let due = restDue
         queue.asyncAfter(deadline: .now() + seconds) { [weak self] in
             guard let self, restDue == due else { return }      // a later beep brought its own
-            if mayRest() { letGo() } else { restAfter(rest) }
+            if startingMics == 0 && mayRest() { letGo() } else { restAfter(rest) }
         }
     }
 

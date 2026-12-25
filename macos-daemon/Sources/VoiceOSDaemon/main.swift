@@ -275,6 +275,8 @@ final class Daemon {
     // MARK: live audio
 
     private func startLiveAudio(_ p: JObj, _ conn: UnixSocketServer.Connection) async throws -> JObj {
+        earcons.beginMicSetup()
+        defer { earcons.endMicSetup() }
         if gate.paused { throw RPCError.paused() }
         liveEpoch += 1
         let epoch = liveEpoch
@@ -325,6 +327,8 @@ final class Daemon {
     /// An abort must leave the local recogniser listening, or "resume" could never be heard. A device that is still
     /// busy just after voice processing lets go gets a few tries.
     private func resumeLocalMics() async {
+        earcons.beginMicSetup()
+        defer { earcons.endMicSetup() }
         for attempt in 1...5 {
             guard liveOwner == nil, resumeSpeechMic || resumePipelineMic else { return }
             do {
@@ -536,6 +540,8 @@ final class Daemon {
             return JObj(["ok": true, "armed": takeover.armed])
 
         case "audio.start":
+            earcons.beginMicSetup()
+            defer { earcons.endMicSetup() }
             if liveOwner != nil { throw RPCError.failed("live audio has the microphone; call live_audio.stop first") }
             let srv = server!
             let spk = speaker, ear = earcons
@@ -555,6 +561,8 @@ final class Daemon {
             return JObj(["ok": true])
 
         case "speech.start":
+            earcons.beginMicSetup()
+            defer { earcons.endMicSetup() }
             if speech == nil { speech = makeSpeech(p) }
             let wantsMic = p.bool("mic") ?? true
             try await speech!.start(withMic: wantsMic && liveOwner == nil)

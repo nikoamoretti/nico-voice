@@ -146,7 +146,13 @@ enum SelfTest {
         held.play(.exec)
         try? await Task.sleep(nanoseconds: 1_000_000_000)
         let one = held.awake && made.value == 1
+        held.beginMicSetup()
+        held.beginMicSetup()
         talking.with { $0 = false }
+        held.endMicSetup()
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        check("engine cannot rest during overlapping microphone starts", held.awake)
+        held.endMicSetup()
         for _ in 0..<20 where held.awake { try? await Task.sleep(nanoseconds: 100_000_000) }
         check("the earcon engine stays through a conversation and rests after it, with no beep needed", stayed && one && !held.awake,
               "stayed=\(stayed) one engine=\(one) let go=\(!held.awake)")
