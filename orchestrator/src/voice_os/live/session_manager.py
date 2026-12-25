@@ -682,8 +682,8 @@ class LiveSessionManager:
         await self.stop_session(reason, quiet=True)
 
     async def _screen_locked(self) -> bool:
-        try:
-            return bool((await self.daemon.call("system.status", timeout=3)).get("screen_locked"))
+        try:     # only the lock: the whole status holds the daemon's main thread 34 ms. A daemon that does not know `only` answers in full
+            return bool((await self.daemon.call("system.status", timeout=3, only=["screen_locked"])).get("screen_locked"))
         except Exception:  # noqa: BLE001  unknown is not locked: the other limits still apply
             return False
 

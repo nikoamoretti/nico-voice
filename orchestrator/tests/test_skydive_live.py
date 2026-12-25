@@ -545,6 +545,34 @@ async def test_locking_the_mac_ends_the_conversation(rig):
     assert not r.mgr.active and r.mgr.stats.closes[-1] == "locked" and "live_audio.stop" in r.orch.daemon.names()
 
 
+async def test_a_look_that_fails_is_not_a_lock_and_the_next_one_still_sees_it(rig):
+    """A daemon restarting, or an older one that knows no `only` and answers in full."""
+    r, s = await live(rig)
+    call, answers = r.orch.daemon.call, [ConnectionError("daemon restarting"), {"paused": False, "screen_locked": True, "mic": "authorized"}]
+
+    async def status(method, timeout=10.0, **kw):
+        if method != "system.status":
+            return await call(method, timeout=timeout, **kw)
+        a = answers.pop(0)
+        if isinstance(a, Exception):
+            raise a
+        return a
+    r.orch.daemon.call = status
+    r.clock.advance(1); await r.mgr.tick()
+    assert r.mgr.active
+    r.clock.advance(1); await r.mgr.tick()
+    assert not r.mgr.active and r.mgr.stats.closes[-1] == "locked"
+
+
+async def test_the_lock_is_looked_at_without_asking_for_the_rest_of_the_status(rig):
+    """The full status asks macOS about two permissions: 34 ms of the daemon's main thread, once a second."""
+    r, s = await live(rig)
+    r.daemon.calls.clear()
+    r.clock.advance(1); await r.mgr.tick()
+    assert [kw for m, kw in r.daemon.calls if m == "system.status"] == [{"only": ["screen_locked"]}]
+    await r.mgr.stop_session()
+
+
 @pytest.mark.parametrize("before, after", [("delete that one", ""), ("delete", " that one")])
 async def test_an_interruption_does_not_throw_away_the_words_that_caused_it(rig, before, after):
     """An unnamed button pressed for "delete that one" is asked about, however the transcript and the interruption interleave."""

@@ -124,6 +124,10 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
   code, `bare_stop`): told to stop, the model sometimes called all the cancelled ones again.
 - A locked screen ends the conversation (`system.status.screen_locked`, looked at once a second): an open microphone behind the
   lock would still run commands and open addresses.
+  The look asks `system.status {only: ["screen_locked"]}`. In full it asks macOS about the microphone and screen-recording
+  permissions, on the daemon's main thread: 35 to 38 ms a time, 2 s of every minute, so every other request waited behind it
+  (24 Dec 2026, `evals/status_bench.py`: now 0.6 to 1.6 ms; tccd about 950 to 1,300 ms of CPU a minute before, 180 to 250 after,
+  170 with no look at all). Keys and clicks never waited: the event taps have their own thread. Do not poll the full status.
 - gemini-4-live, as measured at LOW (15 Dec 2026): `interaction_status` arrives only with `turn_complete`; speech over a pending tool sends `tool_call_cancellation` without `interrupted`; a `realtime_input` text makes it speak, `send_client_content(turn_complete=False)` does not; its call ids are longer than a step id may be.
 - Video (`_current_video_interval`): `video_fps` idle, `video_burst_fps` for `video_burst_window_s` after speech, a tool call
   or a mutation, and a sliding cap of `video_max_frames_per_minute` automatic frames (checked before any capture is asked

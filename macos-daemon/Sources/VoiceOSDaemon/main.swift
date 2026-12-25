@@ -658,21 +658,27 @@ final class Daemon {
             return JObj(["ok": true])
 
         case "system.status":
-            return JObj([
-                "paused": gate.paused, "pending_actions": executor.pending,
-                "kill_switch_installed": kill.isInstalled, "ax_trusted": AXTreeBridge.isTrusted(),
-                "display_awake": ScreenCapture.displayAwake, "screen_recording": CGPreflightScreenCaptureAccess(), "mic": AudioPipeline.micStatus(),
-                "screen_locked": (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false,
-                "audio_running": audio.isRunning, "hud_visible": hud.visible, "hud_badge": hud.badge,
-                "ptt_installed": ptt.isInstalled, "ptt_hotkey": ptt.keyName, "speech_running": await speech?.isRunning ?? false,
-                "private_skylight": perms.privateSkylight,
-                "live_audio": liveAudio.isRunning, "live_aec": liveAudio.aec, "takeover_armed": kill.mouseTakeoverArmed,
-                "toggle": ptt.toggle.rawValue, "toggle_key": ptt.toggleKeyName, "hold_to_talk": ptt.holdToTalk, "last_earcon": earcons.lastPlayed?.rawValue ?? NSNull(),
-                "menubar_state": menuBar.state.rawValue,
-                "voice_replies": voiceReplies,
-                "reply_mode": voiceReplies ? "voice" : "text",
-                "rss_mb": Double(residentBytes()) / 1_048_576,
-            ])
+            // `only` names the fields wanted, and nothing else is worked out: the two permissions asked of macOS take 34 ms of this
+            // thread, and the lock is looked at once a second. A name not listed here is left out.
+            let only = (p["only"] as? [String]).map(Set.init)
+            var d: [String: Any] = [:]
+            func give(_ key: String, _ value: @autoclosure () -> Any) { if only?.contains(key) ?? true { d[key] = value() } }
+            give("paused", gate.paused); give("pending_actions", executor.pending)
+            give("kill_switch_installed", kill.isInstalled); give("ax_trusted", AXTreeBridge.isTrusted())
+            give("display_awake", ScreenCapture.displayAwake); give("screen_recording", CGPreflightScreenCaptureAccess()); give("mic", AudioPipeline.micStatus())
+            give("screen_locked", (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false)
+            give("audio_running", audio.isRunning); give("hud_visible", hud.visible); give("hud_badge", hud.badge)
+            give("ptt_installed", ptt.isInstalled); give("ptt_hotkey", ptt.keyName)
+            if only?.contains("speech_running") ?? true { d["speech_running"] = await speech?.isRunning ?? false }   // an autoclosure cannot wait
+            give("private_skylight", perms.privateSkylight)
+            give("live_audio", liveAudio.isRunning); give("live_aec", liveAudio.aec); give("takeover_armed", kill.mouseTakeoverArmed)
+            give("toggle", ptt.toggle.rawValue); give("toggle_key", ptt.toggleKeyName); give("hold_to_talk", ptt.holdToTalk)
+            give("last_earcon", earcons.lastPlayed?.rawValue as Any? ?? NSNull())
+            give("menubar_state", menuBar.state.rawValue)
+            give("voice_replies", voiceReplies)
+            give("reply_mode", voiceReplies ? "voice" : "text")
+            give("rss_mb", Double(residentBytes()) / 1_048_576)
+            return JObj(d)
 
         case "system.shutdown":
             Task { @MainActor in
