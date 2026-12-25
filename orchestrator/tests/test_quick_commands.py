@@ -571,7 +571,7 @@ async def test_no_wake_up_when_the_mac_is_not_listening_for_commands(rig, monkey
     elif state == "no_recogniser":
         r.mgr.model_hears_answers = True
     elif state == "off":
-        r.mgr._ear = None
+        r.mgr.s.quick_commands = False
     else:
         await r.mgr.abort()
     onset(r); await spin(100)

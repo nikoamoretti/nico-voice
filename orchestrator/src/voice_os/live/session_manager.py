@@ -753,7 +753,8 @@ class LiveSessionManager:
         would lose a quick command its head start, so it is given silence to read while the sentence is still being said. Not after a
         slow one: on a busy Mac it is still running when the clip arrives, which then misses its time (25 Dec 2026)."""
         now = self.clock()
-        if (self._waking or (self._wake_slow and not probe) or now - self._read_at < WAKE_IDLE_S or not self.active or self._asking() or self._halted
+        if (not self.s.quick_commands or self._waking or (self._wake_slow and not probe) or now - self._read_at < WAKE_IDLE_S
+                or not self.active or self._asking() or self._halted
                 or self.orch.paused or self.model_hears_answers or self._quick_errors >= 2 or getattr(self.orch, "tier0", None) is None):
             return
         self._read_at = self._woke_at = now
