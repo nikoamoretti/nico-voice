@@ -149,10 +149,9 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
   to Chromium 14x, is off unless a field trial sets it); not yet checked on a real app. So the once-per-process first walk
   goes by what the app is, not by whether it took `AXManualAccessibility`: Chrome refuses it. A Chromium walk after 30 s with
   no read that finds under 5 controls is walked again 150 ms later. `--selftest` counts the walks. `evals/world_random.sh`
-  drives the old and new reader through thousands of made-up sequences and fails on an out-of-date tree. `evals/world_real.sh`
-  measures both on the real screen (idle cost, and a read after 60 s unread) with two small readers built from the old and new
-  sources and no daemon, so it can run while somebody is at the Mac; they write nothing to any app (not
-  `AXManualAccessibility` either). Not yet run unlocked.
+  drives the old and new reader through thousands of made-up sequences and fails on an out-of-date tree. Measured on made-up
+  apps only, never on the owner's everyday apps: idle cost on real apps and a real Chromium after a long quiet are not
+  measured, and a check of either uses a test app or test browser, never the owner's.
 - The daemon leaves only when no picture is being taken (`Capturing.finish`). Stopped in the middle of one, macOS cannot tell who
   asked and shows the user "allow … to record the screen" (24 Dec 2026).
 - If the daemon goes away the orchestrator says so and exits. File locks are held for one step, never for a whole task.
