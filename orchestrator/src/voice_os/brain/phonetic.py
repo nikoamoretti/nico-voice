@@ -125,21 +125,30 @@ def _is_subseq(small: str, big: str) -> bool:
     return all(c in it for c in small)
 
 
+def _forms(text: str) -> tuple[str, str, str]:
+    """What a score is worked out from: the cleaned text and its two phrase codes."""
+    return (_clean(text), *phrase_codes(text))
+
+
 def phonetic_score(spoken: str, target: str) -> float:
     """0..1. Dominated by the Double-Metaphone code similarity, nudged by plain text similarity."""
-    sa, sb = phrase_codes(spoken)
-    ta, tb = phrase_codes(target)
+    return _score(_forms(spoken), _forms(target))
+
+
+def _score(spoken: tuple[str, str, str], target: tuple[str, str, str]) -> float:
+    said, sa, sb = spoken
+    named, ta, tb = target
     if not (sa and ta):
         return 0.0
     code = max(fuzz.ratio(x, y) for x in {sa, sb} for y in {ta, tb}) / 100.0
     if sa[0] != ta[0] and sb[0] != tb[0] and sa[0] != tb[0] and sb[0] != ta[0]:
         code *= 0.6                      # different first sound: very unlikely to be the same word
-    text = fuzz.ratio(_clean(spoken), _clean(target)) / 100.0
+    text = fuzz.ratio(said, named) / 100.0
     score = 0.75 * code + 0.25 * text
     # one swallowed sound ("comb" for "chrome": K-M for K-R-M): same first sound, one code letter dropped
     for x in {sa, sb}:
         for y in {ta, tb}:
-            if len(_clean(spoken).replace(' ', '')) >= 4 and len(x) >= 2 and len(y) == len(x) + 1 and x[0] == y[0] and _is_subseq(x, y):
+            if len(said.replace(' ', '')) >= 4 and len(x) >= 2 and len(y) == len(x) + 1 and x[0] == y[0] and _is_subseq(x, y):
                 score = max(score, 0.74)
     return score
 
@@ -169,8 +178,17 @@ class PhoneticAppIndex:
                 # Leading 2-word prefix (e.g. "SuperNicoPrivate" -> "super nico")
                 if len(words) >= 3:
                     self.variants.append((" ".join(words[:2]), a))
+        # Cleaned and encoded here, not on every request (most of its time). Keyed by the string alone, so never out of date.
+        self._made: dict[str, tuple[str, str, str]] = {}
+        for text, app in self.variants:
+            self._form(text), self._form(app)
         self.synonyms = {_clean(k): v for k, v in (synonyms or {}).items()}
         self.confusions = {_clean(k): v for k, v in (confusions or {}).items()}
+
+    def _form(self, text: str) -> tuple[str, str, str]:
+        if (made := self._made.get(text)) is None:
+            made = self._made[text] = _forms(text)
+        return made
 
     def _to_app(self, name: str) -> str | None:
         if name.lower() in self.by_lower:
@@ -190,11 +208,11 @@ class PhoneticAppIndex:
             if text == s:
                 return PhoneticHit(app, 1.0, "exact")
         best: dict[str, float] = {}
-        said = s.split()
+        said, heard = s.split(), _forms(s)
         for text, app in self.variants:
-            if text != _clean(app) and text in said and len(said) > 1:
+            if text != self._form(app)[0] and text in said and len(said) > 1:
                 continue                    # "private key": that word is part of the name, the other one says it is something else
-            sc = phonetic_score(s, text)
+            sc = _score(heard, self._form(text))
             if sc > best.get(app, 0.0):
                 best[app] = sc
         if not best:
@@ -211,10 +229,10 @@ class PhoneticAppIndex:
         s = " ".join(t for t in _clean(spoken).split() if t not in _STOP)
         if not s:
             return []
-        words = set(s.split())
+        words, heard = set(s.split()), _forms(s)
         best: dict[str, float] = {}
         for text, app in self.variants:
-            sc = phonetic_score(s, text)
+            sc = _score(heard, self._form(text))
             if words & set(text.split()):
                 sc = max(sc, 0.7)
             if sc > best.get(app, 0.0):
