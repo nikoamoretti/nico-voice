@@ -142,7 +142,9 @@ final class HUDPanel {
         let wrapped = detail.split(separator: "\n", omittingEmptySubsequences: false).reduce(0) { $0 + max(1, Int((Double($1.count) / 56).rounded(.up))) }
         let lines = max(1, min(8, wrapped))
         let h: CGFloat = detail.isEmpty ? 48 : 46 + CGFloat(lines) * 15
-        let w = min(vf.width, Self.width(badge: badge, detail: detail, style: style))
+        var asked = Self.width(badge: badge, detail: detail, style: style)
+        if asked < 440, titleLabel.intrinsicContentSize.width > asked - 100 { asked = 440 }     // the compact pill has 160 points for words
+        let w = min(vf.width, asked)
         let x = vf.midX - w / 2
         // Left to itself the panel grows with its title, 3,000 points for a long reply. Only a question and the stop banner may, up to
         // the edge of the screen: what they say is worth more than their shape.

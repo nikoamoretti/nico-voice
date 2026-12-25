@@ -18,7 +18,7 @@ extension SelfTest {
                         for detail in ["", "read the page"] {
                             hud.lay(title: text, detail: detail, style: style, badge: badge, in: vf)
                             let at = hud.laidOut, what = "\(style.rawValue) \(badge) text \(i) on \(Int(vf.width)): \(Int(at.panel.width)) wide"
-                            let asked = min(vf.width, HUDPanel.width(badge: badge, detail: detail, style: style))
+                            let asked = min(vf.width, i > 1 && style != .kill ? 440 : HUDPanel.width(badge: badge, detail: detail, style: style))
                             // a question and the stop banner may take what their words need, the others never
                             if style != .confirm && style != .kill && abs(at.panel.width - asked) > 0.5 { wide.append(what) }
                             if !vf.insetBy(dx: -0.5, dy: -0.5).contains(at.panel) { off.append(what) }
@@ -37,6 +37,12 @@ extension SelfTest {
         let spoken = hud.laidOut
         hud.lay(title: long, detail: "", style: .running, badge: "LIVE", in: screens[0])
         check("HUD: a spoken reply shows its newest words, any other title its first", spoken.cutsStart && spoken.panel.width == 440 && !hud.laidOut.cutsStart, "")
+
+        hud.lay(title: "“scroll down”", detail: "", style: .running, badge: "LIVE", in: screens[0])
+        let short = hud.laidOut
+        hud.lay(title: "“open the harbour timetable and read it”", detail: "", style: .running, badge: "LIVE", in: screens[0])
+        check("HUD: a few words keep the compact pill, a sentence gets the room it needs",
+              short.panel.width == 260 && short.wholeTitle && hud.laidOut.panel.width == 440 && hud.laidOut.wholeTitle, "")
 
         // The longest question the orchestrator writes: 40 characters of a label, 50 of a command.
         var cut: [String] = []
