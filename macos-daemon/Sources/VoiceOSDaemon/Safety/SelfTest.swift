@@ -481,6 +481,7 @@ extension SelfTest {
 
         await worldRaces(check)
         await worldGate(check)
+        await worldPrime(check)
     }
 }
 
@@ -552,5 +553,19 @@ extension SelfTest {
         check("ax: a nameless control that has a name now is refused", !ActionExecutor.stillThatControl(expected: "", now: { "Send" })
               && ActionExecutor.stillThatControl(expected: "", now: { "" }) && ActionExecutor.stillThatControl(expected: nil, now: { "Send" })
               && !ActionExecutor.stillThatControl(expected: "Next", now: { "Send" }), "")
+    }
+}
+
+extension SelfTest {
+    /// Chrome turns `AXManualAccessibility` down (only Electron has it) and is still a browser that builds its tree when asked.
+    @MainActor static func worldPrime(_ check: (String, Bool, String) -> Void) async {
+        let walks = Locked<Int>(0)
+        let world = WorldStateDaemon(ax: AXTreeBridge(), build: { _ in walks.with { $0 += 1 }; return ([], true) })
+        world.looksChromium = { _ in true }                 // this process takes no AXManualAccessibility either
+        for _ in 0..<3 {
+            world.cameForward(NSRunningApplication.current)
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        check("world: a Chromium app that refuses the setting is still walked once", walks.value == 1, "walks=\(walks.value)")
     }
 }

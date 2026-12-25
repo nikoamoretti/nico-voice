@@ -72,6 +72,7 @@ final class WorldStateDaemon {
     var onChange: (@Sendable (_ reason: String) -> Void)?
     var isPaused: @Sendable () -> Bool = { false }
     var isHidden: @Sendable (NSRunningApplication) -> Bool = { _ in false }
+    var looksChromium: (NSRunningApplication) -> Bool = AXTreeBridge.isChromiumLike    // a variable for the self-test
 
     nonisolated init(ax: AXTreeBridge, build: Walk? = nil) {
         self.ax = ax
@@ -131,7 +132,10 @@ final class WorldStateDaemon {
     // MARK: sources
 
     private func frontmostChanged() {
-        guard let app = NSWorkspace.shared.frontmostApplication else { return }
+        if let app = NSWorkspace.shared.frontmostApplication { cameForward(app) }
+    }
+
+    func cameForward(_ app: NSRunningApplication) {
         // Re-apply AXManualAccessibility for Chromium/Electron on every PID change.
         let chromium = ax.enableManualAccessibility(for: app)
         let hidden = isHidden(app)
@@ -148,7 +152,8 @@ final class WorldStateDaemon {
         refreshWindowOnly()
         changed("frontmost")
         // Chromium builds its tree when it is first asked: ask once per process, so that the first command finds it built.
-        if chromium, primed.insert(app.processIdentifier).inserted {
+        // Asked by what the app is, not by whether it took AXManualAccessibility: Chrome refuses that and builds on demand too.
+        if looksChromium(app), primed.insert(app.processIdentifier).inserted {
             let st = state, walk = build
             axQueue.asyncAfter(deadline: .now() + 0.12) { Self.read(st, walk) }
         }
