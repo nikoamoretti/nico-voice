@@ -86,6 +86,7 @@ enum SelfTest {
         let hk = ActionExecutor.parseHotkey("cmd+shift+4")
         check("hotkey parse cmd+shift+4", hk != nil && hk!.flags.contains(.maskCommand) && hk!.flags.contains(.maskShift))
         check("hotkey parse rejects unknown key", ActionExecutor.parseHotkey("cmd+nonsensekey") == nil)
+        await scriptHostChecks { check($0, $1, $2) }
 
         let quiet = [Float](repeating: 0.001, count: 4800), word = [Float](repeating: 0.5, count: 8000)
         check("short clips lose their leading quiet", LocalSpeechEngine.trimLead(quiet + word).count == 8640 && LocalSpeechEngine.trimLead(word).count == 8000)

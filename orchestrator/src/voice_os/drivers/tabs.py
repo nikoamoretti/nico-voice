@@ -43,6 +43,32 @@ READ_CHROMIUM_JS = ('var w=c.windows[0],t=w.activeTab,r=null,e="";try{r=t.execut
                     'return JSON.stringify({url:t.url()||"",title:t.title()||"",page:r,err:e})})()')
 READ_SAFARI_JS = ('var w=c.windows[0],t=w.currentTab,r=null,e="";try{r=c.doJavaScript(%s,{in:t})}catch(x){e=String(x)}'
                   'return JSON.stringify({url:t.url()||"",title:t.name()||"",page:r,err:e})})()')
+# Back, forward, reload: the address and the order in one script (each call to the browser is a round trip). A browser that
+# refuses the order still says where it was, so the menu key can be checked against it.
+NAV_JS = 'var t=c.windows[0].%s,u=null,x="";%stry{%s}catch(e){x=String(e)}return JSON.stringify({url:u,err:x})})()'
+READ_URL_JS = 'try{u=t.url()||""}catch(e){}'
+NAV_WAITS = (0.03, 0.03, 0.04, 0.1, 0.2, 0.25, 0.25, 0.3, 0.3)          # 1.5 s in all; most pages change at once
+# The tab beside the one in front, from the front window alone: its ids (Safari: addresses by position), the switch, and the
+# name of where it went, in one script. `to` is the new position. A window that cannot be read is said in the answer; a
+# switch that fails is the script's own error.
+TO_JS = {"next": "(at+1)%n", "right": "(at+1)%n", "previous": "(at+n-1)%n", "left": "(at+n-1)%n", "first": "0", "last": "n-1"}
+STEP_JS = {
+    "chromium": ('var w,d,at,n,to,t,got;try{w=c.windows[0];d=w.tabs.id().map(String);at=d.indexOf(String(w.activeTab.id()));'
+                 'n=d.length;if(at<0||n<2)return JSON.stringify({n:n,at:at});to=%s;t=w.tabs[to];'
+                 'got={n:n,at:at,to:to,id:d[to],title:t.title()||"",url:t.url()||""}}'
+                 'catch(e){try{if(!c.windows.length)return "null"}catch(x){}return JSON.stringify({unread:1})}'
+                 '%s;return JSON.stringify(got)})()'),
+    "safari": ('var w=null,at,u,n,to,t,got;try{var ws=c.windows();for(var i=0;i<ws.length&&!w;i++){'
+               'try{at=ws[i].currentTab().index()-1;w=ws[i]}catch(e){}}'                 # its settings window has no tabs
+               'if(!w)return "null";u=w.tabs.url();n=u.length;if(n<2)return JSON.stringify({n:n,at:at});'
+               'to=%s;t=w.tabs[to];got={n:n,at:at,to:to,url:u[to]||"",title:t.name()||""}}'
+               'catch(e){return JSON.stringify({unread:1})}'
+               'if((t.url()||"")!==got.url)throw new Error("the tabs moved");w.currentTab=t;w.index=1;return JSON.stringify(got)})()'),
+}
+SELECT_JS = {"Arc": "w.tabs.byId(d[to]).select()", "chromium": "w.activeTabIndex=to+1"}
+FRONT_TAB_JS = {"chromium": 'return JSON.stringify(String(c.windows[0].activeTab.id()))})()',
+                "safari": ('var ws=c.windows();for(var i=0;i<ws.length;i++){try{return JSON.stringify(ws[i].currentTab().url()||"")}'
+                           'catch(e){}}return "null"})()')}
 FRONT_URL_JS = {"chromium": 'return JSON.stringify(c.windows[0].activeTab.url()||"")})()',
                 "safari": 'return JSON.stringify(c.windows[0].currentTab.url()||"")})()'}
 NAV = {"back": ("goBack", "history.back()", "cmd+["), "forward": ("goForward", "history.forward()", "cmd+]"),
@@ -68,9 +94,15 @@ class Tab:
     front: bool
 
 
+async def _jxa(daemon: Any, script: str, timeout: float = 15) -> Any:
+    """One of this file's own scripts. `warm`: the daemon may hand it to the script host it keeps running (8 ms a request,
+    against 190 for a new osascript). Scripts a model writes never say so. An older daemon ignores it."""
+    return await daemon.call("jxa.run", script=script, isolated=True, warm=True, timeout=timeout)
+
+
 async def _list_one(daemon: Any, browser: str, front_app: str | None) -> list[Tab]:
     script = HEAD_JS % browser + (SAFARI_JS if browser == "Safari" else CHROMIUM_JS)
-    r = await daemon.call("jxa.run", script=script, isolated=True, timeout=15)
+    r = await _jxa(daemon, script)
     wins = [w for w in json.loads(r.get("output") or "null") or [] if w]
     return [Tab(browser, str(t["w"]), str(t["t"]), str(t.get("title") or ""), str(t.get("url") or ""), bool(t.get("active")),
                 i == 0 and browser == front_app) for i, w in enumerate(wins) for t in w]
@@ -193,11 +225,11 @@ async def close_tab(daemon: Any, name: str, front_app: str | None, sites: Mappin
         browsers = [str(front_app)]
     tabs, failed = await list_tabs(daemon, browsers, front_app)
     if front_app in failed or (failed and not tabs):    # never close a look-alike elsewhere because the one in view is unreadable
-        raise TabError(f"couldn't read the tabs of {', '.join(failed)}. Check System Settings > Privacy & Security > Automation")
+        raise _unreadable(failed)
     if not tabs:
         raise TabError("no browser tab is open")
     t = pick(name, tabs, sites)
-    await daemon.call("jxa.run", script=close_script(t), isolated=True, timeout=15)
+    await _jxa(daemon, close_script(t))
     after = await _list_one(daemon, t.browser, front_app)
     if t.browser == "Safari":                            # no ids to look for: there must be one fewer of that page
         still = sum(x.url == t.url and x.title == t.title for x in after) >= sum(
@@ -259,18 +291,39 @@ def spoken_direction(name: str) -> str:
     return ws[0] if len(ws) == 1 and ws[0] in DIRECTIONS else ""
 
 
-def beside(direction: str, tabs: list[Tab]) -> tuple[Tab, str]:
+def _unreadable(browsers: Sequence[str]) -> TabError:
+    return TabError(f"couldn't read the tabs of {', '.join(browsers)}. Check System Settings > Privacy & Security > Automation")
+
+
+async def _switch_beside(daemon: Any, direction: str, browser: str) -> dict[str, Any]:
     """The tab next to the one in front, in the order the window shows them, going round at the ends like ctrl+tab."""
     if direction not in DIRECTIONS:
         raise TabError("direction must be next, previous, first or last")
-    row = [t for t in tabs if t.front]
-    at = next((i for i, t in enumerate(row) if t.active), None)
-    if at is None:
+    family = _family(browser)
+    select = () if family == "safari" else (SELECT_JS.get(browser, SELECT_JS["chromium"]),)
+    try:
+        r = await _jxa(daemon, HEAD_JS % browser + STEP_JS[family] % (TO_JS[direction], *select))
+    except Exception as e:  # noqa: BLE001
+        if STOPPED.search(str(e)):
+            raise TabError(str(e)) from None
+        if "osascript exit 1:" in str(e):                # the switch itself failed: its own words
+            raise
+        raise _unreadable([browser]) from None          # no answer at all
+    got = json.loads(r.get("output") or "null")
+    if got and got.get("unread"):
+        raise _unreadable([browser])
+    if not got or not got["n"]:
+        raise TabError("no browser tab is open")
+    if got["at"] < 0:
         raise TabError("a browser isn't in front. Say which tab, for example “switch to the Gmail tab”")
-    if len(row) == 1:
+    if got["n"] == 1:
         raise TabError("it is the only tab in this window")
-    to = {"first": 0, "last": len(row) - 1}.get(direction, (at + DIRECTIONS[direction]) % len(row))
-    return row[to], f" (tab {to + 1} of {len(row)})"
+    await daemon.call("app.open", name=browser)
+    after = json.loads((await _jxa(daemon, HEAD_JS % browser + FRONT_TAB_JS[family])).get("output") or "null")
+    if after != got["url" if family == "safari" else "id"]:
+        raise TabError(f"{browser} did not bring that tab to the front")
+    name = _plain(got["title"], 60) or _safe_url_label(got["url"])
+    return {"ok": True, "output": f"switched to {name} in {SHORT.get(browser, browser)} (tab {got['to'] + 1} of {got['n']})"}
 
 
 def next_of_site(name: str, tabs: list[Tab], sites: Mapping[str, str]) -> tuple[Tab, str] | None:
@@ -296,17 +349,16 @@ async def switch_tab(daemon: Any, name: str, front_app: str | None, sites: Mappi
     if direction:
         if (asked_in or front_app or "") not in browsers:
             raise TabError("a browser isn't in front. Say which tab, for example “switch to the Gmail tab”")
-        browsers = [str(asked_in or front_app)]
+        return await _switch_beside(daemon, direction, str(asked_in or front_app))
     elif not clean_name(name):
         raise TabError("say which tab, for example “switch to the Gmail tab”")
     tabs, failed = await list_tabs(daemon, browsers, asked_in or front_app)
     if failed and not tabs:
-        raise TabError(f"couldn't read the tabs of {', '.join(failed)}. Check System Settings > Privacy & Security > Automation")
+        raise _unreadable(failed)
     if not tabs:
         raise TabError("no browser tab is open")
-    t, where = (beside(direction, tabs) if direction else
-                next_of_site(name, tabs, sites) or (pick(name, tabs, sites, verb="switch"), ""))
-    await daemon.call("jxa.run", script=switch_script(t), isolated=True, timeout=15)
+    t, where = (next_of_site(name, tabs, sites) or (pick(name, tabs, sites, verb="switch"), ""))
+    await _jxa(daemon, switch_script(t))
     await daemon.call("app.open", name=t.browser)
     after = await _list_one(daemon, t.browser, t.browser)
     first = [x for x in after if x.front] or after[:0]
@@ -339,7 +391,7 @@ async def read_page(daemon: Any, front_app: str | None, browsers: Sequence[str] 
     title, label, why = "", "", ""
     if front in browsers:
         try:
-            r = await daemon.call("jxa.run", script=read_script(front), isolated=True, timeout=15)
+            r = await _jxa(daemon, read_script(front))
             got = json.loads(r.get("output") or "null")
         except Exception as e:  # noqa: BLE001  e.g. JavaScript from Apple Events is off: read the pixels instead
             if STOPPED.search(str(e)):
@@ -367,7 +419,7 @@ async def read_page(daemon: Any, front_app: str | None, browsers: Sequence[str] 
 # -- back, forward, reload --------------------------------------------------------------------------------------------------
 async def _front_url(daemon: Any, browser: str) -> str | None:
     try:
-        r = await daemon.call("jxa.run", script=HEAD_JS % browser + FRONT_URL_JS[_family(browser)], isolated=True, timeout=10)
+        r = await _jxa(daemon, HEAD_JS % browser + FRONT_URL_JS[_family(browser)], timeout=10)
         return json.loads(r.get("output") or "null")
     except Exception:  # noqa: BLE001
         return None
@@ -380,23 +432,31 @@ async def browser_nav(daemon: Any, action: str, front_app: str | None, browsers:
     if not front_app or front_app not in browsers:
         raise TabError("no browser is in front")
     method, js, keys = NAV[action]
-    before = await _front_url(daemon, front_app) if action != "reload" else None
+    read = READ_URL_JS if action != "reload" else ""
     if front_app == "Safari":
-        script = (HEAD_JS % "Safari" + f'c.doJavaScript({json.dumps(js)},{{in:c.windows[0].currentTab}});return "ok"}})()')
+        script = NAV_JS % ("currentTab", read, f"c.doJavaScript({json.dumps(js)},{{in:t}})")
     else:
-        script = HEAD_JS % front_app + f'c.windows[0].activeTab.{method}();return "ok"}})()'
+        script = NAV_JS % ("activeTab", read, f"t.{method}()")
+    before, how = None, "script"
     try:
-        await daemon.call("jxa.run", script=script, isolated=True, timeout=15)
-        how = "script"
-    except Exception as e:  # noqa: BLE001  Apple Events JavaScript off (Safari) or a browser without the command: the menu key
+        got = json.loads((await _jxa(daemon, HEAD_JS % front_app + script)).get("output") or "null")
+    except Exception as e:  # noqa: BLE001
         if STOPPED.search(str(e)):
             raise TabError(str(e)) from None
+        # The browser may already have acted before we lost the reply.
+        raise TabError(f"could not confirm {action} in {front_app}") from None
+    if not isinstance(got, dict) or "err" not in got:
+        raise TabError("no usable answer from the browser")
+    before, why = got.get("url"), got["err"]
+    if why:
+        if front_app != "Safari" or not JS_OFF.search(str(why)):
+            raise TabError(f"could not confirm {action} in {front_app}")
         await daemon.call("hid.hotkey", keys=keys)
         how = "keys"
     if action == "reload":
         return {"ok": True, "output": "reloaded", "via": how}
-    for _ in range(6):                                   # the address changes as soon as the browser starts the navigation
-        await sleep(0.25)
+    for wait in NAV_WAITS:                               # the address changes as soon as the browser starts the navigation
+        await sleep(wait)
         after = await _front_url(daemon, front_app)
         if before is None or after is None:              # the address could not be read: say what was done, not more
             return {"ok": True, "output": f"asked the browser to go {action}", "via": how}

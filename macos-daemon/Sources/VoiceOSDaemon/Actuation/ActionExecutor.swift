@@ -53,16 +53,19 @@ final class ActionExecutor: @unchecked Sendable {
     /// A click ripple on the overlay where a press or click really landed (after the events were posted).
     var onRipple: (@Sendable (Double, Double) -> Void)?
     private let jxa: JXARunner
+    private let host: ScriptHost
 
     @MainActor init(ax: AXTreeBridge, perms: Permissions, gate: AbortGate, children: ChildRegistry, takeover: Takeover = Takeover()) {
         self.ax = ax; self.perms = perms; self.gate = gate; self.children = children; self.takeover = takeover
         self.jxa = JXARunner()
+        let host = ScriptHost(spawned: { children.add($0) })
+        self.host = host
     }
 
     var pending: Int { pendingCount.value }
     private let scripts = Locked<[Process]>([])
     /// A script already typing or clicking in its own process does not look at the gate: end it.
-    func cancelScripts() { scripts.with { list in for p in list where p.isRunning { p.terminate() }; list.removeAll() } }
+    func cancelScripts(hostToo: Bool = false) { scripts.with { list in for p in list { Bounded.end(p) }; list.removeAll() }; host.stop(idleToo: hostToo) }
 
     /// Serialise work; anything still queued when the kill switch trips or the person takes the mouse is discarded unrun.
     /// `reading` work moves nothing, so a takeover does not refuse it.
@@ -112,7 +115,8 @@ final class ActionExecutor: @unchecked Sendable {
         perms.isAppDenied(name) ? "app '\(name)' is in denied_apps" : "app '\(name)' is not in allowed_apps"
     }
 
-    func runJXA(_ source: String, isolated: Bool, timeoutMs: Int) async throws -> JObj {
+    /// `warm`: one of the orchestrator's own fixed scripts, which may run in the kept-running host. Never set for a model's.
+    func runJXA(_ source: String, isolated: Bool, timeoutMs: Int, warm: Bool = false) async throws -> JObj {
         let gen = gate.generation
         try vetJXA(source)
         let t0 = nowMs()
@@ -120,7 +124,16 @@ final class ActionExecutor: @unchecked Sendable {
         takeover.begin()
         defer { takeover.end() }
         if isolated {
-            do { out = try await runOsascript(source, timeoutMs: timeoutMs) } catch {
+            do {
+                let gate = self.gate
+                let deadline = DispatchTime.now() + .milliseconds(timeoutMs)          // for the host and the fallback together
+                if warm, let v = try await host.run(source, by: deadline, stillWanted: { gate.generation == gen }) {
+                    out = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    if warm && gate.generation != gen { throw RPCError.takenOver() }
+                    out = try await runOsascript(source, by: deadline, gen: gen)
+                }
+            } catch {
                 if gate.generation != gen { throw gate.paused ? RPCError.paused() : RPCError.takenOver() }
                 throw error
             }
@@ -134,29 +147,17 @@ final class ActionExecutor: @unchecked Sendable {
         return JObj(["ok": true, "rung": 1, "output": String(out.prefix(isolated ? 400_000 : 20_000)), "ms": nowMs() - t0, "isolated": isolated])
     }
 
-    private func runOsascript(_ source: String, timeoutMs: Int) async throws -> String {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        p.arguments = ["-l", "JavaScript", "-e", source]
-        let out = Pipe(), err = Pipe()
-        p.standardOutput = out; p.standardError = err
-        try p.run()
-        children.add(p)
-        scripts.with { $0.removeAll { !$0.isRunning }; $0.append(p) }
-        let kill = DispatchWorkItem { if p.isRunning { p.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(timeoutMs), execute: kill)
-        let (o, e): (Data, Data) = await withCheckedContinuation { c in
-            DispatchQueue.global().async {
-                let o = out.fileHandleForReading.readDataToEndOfFile()
-                let e = err.fileHandleForReading.readDataToEndOfFile()
-                p.waitUntilExit(); c.resume(returning: (o, e))
-            }
+    private func runOsascript(_ source: String, by deadline: DispatchTime, gen: Int) async throws -> String {
+        let done = try await Bounded.run(ScriptHost.osascript + [source], by: deadline) { p in
+            children.add(p)
+            scripts.with { $0.removeAll { !$0.isRunning }; $0.append(p) }
+            if gate.generation != gen { Bounded.end(p) }            // stopped while it was starting: the stop did not find it
         }
-        kill.cancel()
-        if p.terminationStatus != 0 {
-            throw RPCError.failed("osascript exit \(p.terminationStatus): \(String(decoding: e, as: UTF8.self).prefix(400))")
+        guard let done else { throw RPCError.failed("osascript exit 15: ") }
+        if done.status != 0 {
+            throw RPCError.failed("osascript exit \(done.status): \(String(decoding: done.err, as: UTF8.self).prefix(400))")
         }
-        return String(decoding: o, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(decoding: done.out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     // MARK: Rung 2: DMI
