@@ -88,6 +88,26 @@ PL
   chmod 600 "$target_dir/$DAEMON_LABEL.plist" "$target_dir/$ORCH_LABEL.plist"
 }
 
+# launchd starts the orchestrator without this shell's variables. A key set here goes through a pipe only this user can open,
+# read once by start-orchestrator.sh: never in the plist, a file, a log or a command line.
+KEY_PIPE="$HOME_DIR/key.pipe"
+KEY_WRITER=""
+drop_key() {
+  [ -z "$KEY_WRITER" ] || kill "$KEY_WRITER" 2>/dev/null || true
+  rm -f "$KEY_PIPE"
+}
+start_orchestrator() {
+  local k="${GEMINI_LIVE_API_KEY:-${GEMINI_API_KEY:-${GOOGLE_API_KEY:-}}}"
+  rm -f "$KEY_PIPE"
+  if [ -n "$k" ]; then
+    mkfifo -m 600 "$KEY_PIPE"
+    trap drop_key EXIT
+    { printf '%s\n' "$k" > "$KEY_PIPE"; } 2>/dev/null &
+    KEY_WRITER=$!
+  fi
+  launchctl bootstrap "gui/$UID_NUM" "$ORCH_PLIST"
+}
+
 cmd_start() {
   [ -x "$DAEMON_BIN" ] || { echo "daemon not built: run $ROOT/scripts/build-daemon.sh" >&2; exit 1; }
   if is_running; then
@@ -97,7 +117,7 @@ cmd_start() {
     if echo "$st" | grep -q '"menubar_state":"disconnected"'; then
       launchctl bootout "gui/$UID_NUM/$ORCH_LABEL" 2>/dev/null || true
       write_plists "$HOME_DIR" "false"
-      launchctl bootstrap "gui/$UID_NUM" "$ORCH_PLIST"
+      start_orchestrator
     else
       echo "VoiceOS is already running (look for the waveform icon in the top bar)."
       return 0
@@ -110,7 +130,7 @@ cmd_start() {
     launchctl bootstrap "gui/$UID_NUM" "$DAEMON_PLIST"
     for _ in $(seq 1 50); do [ -S "$SOCK" ] && break; sleep 0.1; done
     [ -S "$SOCK" ] || { echo "daemon failed to start; see $HOME_DIR/daemon.log" >&2; exit 1; }
-    launchctl bootstrap "gui/$UID_NUM" "$ORCH_PLIST"
+    start_orchestrator
   fi
 
   # Wait until orchestrator subscribes and menu bar transitions out of "disconnected".

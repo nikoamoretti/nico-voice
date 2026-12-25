@@ -645,6 +645,7 @@ final class Daemon {
         case "screen.capture_frame":
             if gate.paused { throw RPCError.paused() }
             let rules = perms
+            guard rules.screenCapture else { throw RPCError.denied("enable_screen_capture is not true in config/permissions.yaml") }
             return try await capture.capture(maxWidth: min(2560, max(320, p.int("max_width") ?? 1280)),
                                              quality: min(1, max(0.2, (p.double("quality") ?? 70) / 100)),
                                              onlyIfChanged: p.bool("only_if_changed") ?? false,
@@ -654,6 +655,7 @@ final class Daemon {
                                              hide: { rules.isAppDenied($0) || rules.isAppDenied($1) })
 
         case "hid.click", "hid.drag", "hid.scroll", "hid.type", "hid.hotkey":
+            guard perms.hidActuation else { throw RPCError.denied("enable_hid_actuation is not true in config/permissions.yaml") }
             return try await executor.hid(method, p)
 
         case "system.abort":

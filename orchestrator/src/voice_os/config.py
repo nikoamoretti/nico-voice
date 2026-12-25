@@ -88,6 +88,10 @@ class Config:
     def offline_only(self) -> bool:
         return bool(self.flags.get("offline_only", False)) or os.environ.get("VOICEOS_OFFLINE") == "1"
 
+    @property
+    def speech_stays_here(self) -> bool:
+        return self.offline_only or not self.flags.get("enable_deepgram", True)
+
     def model_path(self, section: str, key: str = "path") -> str:
         return expand(self.models[section][key])
 

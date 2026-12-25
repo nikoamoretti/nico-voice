@@ -112,7 +112,7 @@ class Tier2Client:
     async def plan(self, utterance: str, snapshot: dict[str, Any] | None, deep: bool = False,
                    failure: str | None = None) -> Tier2Result:
         if self.offline:
-            raise Offline("offline_only is on: cloud tiers are disabled")
+            raise Offline("cloud plans are switched off in config/permissions.yaml (offline_only or enable_cloud_tier2)")
         prov = self.cfg["provider"]
         user = f"User request: {utterance}\n\nCurrent screen:\n{world_block(snapshot)}"
         if failure:
