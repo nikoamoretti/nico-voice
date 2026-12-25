@@ -434,7 +434,7 @@ async def test_a_daemon_that_cannot_read_clips_is_asked_twice_and_no_more(rig):
 
 async def test_switched_off_in_the_settings(rig):
     r = rig()
-    r.mgr._ear = None                                       # quick_commands: false
+    r.mgr.s.quick_commands = False
     assert await r.mgr.start_session()
     await spin()
     say(r); await spin(200)

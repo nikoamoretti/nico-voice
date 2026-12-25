@@ -136,6 +136,11 @@ class ShortUtterance:
         self._loud_run = self._quiet_run = self._spoken = 0
         self._too_long = False
 
+    @property
+    def starting(self) -> bool:
+        """A first loud chunk: not yet counted as speech."""
+        return not self.speaking and self._loud_run > 0
+
     def feed(self, pcm: bytes, now: float) -> bytes | None:
         level = loudness(pcm)
         loud = level > max(self.QUIET, self.room * self.OVER_ROOM)
