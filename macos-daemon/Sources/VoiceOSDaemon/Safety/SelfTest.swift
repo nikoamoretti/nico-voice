@@ -589,11 +589,15 @@ extension SelfTest {
         walks.with { $0 = 0 }; slow.with { $0 = true }
         world.axNotification("AXValueChanged"); await quiet()
         async let first: Void = world.readTree()
-        try? await Task.sleep(nanoseconds: 30_000_000)
-        world.axNotification("AXValueChanged")
+        for _ in 0..<100 where walks.value == 0 { try? await Task.sleep(nanoseconds: 2_000_000) }
+        // One change during a walk. touched() avoids scheduling a second invalidation
+        // while the fresh read runs. The notification and its delayed mark are tested above.
+        world.touched()
         await world.readTree()
         await first
-        check("world: a fresh reader does not take a walk begun before a change", walks.value == 2, "walks=\(walks.value)")
+        let latest = world.current()
+        check("world: a fresh reader does not take a walk begun before a change",
+              walks.value == 2 && !latest.stale && latest.tree.first?.label == "walk 2", "walks=\(walks.value)")
 
         check("ax: a nameless control that has a name now is refused", !ActionExecutor.stillThatControl(expected: "", now: { "Send" })
               && ActionExecutor.stillThatControl(expected: "", now: { "" }) && ActionExecutor.stillThatControl(expected: nil, now: { "Send" })
