@@ -201,8 +201,10 @@ def test_what_clonefile_would_copy_otherwise_is_left_to_cp(tmp_path, monkeypatch
     calls = _count_cp(monkeypatch)
     s = SnapshotManager(str(tmp_path / "snaps")).snapshot("t", [d])
     assert len(calls) == 1
-    want = sorted(os.listdir(tmp_path / "by_cp"))
-    assert sorted(os.listdir(s.entries[0].backup)) == want          # e.g. no socket
+    want, got = sorted(os.listdir(tmp_path / "by_cp")), sorted(os.listdir(s.entries[0].backup))
+    if odd is _acl_file:                                            # or pytest can never delete them
+        subprocess.run(["chmod", "-N", f"{d}/a", str(tmp_path / "by_cp" / "a"), os.path.join(s.entries[0].backup, "a")], check=True)
+    assert got == want                                              # e.g. no socket
 
 
 def test_a_folder_that_hands_down_an_acl_is_not_cloned_into(tmp_path, monkeypatch):
