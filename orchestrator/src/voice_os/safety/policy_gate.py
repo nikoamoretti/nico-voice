@@ -199,6 +199,24 @@ def norm_hotkey(spec: str) -> frozenset[str]:
     return frozenset([t for t in tokens if t in _MODIFIERS - {"fn"}] + [t for t in tokens if t not in _MODIFIERS][-1:])
 
 
+# The daemon's other keys (`HIDActuator.keycodes`), as norm_hotkey names them: none of them presses the button that has the focus.
+PLAIN_KEYS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789=-[]';\\,/.`") | {
+    "tab", "delete", "forwarddelete", "esc", "left", "right", "down", "up", "home", "end", "pageup", "pagedown",
+    "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12"}
+
+
+def presses_focus(op: str, args: dict[str, Any]) -> str:
+    """The key in this typing or hotkey that presses the button with the keyboard focus: "enter", "space", or "" for none.
+    `focused_button` is judged only where this says so, and the host leaves it out only where it says "" (`focus_matters`)."""
+    if op == "type":
+        text = str(args.get("text", ""))
+        return "enter" if args.get("press_enter") or "\n" in text or "\r" in text else ""
+    if op == "hotkey":
+        keys = norm_hotkey(str(args.get("keys", "")))
+        return "enter" if keys & ENTER_KEYS else "space" if keys - {"shift"} == {"space"} else ""
+    return ""
+
+
 DANGEROUS_HOTKEYS = {norm_hotkey(h) for h in ("cmd+q", "cmd+alt+esc", "cmd+shift+delete", "cmd+alt+shift+delete", "cmd+alt+q",
                                               "ctrl+cmd+q", "cmd+shift+q", "ctrl+alt+cmd+q")}
 
@@ -826,6 +844,8 @@ class PolicyGate:
         label = str(a.args.get("target_label", "") or "")
         title = str(a.args.get("window_title", "") or "")
         op = a.op
+        press = presses_focus(op, a.args)
+        focused = str(a.args.get("focused_button", "") or "") if press else ""
         c.tier = Tier.REVERSIBLE
         if op in ("click", "drag"):
             if label and DANGEROUS_LABEL.search(label):
@@ -839,23 +859,22 @@ class PolicyGate:
                 c.reasons.append("dragging in Finder moves or copies files")
         elif op == "type":
             text = str(a.args.get("text", ""))
-            enter = bool(a.args.get("press_enter")) or "\n" in text or "\r" in text
             if app in SEND_CAPABLE_APPS or (interactive and app not in self.apps):
                 c.sinks.add("send_message")
             self._judge_entry(text, app, c)
-            if enter:
-                self._judge_enter(title, str(a.args.get("focused_button", "") or label), c)
+            if press:
+                self._judge_enter(title, focused or label, c)
         elif op == "hotkey":
             keys = norm_hotkey(str(a.args.get("keys", "")))
             if keys in DANGEROUS_HOTKEYS:
                 c.tier = Tier.IRREVERSIBLE
                 c.reasons.append(f"hotkey {a.args.get('keys')} quits apps or empties the trash")
-            if keys & ENTER_KEYS:
+            if press == "enter":
                 if app in SEND_CAPABLE_APPS or (interactive and app not in self.apps):
                     c.sinks.add("send_message")
-                self._judge_enter(title, str(a.args.get("focused_button", "") or ""), c)
-            elif keys - {"shift"} == {"space"}:
-                self._judge_enter("", str(a.args.get("focused_button", "") or ""), c)
+                self._judge_enter(title, focused, c)
+            elif press == "space":
+                self._judge_enter("", focused, c)
             if app in TERMINAL_APPS and {"cmd", "v"} <= keys:
                 c.tier = Tier.IRREVERSIBLE
                 c.reasons.append("pastes text nobody can see into a terminal")
@@ -873,6 +892,18 @@ class PolicyGate:
         if DANGEROUS_LABEL.search(button):
             c.tier = Tier.IRREVERSIBLE
             c.reasons.append(f"key press on '{button}'")
+
+    def focus_matters(self, a: Action, ctx: TaskContext) -> bool:
+        """Whether the host has to find out which button has the keyboard focus before `a`, typing or a hotkey, is judged. `a` is
+        complete but for that name. No only if the name can change neither the answer nor what the user is shown: a key we know
+        that presses no button, in a turn the user is watching with nothing untrusted in it, which then runs without a question."""
+        if a.kind != "hid" or a.op not in ("type", "hotkey") or presses_focus(a.op, a.args):
+            return True
+        if a.op == "hotkey" and not norm_hotkey(str(a.args.get("keys", ""))) & PLAIN_KEYS:
+            return True
+        if not (self.interactive_mode and ctx.interactive) or ctx.context_tainted:
+            return True
+        return self.evaluate(a, ctx).verdict != Verdict.ALLOW
 
     def _classify_lsp(self, a: Action) -> _Class:
         c = _Class()

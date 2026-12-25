@@ -227,6 +227,14 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
   notification. `ax.perform` with `expect_label` refuses a control whose number has been handed to another one.
 - The daemon leaves only when no picture is being taken (`Capturing.finish`). Stopped in the middle of one, macOS cannot tell who
   asked and shows the user "allow … to record the screen" (24 Dec 2026).
+- Typing and hotkeys that press no button leave the controls unread (25 Dec 2026): the reading (40 to 150 ms) only told the gate
+  which button has the keyboard focus. The gate itself says when that can matter: `presses_focus` is where `focused_button` is
+  judged and where the host asks (`PolicyGate.focus_matters`), so keep it the one rule. Read as before: Return, Enter, space, a
+  key not in `PLAIN_KEYS`, a tainted or strict turn, and whatever would be asked or refused, so a question still names the
+  button. The app in front and its title are then read by themselves, never from the 0.3 s memory, and nothing may wait between
+  the gate's two answers. From Gemini's call to the key leaving: 71 to 1.6 ms with a pretend reading of 70 ms, of the 0.8 to
+  0.9 s the user waits (not measured on a real app); typing with Enter, the usual case, gains nothing. `evals/plain_keys.py same` runs the old and new code on made-up cases: 0 of 300,000
+  differ in answer, question or what reaches the daemon, and breaking the rule on purpose shows.
 - If the daemon goes away the orchestrator says so and exits. File locks are held for one step, never for a whole task.
 - The kill switch stops the child processes of every orchestrator connected at that moment (`ChildRegistry`): one pid per connection, dropped
   as it closes. Never keep one longer: macOS gives pids out anew.
