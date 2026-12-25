@@ -11,7 +11,9 @@ endpoint (checked 24 Dec 2026).
     uv run python ../evals/slow_uplink.py --drop             # the connection is lost while a frame is on its way
     uv run python ../evals/slow_uplink.py --hour             # an hour's worth of frames in fast time: nothing piles up
 
-"Before" is the same code with the ping behind each frame switched off.
+    uv run python ../evals/slow_uplink.py --answers          # tool answers carry pictures too
+
+"Before" is the same code with the ping behind each picture switched off.
 """
 from __future__ import annotations
 
@@ -28,6 +30,7 @@ import tempfile
 import time
 import tracemalloc
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent / "orchestrator"
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "tests")]
@@ -38,14 +41,14 @@ from websockets.asyncio.server import serve                 # noqa: E402
 from websockets.exceptions import ConnectionClosed          # noqa: E402
 
 from voice_os.config import load_config                     # noqa: E402
-from voice_os.live import session_manager as S              # noqa: E402
+from voice_os.live import uplink as U                       # noqa: E402
 from voice_os.main import build, build_live                 # noqa: E402
 
 from fakes import FakeDaemon, frame_meta                    # noqa: E402
 from skydive_rig import APPS                                # noqa: E402
 
 CAPTURE_S = 0.1                                             # what a picture takes to make on the Mac
-REAL_CLIENT, REAL_PING = genai.Client, S.ping_behind
+REAL_CLIENT, REAL_PING = genai.Client, U.ping_behind
 
 
 def numbered(data: str) -> int:
@@ -195,8 +198,15 @@ async def until(what, limit: float) -> bool:
     return True
 
 
+async def answers(mgr, a) -> None:
+    """A tool answer with a picture in it (the numbered one of click_control) every few seconds."""
+    for n in range(1, 1000):
+        await asyncio.sleep(4)
+        await mgr._respond(SimpleNamespace(id=f"a{n}", name="click_control"), {"ok": True}, os.urandom(a.kb * 1000))
+
+
 async def run(a, after: bool, tmp: Path) -> None:
-    S.ping_behind = REAL_PING if after else (lambda session: asyncio.sleep(0, None))
+    U.ping_behind = REAL_PING if after else (lambda session: None)
     async with Line(a.mbit, a.rtt) as line:
         screen = Screen(a.kb)
         mgr = conversation(screen, tmp)
@@ -208,6 +218,7 @@ async def run(a, after: bool, tmp: Path) -> None:
             mgr._burst_until = float("inf")                 # the screen is being worked: 2.5 looks a second
         began = time.monotonic()
         said = ""
+        answering = asyncio.ensure_future(answers(mgr, a)) if a.answers else None
         if a.freeze or a.drop:
             await asyncio.sleep(4)
             n = len(screen.taken)
@@ -228,6 +239,8 @@ async def run(a, after: bool, tmp: Path) -> None:
             await asyncio.sleep(a.seconds)
         ended = time.monotonic()
         mic.stop = True
+        if answering:
+            answering.cancel()
         await talking
         seen = -1
         for _ in range(20):                                 # what is still on its way arrives
@@ -281,6 +294,7 @@ async def main() -> None:
     p.add_argument("--calm", action="store_true", help="1 look a second instead of the burst rate")
     p.add_argument("--freeze", type=float, default=0.0, help="seconds the line stops for")
     p.add_argument("--drop", action="store_true")
+    p.add_argument("--answers", action="store_true", help="a tool answer with a picture in it every 4 s")
     p.add_argument("--hour", action="store_true")
     p.add_argument("--only", choices=("before", "after"))
     a = p.parse_args()
@@ -288,7 +302,7 @@ async def main() -> None:
         if a.hour:
             return await hour(a, Path(tmp))
         print(f"uplink {a.mbit:g} Mbit/s, round trip {a.rtt:g} ms, picture {a.kb} KB, {'calm' if a.calm else 'burst'}"
-              f"{f', frozen {a.freeze:g} s' if a.freeze else ''}{', dropped' if a.drop else ''}, load {os.getloadavg()[0]:.0f}", flush=True)
+              f"{f', frozen {a.freeze:g} s' if a.freeze else ''}{', picture answers' if a.answers else ''}{', dropped' if a.drop else ''}, load {os.getloadavg()[0]:.0f}", flush=True)
         for after in (False, True):
             if a.only in (None, "after" if after else "before"):
                 await run(a, after, Path(tmp))

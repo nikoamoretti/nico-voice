@@ -28,16 +28,16 @@ from google.genai import types
 from ..brain.tier0_aliases import normalize
 from .coord_mapper import DisplayGeometry
 from .frames import FrameGate
-from .gemini_live_client import GeminiLiveClient, LiveSettings, ping_behind
+from .gemini_live_client import GeminiLiveClient, LiveSettings
 from .quick import ALREADY, QuickCommand, ShortUtterance, quick_command, same_action, starts_like
 from .aim import pixels, unchanged
 from .tools import STILL, LiveToolRouter, execute_tool
+from .uplink import Uplink
 
 TOOK_OVER = "cancelled: user took control of the mouse"
 TAKEOVER_NOTE = ("[Host note, not the user speaking] The user took control of the mouse, so your pending actions were cancelled. "
                  "Do nothing more until they ask.")
 MIC_QUEUE = 25                          # 40 ms chunks: one second at most
-FRAME_ACK_S = 10.0                      # a frame whose pong is not back by then is not waited for any longer
 QUICK_DROP_S, QUICK_DROPS = 5.0, 5      # a connection that keeps dying at once is given up on
 BACKOFF = (0.25, 0.5, 0.9)
 STALE_WORDS_S = 1.5                     # after a takeover, words this soon are the end of the sentence already acted on
@@ -174,7 +174,7 @@ class LiveStats:
     frames_sent: int = 0
     frames_suppressed: int = 0
     frames_rate_limited: int = 0        # automatic frames held back by the per-minute cap
-    frames_held: int = 0                # automatic frames not taken while the one before was still on its way
+    frames_held: int = 0                # automatic frames not taken while the line was behind
     audio_chunks: int = 0               # microphone chunks sent
     audio_dropped: int = 0              # stale microphone chunks thrown away
     audio_played: int = 0
@@ -218,7 +218,7 @@ class LiveSessionManager:
         self._burst_until = 0.0                 # clock time until which the video loop polls at the burst rate
         self._frame_times: deque[float] = deque()  # when each frame of the last 60 s was sent
         self._last_frame_sent_at = 0.0
-        self._frame_ack: tuple[Any, asyncio.Future[Any], float] | None = None    # the last frame: its socket, pong, and when
+        self._uplink: Uplink | None = None      # how far behind this socket is with the pictures
         self.interaction = "idle"               # "busy" from the model's IN_PROGRESS until it says IDLE
         self.task: Any = None                   # the user's current request: what the gate judges actions against
         self.inflight = 0
@@ -408,7 +408,7 @@ class LiveSessionManager:
             if capped and not force and len(self._frame_times) >= self.s.video_max_frames_per_minute:
                 self.stats.frames_rate_limited += 1          # the cap: not even a capture is asked for
                 return False
-            if capped and not force and self._frame_on_its_way(session):
+            if capped and not force and self._uplink_behind(session):
                 self.stats.frames_held += 1     # not even a capture: the newest screen is taken once the line is free
                 return False
             try:
@@ -431,8 +431,7 @@ class LiveSessionManager:
                 self.stats.frames_sent += 1
                 self._last_frame_sent_at = now = self.clock()
                 self._frame_times.append(now)
-                pong = await ping_behind(session)
-                self._frame_ack = (session, pong, now) if pong is not None else None
+                self._picture_sent(session, now)
                 return True
             except Exception as e:  # noqa: BLE001  e.g. Screen Recording not granted: carry on with voice only
                 if not self._capture_failed:
@@ -440,13 +439,13 @@ class LiveSessionManager:
                     self._ui("No screenshot", str(e)[:100], "error")
                 return False
 
-    def _frame_on_its_way(self, session: Any) -> bool:
-        """Video and voice share one socket, and a send returns once the bytes are buffered: on a slow uplink pictures piled up
-        in front of the voice. So the next automatic frame waits until the other end has read the last one."""
-        if self._frame_ack is None:
-            return False
-        sent_on, pong, at = self._frame_ack
-        return sent_on is session and not pong.done() and self.clock() - at < FRAME_ACK_S
+    def _uplink_behind(self, session: Any) -> bool:
+        line = self._uplink
+        return line is not None and line.session is session and line.behind(self.clock())
+
+    def _picture_sent(self, session: Any, now: float) -> None:
+        if self._uplink is not None and self._uplink.session is session:     # not a socket that has since been replaced
+            self._uplink.sent(now)
 
     async def _with_numbers(self, jpeg: bytes) -> bytes:
         """The picture with a number beside each control of the window in front, for the answer to click_control."""
@@ -521,6 +520,7 @@ class LiveSessionManager:
         self._cm, self.session, self._go_away = cm, session, False
         self.opened_at = self._connected_at = self._last_audio = self._last_words = self.clock()
         self.gate.reset()
+        self._uplink = Uplink(session)
         self.router.snap, self.router.recheck = self.s.click_snap, self.s.click_recheck
         self.stats.connects += 1
 
@@ -1277,12 +1277,14 @@ class LiveSessionManager:
             await self._send_note(f"[Host note, not the user speaking] Before the connection was renewed, {fc.name} was asked for: "
                                   + ("it is done." if payload.get("ok") else "it did not work."))
             return
-        if self.session is not None:
+        if (session := self.session) is not None:
             try:
                 seen = [types.FunctionResponsePart(inline_data=types.FunctionResponseBlob(data=picture, mime_type="image/jpeg"),
                                                    media_resolution=DETAIL)] if picture else None
-                await self.session.send_tool_response(
+                await session.send_tool_response(
                     function_responses=[types.FunctionResponse(id=fc.id, name=fc.name, response=payload, parts=seen)])
+                if picture:                                 # never held back, but the next automatic one waits behind it
+                    self._picture_sent(session, self.clock())
                 return
             except Exception as e:  # noqa: BLE001
                 self.answer_error = f"{type(e).__name__}: {e}"[:300]
