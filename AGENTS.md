@@ -150,12 +150,17 @@ not 1,270 to 1,480. `evals/script_host_speed.py` has the cost of the process alo
   busy, starting or gone, the call starts its own process, so a browser that does not answer holds up nobody. A script that
   ends the host (timeout, crash, stop) is an error and is never run a second time.
 - The child is absent, idle or claimed by one call, and changes only under the lock. Nothing but its own call's timeout, a
-  failed script, a stop (takeover, kill switch, daemon leaving) or its own death ends it. A timeout is tied to its request, so
-  one that fires as the answer arrives cannot end the next command. After a failed script the next call gets a new child.
+  failed script, a stop (takeover, kill switch, daemon leaving) or its own death ends it. There is no timer: the thread that
+  reads the answer gives up at the deadline itself, so nothing can end the child under the next command. After a failed
+  script the next call gets a new child.
+- A call is answered by its own `timeout_ms` whatever a child does (`Bounded.swift`, for the host and the one-off process):
+  SIGTERM, SIGKILL 0.3 s later, never a blocking read or write. A new host gets 3 s of that at most, and half, to say hello,
+  and the process of its own that follows gets only what is left. The first command on a new host costs what a process of its
+  own does (54 against 51 ms for a script that does nothing, 40 each, load 46).
 - No idle timer and no watching of apps: each was one more way to end a child under a command. A kept `osascript` reaches an
   app that quit and started again, by name and through an object it held (tried with System Events, 25 Dec 2026). Kept for
   as long as the daemon runs it holds 25 to 45 MB, no more after 3,000 requests than after 100.
-- `--selftest` walks the states (15 checks with real children, nothing asked of any app).
+- `--selftest` walks the states and the children that do not cooperate (24 checks, nothing asked of any app).
 - In JXA `NSData.length` is a string: `!d.length` is false for "0", and the host span at full speed after its daemon died.
 - Never `Process.waitUntilExit` on a background thread in the daemon: it can miss the end. Under load about 1 call in 30 to 90
   of the old daemon was never answered, past its own timeout, with no `osascript` left. `terminationHandler` now.

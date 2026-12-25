@@ -54,7 +54,7 @@ async def daemon():
         return (await c.call("jxa.run", script=script, isolated=True, warm=warm, **kw))["output"]
 
     async def started():
-        """The first warm call starts the host and runs in a process of its own; wait for the host to say it is up."""
+        """The first warm call starts the host; wait until a mark left in it is still there."""
         await run("1")
         for _ in range(100):
             await asyncio.sleep(0.05)

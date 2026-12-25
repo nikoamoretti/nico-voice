@@ -40,22 +40,23 @@ final class ScriptHost: @unchecked Sendable {
         var unread = Data()          // this and the two below: only the call that has claimed the child
         var lastID = 0
         var greeted = false
-        var claimed = true           // this and the two below: under the lock
-        var waiting = 0              // the request a timeout may still end it for
+        var claimed = true           // this and the one below: under the lock
         var stopped = false
         let status = Locked<Int32?>(nil)       // set when it ends: `waitUntilExit` on a background thread can miss that and hang
     }
 
-    private enum Reply { case notSent, gone, answer(out: String?, err: String?) }
+    private enum Reply { case notSent, gone, timedOut, answer(out: String?, err: String?) }
 
-    private let source: String
+    private let command: [String]
     private let spawned: @Sendable (Process) -> Void
     private let lock = NSLock()
     private var child: Child?
     private var failedAt = Date.distantPast
 
-    init(loop: String = ScriptHost.loop, spawned: @escaping @Sendable (Process) -> Void) {
-        self.source = loop; self.spawned = spawned
+    static let osascript = ["/usr/bin/osascript", "-l", "JavaScript", "-e"]
+
+    init(command: [String] = ScriptHost.osascript + [ScriptHost.loop], spawned: @escaping @Sendable (Process) -> Void) {
+        self.command = command; self.spawned = spawned
     }
 
     private func locked<T>(_ work: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return work() }
@@ -64,10 +65,12 @@ final class ScriptHost: @unchecked Sendable {
 
     /// The script's value. nil: it was not sent here, start a process for it. Throws as a process of its own would have failed.
     /// `stillWanted` is asked once the child is claimed, so a stop either finds it claimed and ends it, or is seen here.
-    func run(_ script: String, timeoutMs: Int, stillWanted: @Sendable () -> Bool) async throws -> String? {
+    /// Answered by `deadline` whatever the child does; a new child gets 3 s of it at most, and half, to say it is there.
+    func run(_ script: String, by deadline: DispatchTime, stillWanted: @Sendable () -> Bool) async throws -> String? {
         guard let c = claim() else { return nil }
         if !c.greeted {
-            guard case .answer("ready", _) = await ask(c, "'ready'", timeoutMs: 5000) else {
+            let hello = DispatchTime.now() + .milliseconds(min(3000, Bounded.msLeft(deadline) / 2))
+            guard case .answer("ready", _) = await ask(c, "'ready'", by: hello) else {
                 let stopped = locked { () -> Bool in
                     if !c.stopped { failedAt = Date() }          // a child that was stopped is not a failure to start
                     return c.stopped
@@ -79,14 +82,17 @@ final class ScriptHost: @unchecked Sendable {
             c.greeted = true
         }
         guard stillWanted() else { release(c); return nil }
-        switch await ask(c, script, timeoutMs: timeoutMs) {
+        switch await ask(c, script, by: deadline) {
         case .notSent:                                       // it ended while idle, unless we stopped it
             end(c)
             if locked({ c.stopped }) { throw RPCError.failed("osascript exit 15: ") }
             return nil
-        case .gone:                                          // ended mid-script: timed out, stopped or crashed
+        case .timedOut:
             end(c)
-            for _ in 0..<100 where c.status.value == nil { try? await Task.sleep(nanoseconds: 10_000_000) }
+            throw RPCError.failed("osascript exit 15: ")
+        case .gone:                                          // ended mid-script: stopped or crashed
+            end(c)
+            for _ in 0..<50 where c.status.value == nil { try? await Task.sleep(nanoseconds: 10_000_000) }
             throw RPCError.failed("osascript exit \(c.status.value ?? 15): ")
         case .answer(let out, let err):
             // After a failure the next call gets a new child: nothing it holds (a refusal by macOS, a half-made value) lasts.
@@ -105,7 +111,7 @@ final class ScriptHost: @unchecked Sendable {
             child = nil
             return c
         }
-        if let taken { terminate(taken) }
+        if let taken { Bounded.end(taken.process) }
     }
 
     private func claim() -> Child? {
@@ -123,11 +129,12 @@ final class ScriptHost: @unchecked Sendable {
     private func start() -> Child? {                              // under the lock, so no child is on offer before it runs
         guard Date().timeIntervalSince(failedAt) > 60 else { return nil }
         let c = Child()
-        c.process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        c.process.arguments = ["-l", "JavaScript", "-e", source]
+        c.process.executableURL = URL(fileURLWithPath: command[0])
+        c.process.arguments = Array(command.dropFirst())
         c.process.standardInput = c.input; c.process.standardOutput = c.output; c.process.standardError = FileHandle.nullDevice
         c.process.terminationHandler = { p in c.status.with { $0 = p.terminationStatus } }
         do { try c.process.run() } catch { failedAt = Date(); return nil }
+        _ = fcntl(c.input.fileHandleForWriting.fileDescriptor, F_SETFL, O_NONBLOCK)          // one that stops reading
         child = c
         spawned(c.process)
         return c
@@ -137,32 +144,22 @@ final class ScriptHost: @unchecked Sendable {
 
     private func end(_ c: Child) {
         locked { if child === c { child = nil } }
-        terminate(c)
+        Bounded.end(c.process)
     }
 
-    private func terminate(_ c: Child) { if c.process.isRunning { c.process.terminate() } }
-
-    /// One request and its answer. The timeout ends the child only while this very request is still unanswered: a timer that
-    /// fires as the answer arrives must not end the child under the next command.
-    private func ask(_ c: Child, _ script: String, timeoutMs: Int) async -> Reply {
+    /// One request and its answer, on a thread that gives up at `deadline` by itself: no timer that could end the child under
+    /// the next command.
+    private func ask(_ c: Child, _ script: String, by deadline: DispatchTime) async -> Reply {
         c.lastID += 1
         let id = c.lastID
-        locked { c.waiting = id }
-        defer { locked { c.waiting = 0 } }
-        do { try c.input.fileHandleForWriting.write(contentsOf: Self.request(id, script)) } catch { return .notSent }
-        let timeout = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            let late = self.locked { () -> Bool in
-                guard c.waiting == id else { return false }
-                if self.child === c { self.child = nil }
-                return true
-            }
-            if late { self.terminate(c) }
-        }
-        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(timeoutMs), execute: timeout)
-        defer { timeout.cancel() }
         return await withCheckedContinuation { done in
-            DispatchQueue.global().async { done.resume(returning: Self.read(c, id: id)) }
+            DispatchQueue.global().async {
+                switch Bounded.send(Self.request(id, script), to: c.input.fileHandleForWriting.fileDescriptor, by: deadline) {
+                case true?: done.resume(returning: Self.read(c, id: id, by: deadline))
+                case false?: done.resume(returning: .notSent)
+                case nil: done.resume(returning: .timedOut)
+                }
+            }
         }
     }
 
@@ -175,13 +172,22 @@ final class ScriptHost: @unchecked Sendable {
         return Data((s + "\"}\n").utf8)
     }
 
-    /// The answer to request `id`, skipping any other; `gone` when the child has ended.
-    private static func read(_ c: Child, id: Int) -> Reply {
+    /// The answer to request `id`, skipping any other; `gone` when the child has ended or closed its output.
+    private static func read(_ c: Child, id: Int, by deadline: DispatchTime) -> Reply {
         var line = Data()
         while true {
-            var chunk = c.unread.isEmpty ? c.output.fileHandleForReading.availableData : c.unread
+            if Bounded.msLeft(deadline) == 0 { return .timedOut }
+            var chunk = c.unread
             c.unread = Data()
-            if chunk.isEmpty { return .gone }
+            if chunk.isEmpty {
+                let ended = c.status.value != nil          // read first: a child of its own may hold the pipe after it
+                guard let got = Bounded.wait([c.output.fileHandleForReading.fileDescriptor], by: deadline)[0] else {
+                    if ended { return .gone }
+                    continue
+                }
+                if got.isEmpty { return .gone }
+                chunk = got
+            }
             guard let nl = chunk.firstIndex(of: 0x0a) else { line.append(chunk); continue }
             line.append(chunk[chunk.startIndex..<nl])
             chunk.removeSubrange(chunk.startIndex...nl)

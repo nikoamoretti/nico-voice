@@ -65,7 +65,7 @@ final class ActionExecutor: @unchecked Sendable {
     var pending: Int { pendingCount.value }
     private let scripts = Locked<[Process]>([])
     /// A script already typing or clicking in its own process does not look at the gate: end it.
-    func cancelScripts(hostToo: Bool = false) { scripts.with { list in for p in list where p.isRunning { p.terminate() }; list.removeAll() }; host.stop(idleToo: hostToo) }
+    func cancelScripts(hostToo: Bool = false) { scripts.with { list in for p in list { Bounded.end(p) }; list.removeAll() }; host.stop(idleToo: hostToo) }
 
     /// Serialise work; anything still queued when the kill switch trips or the person takes the mouse is discarded unrun.
     /// `reading` work moves nothing, so a takeover does not refuse it.
@@ -126,11 +126,12 @@ final class ActionExecutor: @unchecked Sendable {
         if isolated {
             do {
                 let gate = self.gate
-                if warm, let v = try await host.run(source, timeoutMs: timeoutMs, stillWanted: { gate.generation == gen }) {
+                let deadline = DispatchTime.now() + .milliseconds(timeoutMs)          // for the host and the fallback together
+                if warm, let v = try await host.run(source, by: deadline, stillWanted: { gate.generation == gen }) {
                     out = v.trimmingCharacters(in: .whitespacesAndNewlines)
                 } else {
                     if warm && gate.generation != gen { throw RPCError.takenOver() }
-                    out = try await runOsascript(source, timeoutMs: timeoutMs, gen: gen)
+                    out = try await runOsascript(source, by: deadline, gen: gen)
                 }
             } catch {
                 if gate.generation != gen { throw gate.paused ? RPCError.paused() : RPCError.takenOver() }
@@ -146,33 +147,17 @@ final class ActionExecutor: @unchecked Sendable {
         return JObj(["ok": true, "rung": 1, "output": String(out.prefix(isolated ? 400_000 : 20_000)), "ms": nowMs() - t0, "isolated": isolated])
     }
 
-    private func runOsascript(_ source: String, timeoutMs: Int, gen: Int) async throws -> String {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        p.arguments = ["-l", "JavaScript", "-e", source]
-        let out = Pipe(), err = Pipe()
-        p.standardOutput = out; p.standardError = err
-        // Not `waitUntilExit`: on a background thread it can miss the end and never return, and the call was never answered.
-        let ended = DispatchSemaphore(value: 0)
-        p.terminationHandler = { _ in ended.signal() }
-        try p.run()
-        children.add(p)
-        scripts.with { $0.removeAll { !$0.isRunning }; $0.append(p) }
-        if gate.generation != gen { p.terminate() }            // stopped while it was starting: the stop did not find it
-        let kill = DispatchWorkItem { if p.isRunning { p.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(timeoutMs), execute: kill)
-        let (o, e): (Data, Data) = await withCheckedContinuation { c in
-            DispatchQueue.global().async {
-                let o = out.fileHandleForReading.readDataToEndOfFile()
-                let e = err.fileHandleForReading.readDataToEndOfFile()
-                ended.wait(); c.resume(returning: (o, e))
-            }
+    private func runOsascript(_ source: String, by deadline: DispatchTime, gen: Int) async throws -> String {
+        let done = try await Bounded.run(ScriptHost.osascript + [source], by: deadline) { p in
+            children.add(p)
+            scripts.with { $0.removeAll { !$0.isRunning }; $0.append(p) }
+            if gate.generation != gen { Bounded.end(p) }            // stopped while it was starting: the stop did not find it
         }
-        kill.cancel()
-        if p.terminationStatus != 0 {
-            throw RPCError.failed("osascript exit \(p.terminationStatus): \(String(decoding: e, as: UTF8.self).prefix(400))")
+        guard let done else { throw RPCError.failed("osascript exit 15: ") }
+        if done.status != 0 {
+            throw RPCError.failed("osascript exit \(done.status): \(String(decoding: done.err, as: UTF8.self).prefix(400))")
         }
-        return String(decoding: o, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(decoding: done.out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     // MARK: Rung 2: DMI
