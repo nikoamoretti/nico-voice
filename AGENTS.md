@@ -43,6 +43,7 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
    to answer, not to report an action that worked. TTS in the offline pipeline is only for disambiguation or confirmation, ducked on VAD speech onset.
    The earcons' engine is let go 5 s after a beep (`EarconPlayer`, 25 Dec 2026): left on, one beep cost about 7 ms/s here and 75 in coreaudiod for good, and a new
    output device silenced every later one, `confirm` included. A beep after a rest starts 55 to 80 ms later. `evals/earcon_rest.swift` measures it without a sound.
+   Microphone setup also holds the engine through overlapping starts. Keep beginMicSetup paired with a deferred endMicSetup.
    Not while a microphone is open (`mayRest`: conversation, recogniser or `audio.start`): the start of an output engine may make the microphone's engine
    re-attach, 0.4 s deaf (not measured: it needs a microphone). The engine is then kept, and let go within 5 s of the microphone closing.
 5. Pre-EOU speculation is read-only Tier-0 prefetch. A mutating call never runs before confirmed end of utterance. For the quick
@@ -234,7 +235,8 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
   is out of date. The mark is made again 120 ms after the last notification, so what was read while an app was settling is
   read again: keep that. Who gets what: a caller that asks for the tree gets one read at that moment, or one at most 250 ms
   old with nothing heard since (`shortAgeMs`; apps notify late, twice or never, so silence proves nothing). Never serve an
-  older one, and never keep one warm for later. Callers who wait together share one walk; `ax.perform` does not read again (an
+  older one, and never keep one warm for later. Retry a walk interrupted by a change once. A snapshot invalidated
+  before delivery must omit the controls and report an incomplete tree. Callers who wait together share one walk; `ax.perform` does not read again (an
   element's number means what its caller saw, `expect_label` checks the name, and `ax_action` refuses a number that had
   another name when it was listed). The price: a read waits for the walk (tens of ms; a hung front app, up to about 0.5 s),
   also on a screen that has not changed, and `world.changed` now comes about a walk sooner. Chromium, read in its source (25

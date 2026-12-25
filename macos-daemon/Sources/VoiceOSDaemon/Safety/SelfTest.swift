@@ -534,6 +534,7 @@ extension SelfTest {
         let walks = Locked<[pid_t]>([]), front = Locked<Locked<WorldState>?>(nil), fails = Locked<Bool>(false)
         let world = WorldStateDaemon(ax: AXTreeBridge(), build: { pid in
             walks.with { $0.append(pid) }
+            if walks.value.count == 3 { front.value?.with { $0.changes += 1 } }
             if walks.value.count == 1 { front.value?.with { $0.pid = 999_998 } }
             if fails.value { usleep(100_000); return ([], false) }   // a hung app takes a while to say nothing
             return ([AXNode(id: "e1", role: "AXButton", label: "for \(pid)", value: nil, enabled: true, focused: false, frame: [0, 0, 9, 9])], true)
@@ -544,9 +545,15 @@ extension SelfTest {
 
         await world.readTree()
         check("world: an app that came forward mid-walk is walked instead", walks.value == [999_999, 999_998] && labels() == ["for 999998"], "\(walks.value)")
+        world.touched()
+        check("world: never expose a tree invalidated just before snapshot",
+              labels().isEmpty && world.snapshot(includeTree: true, paused: false).d["tree_complete"] as? Bool == false, "")
         world.state.with { $0.pid = 999_997 }
         check("world: another app's controls are never handed out", labels().isEmpty, "")
 
+        await world.readTree()
+        check("world: retry a walk invalidated while reading the same app",
+              walks.value.count == 4 && labels() == ["for 999997"], "walks=\(walks.value.count)")
         fails.with { $0 = true }; walks.with { $0 = [] }
         world.state.with { $0.pid = 999_996 }
         await withTaskGroup(of: Void.self) { g in for _ in 0..<5 { g.addTask { await world.readTree() } } }

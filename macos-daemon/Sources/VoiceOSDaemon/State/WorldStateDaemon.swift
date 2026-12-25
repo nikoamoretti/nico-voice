@@ -83,7 +83,7 @@ final class WorldStateDaemon {
     /// Cheap, thread-safe read used by the RPC layer.
     nonisolated func snapshot(includeTree: Bool, paused: Bool) -> JObj {
         let s = state.value
-        let ours = s.treePid == s.pid                       // another app's controls are never handed out as this one's
+        let fresh = !s.stale
         var o: [String: Any] = [
             "seq": s.seq,
             "ts_ms": s.updatedMs,
@@ -95,10 +95,10 @@ final class WorldStateDaemon {
             "ax_trusted": AXTreeBridge.isTrusted(),
             "paused": paused,
             "tree_ts_ms": s.treeTs,
-            "tree_complete": s.treeComplete && (includeTree ? ours : !s.stale),
+            "tree_complete": s.treeComplete && fresh,
         ]
-        if includeTree { o["tree"] = s.hidden || !ours ? [] : s.tree.map(\.json) }
-        else if !s.stale { o["tree_count"] = s.hidden ? 0 : s.tree.count }   // out of date: no count rather than an old one
+        if includeTree { o["tree"] = s.hidden || !fresh ? [] : s.tree.map(\.json) }
+        else if fresh { o["tree_count"] = s.hidden ? 0 : s.tree.count }   // out of date: no count rather than an old one
         return JObj(o)
     }
 
@@ -277,8 +277,9 @@ final class WorldStateDaemon {
     func readTree() async {
         let st = state, walk = build, asked = state.value.walks
         let good: @Sendable (WorldState) -> Bool = { s in
-            (s.treeWalk > asked && s.treePid == s.pid)          // walked since this caller asked
-                || (!s.stale && nowMs() - s.treeTs <= Self.shortAgeMs)
+            // Concurrent readers can share a failed (empty) walk, but never outdated controls.
+            if s.treeWalk > asked && s.treePid == s.pid && s.treeChanges == 0 { return true }
+            return !s.stale && (s.treeWalk > asked || nowMs() - s.treeTs <= Self.shortAgeMs)
         }
         if good(st.value) { return }
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
@@ -291,7 +292,7 @@ final class WorldStateDaemon {
 
     /// Only on the AX queue, so walks come one after another.
     private nonisolated static func read(_ st: Locked<WorldState>, _ walk: Walk) {
-        for _ in 0..<2 {                            // once more if another app came to the front while this one was read
+        for _ in 0..<2 {                            // retry once if the app or its controls changed during the walk
             let (pid, changes, n, cold) = st.with { s in
                 s.walks += 1
                 return (s.pid, s.changes, s.walks, s.chromium && (s.treePid != s.pid || nowMs() - s.treeTs > 30_000))
@@ -300,7 +301,7 @@ final class WorldStateDaemon {
             // Chromium may have nothing built for a first reader after a long quiet: a near-empty answer then is asked again.
             if cold, got.nodes.count < 5 { usleep(150_000); got = walk(pid) }
             let kept = st.with { s -> Bool in
-                guard s.pid == pid else { return false }
+                guard s.pid == pid, s.changes == changes else { return false }
                 s.tree = got.nodes; s.treeComplete = got.complete; s.treePid = pid; s.treeWalk = n
                 s.treeChanges = got.nodes.isEmpty && !got.complete ? 0 : changes      // a failed walk is tried again
                 s.treeTs = nowMs(); s.seq += 1; s.updatedMs = nowMs()
