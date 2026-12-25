@@ -141,10 +141,10 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 ## The warm script host (`ScriptHost.swift`, 24 Dec 2026)
 A new `osascript` costs 190 ms for one Chrome request, a running one 8 ms, and every browser command started two or three.
 `jxa.run` with `isolated` and `warm` runs in one `osascript` the daemon keeps. Only `drivers/tabs.py` sends `warm`, for its own
-fixed scripts. Measured through the daemon against the one before (load 40 to 80,
-real Chrome, reads only): one address read 340 -> 21 ms median (p95 1283 -> 91). Back and next tab, added up from measured
-parts (no tab was moved): the browser is told after about 30 to 90 ms, not 680 to 940, and the call returns after 80 to 110 ms,
-not 1,270 to 1,480. `evals/script_host_speed.py` has the cost of the process alone.
+fixed scripts. Real tab switches in an isolated Chrome for Testing profile took 473 ms before and 70 ms after
+(median of six next-tab calls each, three tabs, no app activation). Verify the selected tab independently.
+For back/forward checks use real page loads because Chromium may skip scripted history entries.
+`evals/script_host_speed.py` measures the process overhead alone.
 - Never for a model's script, and no argument of one may set it: a script can change the interpreter the next one runs in.
 - The vetting, pause, takeover, kill switch, timeout and error text are those of a process of its own. One script at a time:
   busy, starting or gone, the call starts its own process, so a browser that does not answer holds up nobody. A script that
@@ -164,6 +164,8 @@ not 1,270 to 1,480. `evals/script_host_speed.py` has the cost of the process alo
 - In JXA `NSData.length` is a string: `!d.length` is false for "0", and the host span at full speed after its daemon died.
 - Never `Process.waitUntilExit` on a background thread in the daemon: it can miss the end. Under load about 1 call in 30 to 90
   of the old daemon was never answered, past its own timeout, with no `osascript` left. `terminationHandler` now.
+- Never replay a navigation with a hotkey after an ambiguous error, timeout, or Automation refusal.
+  The Safari shortcut is reserved for an explicit refusal to execute page JavaScript.
 - tabs.py asks less: back/forward read the address and navigate in one script and look again 30 ms later (1.5 s in all, as
   before); next/previous/first/last read only the front window, in one script and one check, with the words of before (157 synthetic
   cases against the old scripts, 25 Dec 2026).

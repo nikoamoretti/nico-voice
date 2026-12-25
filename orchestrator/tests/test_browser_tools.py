@@ -651,3 +651,25 @@ async def test_live_tools_through_the_router(rig):
     assert not res.ok
     with pytest.raises(StepError):                                # the gate's refusal surfaces as a step error in the orchestrator
         await r.orch.run_step(t, Step(id="s9", driver="app", op="read_page", args={}, app="1Password", mutating=False), {"args": {}}, {})
+
+
+@pytest.mark.parametrize("reply", ["timeout", "null", "refused", "late_error"])
+async def test_navigation_does_not_send_keys_after_uncertain_or_refused_script(reply):
+    calls = []
+
+    class LostReply:
+        async def call(self, method, **kw):
+            calls.append(method)
+            if method == "jxa.run":
+                if reply == "timeout":
+                    raise TimeoutError()
+                if reply == "refused":
+                    raise RuntimeError("not authorised to send Apple events")
+                if reply == "late_error":
+                    return {"output": json.dumps({"url": "https://example.test", "err": "AppleEvent timed out"})}
+                return {"output": "null"}
+            return {"ok": True}
+
+    with pytest.raises(T.TabError):
+        await T.browser_nav(LostReply(), "back", "Google Chrome", ALL, sleep=nosleep)
+    assert calls == ["jxa.run"]

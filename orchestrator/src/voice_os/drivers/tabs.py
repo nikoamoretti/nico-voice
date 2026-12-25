@@ -439,13 +439,18 @@ async def browser_nav(daemon: Any, action: str, front_app: str | None, browsers:
         script = NAV_JS % ("activeTab", read, f"t.{method}()")
     before, how = None, "script"
     try:
-        got = json.loads((await _jxa(daemon, HEAD_JS % front_app + script)).get("output") or "null") or {}
-        before, why = got.get("url"), got.get("err")
+        got = json.loads((await _jxa(daemon, HEAD_JS % front_app + script)).get("output") or "null")
     except Exception as e:  # noqa: BLE001
         if STOPPED.search(str(e)):
             raise TabError(str(e)) from None
-        why = str(e)
-    if why:                              # Apple Events JavaScript off (Safari) or a browser without the command: the menu key
+        # The browser may already have acted before we lost the reply.
+        raise TabError(f"could not confirm {action} in {front_app}") from None
+    if not isinstance(got, dict) or "err" not in got:
+        raise TabError("no usable answer from the browser")
+    before, why = got.get("url"), got["err"]
+    if why:
+        if front_app != "Safari" or not JS_OFF.search(str(why)):
+            raise TabError(f"could not confirm {action} in {front_app}")
         await daemon.call("hid.hotkey", keys=keys)
         how = "keys"
     if action == "reload":
