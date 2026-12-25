@@ -56,7 +56,7 @@ final class Heard: @unchecked Sendable {
 }
 
 func player(rest: Double, on dev: AudioDeviceID, _ heard: Heard) -> EarconPlayer {
-    EarconPlayer(rest: rest) { e, n in
+    EarconPlayer(rest: rest, prepare: { e, n in
         try e.outputNode.auAudioUnit.setDeviceID(dev)
         let t = nowMs()
         Thread.sleep(forTimeInterval: 0.3)           // choosing a device announces a change, which could stop the engine under the beep
@@ -65,7 +65,7 @@ func player(rest: Double, on dev: AudioDeviceID, _ heard: Heard) -> EarconPlayer
         n.installTap(onBus: 0, bufferSize: 512, format: nil) { b, t in heard.player(b, t) }
         e.mainMixerNode.installTap(onBus: 0, bufferSize: 512, format: nil) { b, _ in heard.speaker(b) }
         heard.started(waited: waited)
-    }
+    })
 }
 
 /// Plays one beep; the ms from play() to its first sample, or nil if it did not come out whole.
