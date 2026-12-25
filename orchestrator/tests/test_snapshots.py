@@ -285,6 +285,33 @@ def test_old_snapshots_are_deleted_without_the_caller_waiting(tmp_path, monkeypa
     assert sorted(os.listdir(tmp_path / "snaps")) == ["b", "c", "index.json"]
 
 
+def test_a_snapshot_dropped_while_another_is_being_deleted_goes_too(tmp_path, monkeypatch):
+    f = os.path.join(tmp_path, "f")
+    _w(f)
+    m = SnapshotManager(str(tmp_path / "snaps"), keep=1)
+    busy, hold, rmtree, tried = threading.Event(), threading.Event(), shutil.rmtree, []
+
+    def slow(path, **k):
+        tried.append(os.path.basename(path))
+        busy.set()
+        assert hold.wait(10)
+        if not tried[-1].startswith(".dropped-b-"):     # one that will not go: tried once, never in a circle
+            rmtree(path, **k)
+
+    monkeypatch.setattr(apfs_rollback.shutil, "rmtree", slow)
+    m.snapshot("a", [f])
+    m.snapshot("b", [f])
+    assert busy.wait(10)
+    for name in "cde":                                  # b, c and d expire while a is still being deleted
+        m.snapshot(name, [f])
+    sweeper = m.sweeper
+    hold.set()
+    sweeper.join(10)
+    assert not sweeper.is_alive() and len(tried) == 4
+    left = sorted(os.listdir(tmp_path / "snaps"))
+    assert left[0].startswith(".dropped-b-") and left[1:] == ["e", "index.json"]
+
+
 def test_another_volume_mounted_inside_is_never_cloned(tmp_path):
     """clonefile takes a mount point for an empty folder and says nothing: only the device number tells."""
     st = os.lstat(tmp_path)

@@ -161,6 +161,7 @@ class SnapshotManager:
         self.keep = keep
         self._busy = threading.RLock()          # called from worker threads: one change to the index at a time
         self.sweeper: threading.Thread | None = None
+        self._sweeping, self._swept = threading.Lock(), True
         self.base.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.base, 0o700)
 
@@ -246,10 +247,24 @@ class SnapshotManager:
                 os.rename(self.base / old, self.base / f".dropped-{old}-{time.time_ns()}")
             except OSError:
                 shutil.rmtree(self.base / old, ignore_errors=True)
-        dropped = list(self.base.glob(".dropped-*"))
-        if dropped and not (self.sweeper and self.sweeper.is_alive()):
-            self.sweeper = threading.Thread(target=lambda: [shutil.rmtree(d, ignore_errors=True) for d in dropped], daemon=True)
-            self.sweeper.start()
+        with self._sweeping:
+            if any(self.base.glob(".dropped-*")) and not (self.sweeper and self.sweeper.is_alive() and not self._swept):
+                self._swept = False
+                self.sweeper = threading.Thread(target=self._sweep, daemon=True)
+                self.sweeper.start()
+
+    def _sweep(self) -> None:
+        """Until none is left, those dropped meanwhile included. Each is tried once: one that will not go is not tried forever."""
+        tried: set[Path] = set()
+        while True:
+            with self._sweeping:                # `_drop` renames first and asks after: it is seen here, or gets a new thread
+                left = [d for d in self.base.glob(".dropped-*") if d not in tried]
+                if not left:
+                    self._swept = True
+                    return
+            for d in left:
+                tried.add(d)
+                shutil.rmtree(d, ignore_errors=True)
 
     def undo(self, snap_id: str) -> list[str]:
         with self._busy:
