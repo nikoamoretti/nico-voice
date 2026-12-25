@@ -239,8 +239,8 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
   another name when it was listed). The price: a read waits for the walk (tens of ms; a hung front app, up to about 0.5 s),
   also on a screen that has not changed, and `world.changed` now comes about a walk sooner. Chromium, read in its source (25
   Dec): querying the app turns accessibility on and idleness does not turn it off by default (`AutoDisableAccessibility`, up
-  to Chromium 14x, is off unless a field trial sets it); not yet checked on a real app. So the once-per-process first walk
-  goes by what the app is, not by whether it took `AXManualAccessibility`: Chrome refuses it. A Chromium walk after 30 s with
+  to Chromium 14x, is off unless a field trial sets it); not yet checked on a real app. Both the initial walk and the retry after a long pause
+  use the browser family. Chrome refuses `AXManualAccessibility`, so its result cannot identify Chromium. A Chromium walk after 30 s with
   no read that finds under 5 controls is walked again 150 ms later. `--selftest` counts the walks. `evals/world_random.sh`
   drives the old and new reader through thousands of made-up sequences and fails on an out-of-date tree. Measured on made-up
   apps only, never on the owner's everyday apps: idle cost on real apps and a real Chromium after a long quiet are not

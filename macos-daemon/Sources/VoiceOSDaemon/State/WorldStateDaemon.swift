@@ -138,7 +138,8 @@ final class WorldStateDaemon {
 
     func cameForward(_ app: NSRunningApplication) {
         // Re-apply AXManualAccessibility for Chromium/Electron on every PID change.
-        let chromium = ax.enableManualAccessibility(for: app)
+        let chromium = looksChromium(app)
+        _ = ax.enableManualAccessibility(for: app)
         let hidden = isHidden(app)
         state.with {
             $0.hidden = hidden
@@ -154,7 +155,7 @@ final class WorldStateDaemon {
         changed("frontmost")
         // Chromium builds its tree when it is first asked: ask once per process, so that the first command finds it built.
         // Asked by what the app is, not by whether it took AXManualAccessibility: Chrome refuses that and builds on demand too.
-        if looksChromium(app), primed.insert(app.processIdentifier).inserted {
+        if chromium, primed.insert(app.processIdentifier).inserted {
             let st = state, walk = build
             axQueue.asyncAfter(deadline: .now() + 0.12) { Self.read(st, walk) }
         }
