@@ -33,6 +33,8 @@ Rung 1: CLI, API, JXA, LSP. Rung 2: DMI (`AXUIElementPerformAction`) and extensi
 3. OCR uses the macOS 15+ `RecognizeTextRequest`, not `VNRecognizeTextRequest`.
 4. Silent outside a conversation. Earcons (`ack`, `exec`, `done`, `error`, `confirm`) plus the HUD; a Skydive conversation talks
    to answer, not to report an action that worked. TTS in the offline pipeline is only for disambiguation or confirmation, ducked on VAD speech onset.
+   The earcons' engine is let go 5 s after a beep (`EarconPlayer`, 25 Dec 2026): left on, one beep cost about 7 ms/s here and 75 in coreaudiod for good, and a new
+   output device silenced every later one, `confirm` included. A beep after a rest starts 55 to 80 ms later. `evals/earcon_rest.swift` measures it without a sound.
 5. Pre-EOU speculation is read-only Tier-0 prefetch. A mutating call never runs before confirmed end of utterance. For the quick
    commands of a conversation (below) the end is 0.2 s of quiet and nobody speaking again by the time the clip has been read.
 

@@ -109,6 +109,30 @@ enum SelfTest {
         }
         check("5 procedural earcons", earOK)
 
+        // Their engine, rendering to nowhere: no device is opened and nothing sounds.
+        let engines = Locked<[AVAudioEngine]>([])
+        let beeper = EarconPlayer(rest: 1) { e, _ in
+            try e.enableManualRenderingMode(.offline, format: AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1)!, maximumFrameCount: 512)
+            engines.with { $0.append(e) }
+        }
+        let asleep = !beeper.awake
+        beeper.play(.exec)                                    // 0.12 s long, so let go at 1.12 s
+        let woke = beeper.awake
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        beeper.play(.ack); beeper.play(.exec)                 // and now at 1.72 s
+        try? await Task.sleep(nanoseconds: 700_000_000)
+        let kept = beeper.awake && engines.value.count == 1
+        beeper.stopAll()
+        for _ in 0..<30 where beeper.awake { try? await Task.sleep(nanoseconds: 100_000_000) }
+        let rested = !beeper.awake
+        beeper.play(.confirm)
+        let wokeAgain = beeper.awake && engines.value.count == 2
+        engines.value.last?.stop()                            // what macOS does when the output device changes
+        beeper.play(.confirm)
+        check("the earcon engine rests after a beep, wakes for the next, and is replaced if macOS stopped it",
+              asleep && woke && kept && rested && wokeAgain && beeper.awake && engines.value.count == 3)
+        beeper.stopAll()
+
         // 5. Permissions parser against the real config.
         let perms = Permissions.load(from: permissionsPath())
         check("permissions parsed", !perms.allowedApps.isEmpty && !perms.deniedPaths.isEmpty, "apps=\(perms.allowedApps.count)")
