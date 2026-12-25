@@ -47,14 +47,15 @@ final class Daemon {
     let hud = HUDPanel()
     let menuBar = MenuBarItem()
     let cursor = VirtualCursorOverlay()
-    let earcons = EarconPlayer()
+    let earcons: EarconPlayer
     let audio = AudioPipeline()
     let speaker: Speaker
     let ocr = LocalOCR()
     let capture = ScreenCapture()
     let ptt = PTTHotkey()
     let appsWatcher = AppsWatcher()
-    var speech: LocalSpeechEngine?
+    var speech: LocalSpeechEngine? { didSet { recogniser.with { [speech] in $0 = speech } } }
+    private let recogniser = Locked<LocalSpeechEngine?>(nil)     // the same, for the earcons' own queue
     let executor: ActionExecutor
     let kill: KillSwitch
     let takeover = Takeover()
@@ -77,6 +78,7 @@ final class Daemon {
     init() {
         world = WorldStateDaemon(ax: ax)
         speaker = Speaker(children: children)
+        earcons = EarconPlayer(mayRest: { [liveAudio, audio, recogniser] in !liveAudio.isRunning && !audio.isRunning && recogniser.value?.micOpen != true })
         executor = ActionExecutor(ax: ax, perms: perms, gate: gate, children: children, takeover: takeover)
         kill = KillSwitch(windowMs: perms.killDoubleTapMs, takeover: takeover)
     }
@@ -568,7 +570,7 @@ final class Daemon {
         case "speech.status":
             var d = (await speech?.status())?.d ?? ["loaded": false, "running": false]
             d["ptt_hotkey"] = ptt.keyName; d["ptt_installed"] = ptt.isInstalled
-            d["mic_open"] = await speech?.micOpen ?? false
+            d["mic_open"] = speech?.micOpen ?? false
             return JObj(d)
 
         case "speech.configure":

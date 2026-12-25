@@ -221,7 +221,7 @@ actor LocalSpeechEngine {
     /// Audio captured elsewhere (the live engine, while a question is on screen). In order, from any thread.
     nonisolated func yieldAudio(_ s: [Float]) { input.value?.yield(.audio(s)) }
 
-    var micOpen: Bool { mic.isRunning }
+    nonisolated var micOpen: Bool { mic.isRunning }
 
     /// Hand the microphone to the live engine, and take it back. True when there was a microphone to hand over.
     func pauseMic() -> Bool {
