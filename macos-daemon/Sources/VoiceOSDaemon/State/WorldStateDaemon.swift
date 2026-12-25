@@ -281,33 +281,33 @@ final class WorldStateDaemon {
             if s.treeWalk > asked && s.treePid == s.pid && s.treeChanges == 0 { return true }
             return !s.stale && (s.treeWalk > asked || nowMs() - s.treeTs <= Self.shortAgeMs)
         }
-        if good(st.value) { return }
-        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
-            axQueue.async {
-                if !good(st.value) { Self.read(st, walk) }
-                c.resume()
+        // A debounced notification can land after the walk, before the main actor resumes.
+        // Recheck here so the single retry covers both that gap and changes during the walk.
+        for _ in 0..<2 {
+            if good(st.value) { return }
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                axQueue.async {
+                    if !good(st.value) { Self.read(st, walk) }
+                    c.resume()
+                }
             }
         }
     }
 
     /// Only on the AX queue, so walks come one after another.
     private nonisolated static func read(_ st: Locked<WorldState>, _ walk: Walk) {
-        for _ in 0..<2 {                            // retry once if the app or its controls changed during the walk
-            let (pid, changes, n, cold) = st.with { s in
-                s.walks += 1
-                return (s.pid, s.changes, s.walks, s.chromium && (s.treePid != s.pid || nowMs() - s.treeTs > 30_000))
-            }
-            var got = walk(pid)
-            // Chromium may have nothing built for a first reader after a long quiet: a near-empty answer then is asked again.
-            if cold, got.nodes.count < 5 { usleep(150_000); got = walk(pid) }
-            let kept = st.with { s -> Bool in
-                guard s.pid == pid, s.changes == changes else { return false }
-                s.tree = got.nodes; s.treeComplete = got.complete; s.treePid = pid; s.treeWalk = n
-                s.treeChanges = got.nodes.isEmpty && !got.complete ? 0 : changes      // a failed walk is tried again
-                s.treeTs = nowMs(); s.seq += 1; s.updatedMs = nowMs()
-                return true
-            }
-            if kept { return }
+        let (pid, changes, n, cold) = st.with { s in
+            s.walks += 1
+            return (s.pid, s.changes, s.walks, s.chromium && (s.treePid != s.pid || nowMs() - s.treeTs > 30_000))
+        }
+        var got = walk(pid)
+        // Chromium may have nothing built for a first reader after a long quiet: a near-empty answer then is asked again.
+        if cold, got.nodes.count < 5 { usleep(150_000); got = walk(pid) }
+        st.with { s in
+            guard s.pid == pid, s.changes == changes else { return }
+            s.tree = got.nodes; s.treeComplete = got.complete; s.treePid = pid; s.treeWalk = n
+            s.treeChanges = got.nodes.isEmpty && !got.complete ? 0 : changes      // a failed walk is tried again
+            s.treeTs = nowMs(); s.seq += 1; s.updatedMs = nowMs()
         }
     }
 }
