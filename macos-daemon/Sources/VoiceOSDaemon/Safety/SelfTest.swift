@@ -190,6 +190,7 @@ enum SelfTest {
         overlayChecks(check)
         hudChecks(check)
         phase2Checks(check)
+        await worldChecks(check)
 
         // 6. Child registry: SIGTERM -> SIGKILL reaches orchestrator descendants.
         let reg = ChildRegistry()
@@ -479,5 +480,123 @@ extension SelfTest {
         check("no key is sent while macOS asks", ActionExecutor.asker(in: asked) != nil && ActionExecutor.asker(in: [window("Notes", 0)]) == nil
               && ActionExecutor.asker(in: [window("UserNotificationCenter", 0, 0)]) == nil, "")
         check("menubar stays away from every temporary socket", !MenuBarItem.shouldShow(socketPath: "/var/folders/x/T/vo/s.sock", env: [:]), "")
+    }
+}
+
+extension SelfTest {
+    /// The Accessibility tree is walked when somebody asks for it, not for every notification. A pretend walk counts them.
+    @MainActor static func worldChecks(_ check: (String, Bool, String) -> Void) async {
+        let walks = Locked<Int>(0), said = Locked<Int>(0)
+        let world = WorldStateDaemon(ax: AXTreeBridge(), build: { _ in
+            walks.with { $0 += 1 }
+            return ([], true)
+        })
+        world.onChange = { _ in said.with { $0 += 1 } }
+        world.state.with { $0.pid = 999_999 }               // no such process: nothing real is asked
+        func quiet() async { try? await Task.sleep(nanoseconds: 200_000_000) }
+
+        for _ in 0..<5 { world.axNotification("AXTitleChanged"); await quiet() }
+        check("world: notifications walk no tree", walks.value == 0, "walks=\(walks.value)")
+        check("world: they still say world.changed", said.value == 5, "events=\(said.value)")
+        _ = world.snapshot(includeTree: false, paused: false)
+        check("world: a snapshot without the tree never walks, and counts no old tree",
+              walks.value == 0 && world.snapshot(includeTree: false, paused: false).d["tree_count"] == nil, "walks=\(walks.value)")
+
+        await withTaskGroup(of: Void.self) { g in for _ in 0..<5 { g.addTask { await world.readTree() } } }
+        check("world: five readers at once, one walk", walks.value == 1, "walks=\(walks.value)")
+        await world.readTree()
+        check("world: nothing changed, nothing walked", walks.value == 1, "walks=\(walks.value)")
+        await quiet(); await quiet()
+        await world.readTree()
+        check("world: silence proves nothing, an old tree is walked again", walks.value == 2, "walks=\(walks.value)")
+        world.axNotification("AXTitleChanged")
+        await world.readTree()
+        await quiet()
+        await world.readTree()
+        check("world: read while the app settles, then read again after", walks.value == 4, "walks=\(walks.value)")
+
+        await worldRaces(check)
+        await worldGate(check)
+        await worldPrime(check)
+    }
+}
+
+extension SelfTest {
+    /// Another app comes to the front while one is being read, and a walk that fails.
+    @MainActor static func worldRaces(_ check: (String, Bool, String) -> Void) async {
+        let walks = Locked<[pid_t]>([]), front = Locked<Locked<WorldState>?>(nil), fails = Locked<Bool>(false)
+        let world = WorldStateDaemon(ax: AXTreeBridge(), build: { pid in
+            walks.with { $0.append(pid) }
+            if walks.value.count == 1 { front.value?.with { $0.pid = 999_998 } }
+            if fails.value { usleep(100_000); return ([], false) }   // a hung app takes a while to say nothing
+            return ([AXNode(id: "e1", role: "AXButton", label: "for \(pid)", value: nil, enabled: true, focused: false, frame: [0, 0, 9, 9])], true)
+        })
+        front.with { $0 = world.state }
+        world.state.with { $0.pid = 999_999 }
+        func labels() -> [String] { (world.snapshot(includeTree: true, paused: false).d["tree"] as? [[String: Any]] ?? []).compactMap { $0["label"] as? String } }
+
+        await world.readTree()
+        check("world: an app that came forward mid-walk is walked instead", walks.value == [999_999, 999_998] && labels() == ["for 999998"], "\(walks.value)")
+        world.state.with { $0.pid = 999_997 }
+        check("world: another app's controls are never handed out", labels().isEmpty, "")
+
+        fails.with { $0 = true }; walks.with { $0 = [] }
+        world.state.with { $0.pid = 999_996 }
+        await withTaskGroup(of: Void.self) { g in for _ in 0..<5 { g.addTask { await world.readTree() } } }
+        check("world: readers waiting on a failed walk do not walk one each", walks.value.count <= 2, "walks=\(walks.value.count)")
+        walks.with { $0 = [] }
+        await world.readTree()
+        check("world: a failed walk is tried again", walks.value.count == 1, "walks=\(walks.value.count)")
+    }
+}
+
+extension SelfTest {
+    /// What the gate is told: a caller about to act never gets a tree older than the last change, and whoever hears
+    /// `world.changed` can tell that the tree is not yet the new one.
+    @MainActor static func worldGate(_ check: (String, Bool, String) -> Void) async {
+        let walks = Locked<Int>(0), slow = Locked<Bool>(false), heard = Locked<[Bool]>([])
+        let world = WorldStateDaemon(ax: AXTreeBridge(), build: { _ in
+            let n = walks.with { $0 += 1; return $0 }
+            if slow.value { usleep(100_000) }
+            return ([AXNode(id: "e1", role: "AXButton", label: "walk \(n)", value: nil, enabled: true, focused: false, frame: [0, 0, 9, 9])], true)
+        })
+        let state = world.state
+        world.onChange = { _ in heard.with { $0.append(state.value.stale) } }
+        state.with { $0.pid = 999_999 }
+        func quiet() async { try? await Task.sleep(nanoseconds: 200_000_000) }
+
+        await world.readTree()
+        world.axNotification("AXValueChanged")
+        await world.readTree()
+        check("world: a change just after a walk is walked again for a fresh reader", walks.value == 2, "walks=\(walks.value)")
+        await quiet()
+        check("world: world.changed is said with the tree marked out of date", heard.value == [true], "\(heard.value)")
+
+        walks.with { $0 = 0 }; slow.with { $0 = true }
+        world.axNotification("AXValueChanged"); await quiet()
+        async let first: Void = world.readTree()
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        world.axNotification("AXValueChanged")
+        await world.readTree()
+        await first
+        check("world: a fresh reader does not take a walk begun before a change", walks.value == 2, "walks=\(walks.value)")
+
+        check("ax: a nameless control that has a name now is refused", !ActionExecutor.stillThatControl(expected: "", now: { "Send" })
+              && ActionExecutor.stillThatControl(expected: "", now: { "" }) && ActionExecutor.stillThatControl(expected: nil, now: { "Send" })
+              && !ActionExecutor.stillThatControl(expected: "Next", now: { "Send" }), "")
+    }
+}
+
+extension SelfTest {
+    /// Chrome turns `AXManualAccessibility` down (only Electron has it) and is still a browser that builds its tree when asked.
+    @MainActor static func worldPrime(_ check: (String, Bool, String) -> Void) async {
+        let walks = Locked<Int>(0)
+        let world = WorldStateDaemon(ax: AXTreeBridge(), build: { _ in walks.with { $0 += 1 }; return ([], true) })
+        world.looksChromium = { _ in true }                 // this process takes no AXManualAccessibility either
+        for _ in 0..<3 {
+            world.cameForward(NSRunningApplication.current)
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        check("world: a Chromium app that refuses the setting is still walked once", walks.value == 1, "walks=\(walks.value)")
     }
 }

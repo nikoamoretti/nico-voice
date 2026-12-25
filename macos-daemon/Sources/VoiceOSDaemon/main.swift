@@ -401,9 +401,11 @@ final class Daemon {
             return JObj(["pong": true, "pid": Int(getpid()), "paused": gate.paused, "version": "1.0"])
 
         case "world.get_snapshot":
-            // Scrolling and page changes send no notification: labels a click will be judged by are read now, not remembered.
-            if p.bool("fresh") ?? false { await world.freshen(maxAgeMs: 250) }
-            return world.snapshot(includeTree: p.bool("include_tree") ?? true, paused: gate.paused)
+            // The tree is walked only for a caller that wants it. Scrolling and page changes send no notification: what a caller
+            // gets is read now, not remembered (`WorldStateDaemon.shortAgeMs`).
+            let withTree = p.bool("include_tree") ?? true
+            if withTree { await world.readTree() }
+            return world.snapshot(includeTree: withTree, paused: gate.paused)
 
         case "events.subscribe":
             let topics = (p["topics"] as? [String]) ?? []
@@ -432,8 +434,9 @@ final class Daemon {
             return JObj(["ok": true, "voice_replies": voiceReplies, "mode": voiceReplies ? "voice" : "text"])
 
         case "ax.perform":
+            // Not read again first: a number then still means the control its caller saw, and `expect_label` checks it is that one.
             let r = try await executor.axPerform(p)
-            if p.string("op") != "access" { Task { await world.rebuildNow(); } }
+            if p.string("op") != "access" { world.touched() }
             return r
 
         case "jxa.run":
