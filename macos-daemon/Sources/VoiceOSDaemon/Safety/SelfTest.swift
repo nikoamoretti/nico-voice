@@ -69,6 +69,7 @@ enum SelfTest {
         } else { check("synthetic image", false, "cgImage nil") }
 
         auditChecks { check($0, $1, $2) }
+        results += await clickPointChecks()
 
         // 3. Kill switch double-tap window logic (no event tap needed).
         let ks = KillSwitch(windowMs: 300)
@@ -607,5 +608,99 @@ extension SelfTest {
         await world.readTree()
         check("world: first sparse answer after a long pause is retried even when the setting was refused",
               walks.value == 3 && world.current().tree.count == 5, "walks=\(walks.value)")
+    }
+
+    /// Rows of separate words drawn in a picture, read by Vision: a click on a word must land inside that word, not in the
+    /// middle of the row, which is a neighbouring link.
+    static func clickPointChecks() async -> [(String, Bool, String)] {
+        var results: [(String, Bool, String)] = []
+        func check(_ name: String, _ ok: Bool, _ note: String) { results.append((name, ok, note)) }
+        // One row under the other: the row, the words asked for, and where in the row they are (its n-th occurrence).
+        let menu = "Guidelines, FAQ, Lists, API", accents = "Réglages, Aperçu, Détails, Clavier", twice = "Reply, Forward, Reply, Archive"
+        let slashes = "Guidelines/FAQ/Lists/API", inside = "Capital gains, rapid API, Legal"
+        let rows = [menu, accents, twice, slashes, inside, "Create account"]
+        let asked: [(what: String, row: String, query: String, on: String)] = [
+            ("first word", menu, "Guidelines", "Guidelines"), ("middle word", menu, "Lists", "Lists"), ("last word", menu, "API", "API"),
+            ("several words", menu, "Lists API", "Lists, API"), ("another case", menu, "guidelines", "Guidelines"),
+            ("accents", accents, "aperçu", "Aperçu"), ("accents, last word", accents, "clavier", "Clavier"),
+            ("a word that is there twice", twice, "Reply", "Reply"),
+            ("words with no space between", slashes, "Guidelines", "Guidelines"), ("the last of them", slashes, "API", "API"),
+            ("a word that is also inside another", inside, "API", "API"),
+        ]
+        let size = CGSize(width: 700, height: 60 * rows.count + 40)
+        guard let ctx = CGContext(data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else {
+            return [("click point: picture", false, "no bitmap")]
+        }
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+        ctx.fill(CGRect(origin: .zero, size: size))
+        func draw(_ s: String) -> CTLine { CTLineCreateWithAttributedString(NSAttributedString(string: s, attributes: [.font: NSFont.systemFont(ofSize: 16)])) }
+        for (i, row) in rows.enumerated() {
+            ctx.textPosition = CGPoint(x: 40, y: size.height - CGFloat(60 * i + 40))
+            CTLineDraw(draw(row), ctx)
+        }
+        guard let image = ctx.makeImage(), let lines = try? await LocalOCR.recognize(image, crop: nil),
+              let part = try? await LocalOCR.recognize(image, crop: CGRect(x: 16, y: 10, width: 600, height: 60)) else {
+            return [("click point: picture", false, "not read")]
+        }
+        // The window is drawn at half the picture's size and stands at 100, 50, so the way back to the screen is tested too.
+        let window = CGRect(x: 100, y: 50, width: size.width / 2, height: size.height / 2)
+        func point(_ query: String, _ lines: [OCRLine], row i: Int) -> CGPoint? {
+            LocalOCR.matchText(query, in: lines, windowFrame: window, imageSize: size)
+                .map { CGPoint(x: ($0.x - 100) * 2, y: ($0.y - 50) * 2) }.first { abs($0.y - CGFloat(60 * i + 35)) < 12 }
+        }
+        func lands(_ what: String, _ lines: [OCRLine], _ row: String, _ query: String, on word: String) {
+            let i = rows.firstIndex(of: row)!, r = (row as NSString).range(of: word, options: .backwards), first = (row as NSString).range(of: word)
+            let at = row == inside ? r : first, line = draw(row)
+            let from = 40 + CTLineGetOffsetForStringIndex(line, at.location, nil), to = 40 + CTLineGetOffsetForStringIndex(line, at.location + at.length, nil)
+            let p = point(query, lines, row: i)
+            check("click point: \(what)", p.map { $0.x > from && $0.x < to } ?? false,
+                  "“\(query)” in “\(row)”: \(p.map { "x=\(Int($0.x))" } ?? "not found"), the word is \(Int(from))-\(Int(to))")
+        }
+        for a in asked { lands(a.what, lines, a.row, a.query, on: a.on) }
+        lands("a part of the picture read again", part, menu, "API", on: "API")
+        lands("a whole line", lines, "Create account", "create account", on: "Create account")
+
+        // The rules on made-up lines: ten pixels a letter, and a reader that knows the place of every letter, of nothing, or of nothing real.
+        enum Reader { case letters, silent, empty }
+        func line(_ t: String, y: Double = 100, _ reader: Reader = .letters) -> OCRLine {
+            OCRLine(text: t, rect: [0, y, Double(t.count) * 10, 20], part: { r in
+                switch reader {
+                case .letters: [Double(t.distance(from: t.startIndex, to: r.lowerBound)) * 10, y, Double(t.distance(from: r.lowerBound, to: r.upperBound)) * 10, 20]
+                case .silent: nil
+                case .empty: [0, 0, 0, 0]
+                }
+            })
+        }
+        func find(_ query: String, _ lines: [OCRLine]) -> LocalOCR.Match? {
+            LocalOCR.matchText(query, in: lines, windowFrame: CGRect(x: 0, y: 0, width: 800, height: 600), imageSize: CGSize(width: 800, height: 600)).first
+        }
+        func at(_ query: String, _ lines: OCRLine..., x: Double, y: Double = 110, score: Int, text: String) -> Bool {
+            find(query, lines).map { abs($0.x - x) < 0.01 && $0.y == y && $0.score == score && $0.text == text } ?? false
+        }
+        check("click point: the text and the score stay the whole line's", at("API", line(menu), x: 255, score: 779, text: menu)
+              && at("create account", line("Create account"), x: 70, score: 1000, text: "Create account"), "")
+        check("click point: no box, or an empty one: the middle of the line", at("API", line(menu, .silent), x: 135, score: 779, text: menu)
+              && at("API", line(menu, .empty), x: 135, score: 779, text: menu), "")
+        check("click point: inside a longer word when it is nowhere on its own", at("list", line(menu), x: 195, score: 780, text: menu), "")
+        let partial = "Unfollow Followers Message"
+        check("click point: a partial word prefers a word that starts with it",
+              at("follow", line(partial), x: 135, score: 780, text: partial), "")
+        check("click point: words that are not together: the longest stretch of them",
+              at("create account now", line("Sign in or Create an account"), x: 245, score: 350, text: "Sign in or Create an account"), "")
+        let joined = OCRLine(text: "EN/FR/DE", rect: [0, 100, 90, 20], part: { r in
+            // Mimic Vision's harmless last-digit drift between a word and its joined token.
+            [0, 100, 90 + Double(r.upperBound.utf16Offset(in: "EN/FR/DE") - r.lowerBound.utf16Offset(in: "EN/FR/DE")) * 0.01, 20]
+        })
+        let joinedMatch = find("DE", [joined])
+        check("click point: joined separators tolerate Vision box drift",
+              joinedMatch.map { $0.x > 55 && $0.x < 80 } ?? false, "")
+        let wild = OCRLine(text: "File link", rect: [100, 100, 80, 20], part: { _ in [500, 500, 40, 20] })
+        check("click point: a wild word box falls back inside its line",
+              at("file", wild, x: 140, y: 110, score: 795, text: "File link"), "")
+        let upper = "Something else", lower = "guidelines or the FAQ"
+        check("click point: a pair of lines with the words only in the lower one",
+              at("guidelines FAQ", line(upper, y: 100), line(lower, y: 124), x: 50, y: 134, score: 650, text: upper + " " + lower), "")
+        return results
     }
 }

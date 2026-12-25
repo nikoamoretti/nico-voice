@@ -66,6 +66,8 @@ enum XXH64 {
 struct OCRLine: Sendable {
     let text: String
     let rect: [Double]  // x, y, w, h in window-image pixels, top-left origin
+    /// Where a part of `text` is, like `rect`. nil when the reader cannot say. Asked only of a line that matched.
+    var part: @Sendable (Range<String.Index>) -> [Double]? = { _ in nil }
     var json: [String: Any] { ["text": text, "rect": rect] }
 }
 
@@ -103,6 +105,12 @@ final class LocalOCR: @unchecked Sendable {
 
     func scanWindow(pid wanted: pid_t?, requestPermission: Bool,
                     hidden: @Sendable (NSRunningApplication) -> Bool = { _ in false }) async throws -> JObj {
+        try await readWindow(pid: wanted, requestPermission: requestPermission, hidden: hidden).answer
+    }
+
+    /// The answer of `scanWindow`, and the lines it was made from: they know where each word is, their JSON does not.
+    private func readWindow(pid wanted: pid_t?, requestPermission: Bool,
+                            hidden: @Sendable (NSRunningApplication) -> Bool) async throws -> (answer: JObj, lines: [OCRLine]) {
         let t0 = nowMs()
         guard CGPreflightScreenCaptureAccess() else {
             if requestPermission { _ = CGRequestScreenCaptureAccess() }
@@ -152,7 +160,7 @@ final class LocalOCR: @unchecked Sendable {
             lines = try await Self.recognize(image, crop: nil); mode = "full"
         }
         cache.with { $0 = Cache(hashes: th.hashes, cols: th.cols, rows: th.rows, size: size, lines: lines, pid: pid) }
-        return JObj([
+        return (JObj([
             "mode": mode, "pid": Int(pid), "tainted": true,  // anything on screen may be attacker-controlled
             "window": ["id": Int(win.windowID), "x": Double(win.frame.minX), "y": Double(win.frame.minY),
                        "logical_width": Double(win.frame.width), "logical_height": Double(win.frame.height),
@@ -161,7 +169,7 @@ final class LocalOCR: @unchecked Sendable {
             "capture_ms": captureMs, "total_ms": nowMs() - t0,
             "text": lines.map(\.text).joined(separator: "\n"),
             "lines": lines.prefix(300).map(\.json),
-        ])
+        ]), Array(lines.prefix(300)))
     }
 
     private static func box(_ l: OCRLine) -> CGRect { CGRect(x: l.rect[0], y: l.rect[1], width: l.rect[2], height: l.rect[3]) }
@@ -183,8 +191,43 @@ final class LocalOCR: @unchecked Sendable {
         return old[..<at] + fresh + old[at...].filter { !box($0).intersects(area) }
     }
 
+    /// The box of the words of a line that were asked for: a row of links is one line, and its middle is some other link.
+    /// The words themselves, else words they are inside of ("List" in "Lists"), else the longest stretch of words asked for.
+    static func place(of asked: [String], in l: OCRLine) -> [Double]? {
+        let words = l.text.unicodeScalars.split { !CharacterSet.alphanumerics.contains($0) }
+            .map { (text: String(Substring($0)).lowercased(), range: $0.startIndex..<$0.endIndex) }
+        func joined(_ run: ArraySlice<(text: String, range: Range<String.Index>)>) -> String { run.map(\.text).joined(separator: " ") }
+        let q = asked.joined(separator: " ")
+        let runs = words.indices.dropLast(asked.count - 1).map { words[$0..<$0 + asked.count] }
+        // A spoken partial word should land on the word that starts with it ("follow" -> "Followers"),
+        // rather than the earlier word that merely contains it ("Unfollow").
+        let run = runs.first { joined($0) == q }
+            ?? runs.first { zip($0, asked).allSatisfy { $0.0.text.hasPrefix($0.1) } }
+            ?? runs.first { joined($0).contains(q) }
+            ?? words.split { w in !asked.contains { w.text == $0 || ($0.count >= 4 && w.text.contains($0)) } }
+                .max { joined($0).count < joined($1).count }
+        guard let from = run?.first?.range.lowerBound, let to = run?.last?.range.upperBound,
+              let box = l.part(from..<to), box.count == 4, box[2] > 0, box[3] > 0 else { return nil }
+        func rect(_ values: [Double]) -> CGRect { CGRect(x: values[0], y: values[1], width: values[2], height: values[3]) }
+        // A bad Vision box must never move a click outside the OCR line. Fall back to the line center instead.
+        let line = rect(l.rect), part = rect(box)
+        guard line.insetBy(dx: -2, dy: -2).contains(part) else { return nil }
+        // Vision knows places only from one space to the next: in "Guidelines/FAQ/API" each word has the box of all three.
+        // Then the word's share of the letters says where in that box it is.
+        let t = l.text.unicodeScalars
+        let start = t[..<from].lastIndex { $0.properties.isWhitespace }.map { t.index(after: $0) } ?? t.startIndex
+        let end = t[to...].firstIndex { $0.properties.isWhitespace } ?? t.endIndex
+        guard start < from || to < end, let whole = l.part(start..<end), whole.count == 4,
+              whole[2] > 0, whole[3] > 0, line.insetBy(dx: -2, dy: -2).contains(rect(whole)),
+              zip(whole, box).allSatisfy({ abs($0 - $1) <= 0.5 }) else { return box }
+        let letter = whole[2] / Double(t[start..<end].count)
+        return [whole[0] + letter * Double(t[start..<from].count), whole[1], letter * Double(t[from..<to].count), whole[3]]
+    }
+
     /// Pure text matcher for `ocr.find_text`: finds the best matching OCR line (or wrapped pair of adjacent lines)
-    /// and returns logical screen coordinates (top-left origin) suitable for `hid.click`.
+    /// and returns logical screen coordinates (top-left origin) suitable for `hid.click`: the middle of the words asked for,
+    /// or of the line when their place in it is not known. The text is always the whole line: the choice between lines and
+    /// the security gate read it.
     static func matchText(_ query: String, in lines: [OCRLine], windowFrame: CGRect, imageSize: CGSize) -> [(text: String, x: Double, y: Double, score: Int)] {
         func norm(_ s: String) -> String {
             s.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: " ")
@@ -208,14 +251,14 @@ final class LocalOCR: @unchecked Sendable {
                 let (cx, cy) = center(l.rect)
                 scored.append((l.text, cx, cy, 1000))
             } else if t.contains(q) {
-                let (cx, cy) = center(l.rect)
+                let (cx, cy) = center(place(of: qWords, in: l) ?? l.rect)
                 // Prefer tighter matches (short exact button/headline over a huge paragraph).
                 scored.append((l.text, cx, cy, 800 - min(200, max(0, t.count - q.count))))
             } else {
                 let tSet = Set(t.split(separator: " ").map(String.init))
                 let hits = qWords.filter { w in tSet.contains(w) || (w.count >= 4 && t.contains(w)) }.count
                 if hits > 0 && hits * 2 >= qWords.count {
-                    let (cx, cy) = center(l.rect)
+                    let (cx, cy) = center(place(of: qWords, in: l) ?? l.rect)
                     scored.append((l.text, cx, cy, hits * 100 / qWords.count * 5 + hits * 10))
                 }
             }
@@ -232,13 +275,13 @@ final class LocalOCR: @unchecked Sendable {
                     guard dy >= -10 && dy <= max(a.rect[3], b.rect[3]) * 1.6 && dx <= 160 else { continue }
                     let combined = norm(a.text + " " + b.text)
                     if combined.contains(q) {
-                        let (cx, cy) = center(a.rect)
+                        let (cx, cy) = center(place(of: qWords, in: a) ?? place(of: qWords, in: b) ?? a.rect)
                         scored.append((a.text + " " + b.text, cx, cy, 750))
                     } else {
                         let cSet = Set(combined.split(separator: " ").map(String.init))
                         let hits = qWords.filter { w in cSet.contains(w) || (w.count >= 4 && combined.contains(w)) }.count
                         if hits == qWords.count {
-                            let (cx, cy) = center(a.rect)
+                            let (cx, cy) = center(place(of: qWords, in: a) ?? place(of: qWords, in: b) ?? a.rect)
                             scored.append((a.text + " " + b.text, cx, cy, 650))
                         }
                     }
@@ -336,17 +379,12 @@ final class LocalOCR: @unchecked Sendable {
             return JObj(out)
         }
         if let all = await Self.readAllAtOnce(pid: wanted, hidden: hidden, for: words) { return answer(all.matches, all.read) }
-        let scan = try await scanWindow(pid: wanted, requestPermission: false, hidden: hidden)
+        let (scan, lines) = try await readWindow(pid: wanted, requestPermission: false, hidden: hidden)
         guard let w = scan["window"] as? [String: Any],
               let wx = w["x"] as? Double, let wy = w["y"] as? Double,
               let lw = w["logical_width"] as? Double, let lh = w["logical_height"] as? Double,
               let iw = w["width"] as? Int, let ih = w["height"] as? Int else {
             throw RPCError.failed("window geometry missing")
-        }
-        let rawLines = (scan["lines"] as? [[String: Any]]) ?? []
-        let lines = rawLines.compactMap { d -> OCRLine? in
-            guard let t = d["text"] as? String, let r = d["rect"] as? [Double] else { return nil }
-            return OCRLine(text: t, rect: r)
         }
         let mainFrame = CGRect(x: wx, y: wy, width: lw, height: lh)
         // A dialog can have opened while the window was read.
@@ -387,8 +425,11 @@ final class LocalOCR: @unchecked Sendable {
             let obs = try await req.perform(on: target)
             return obs.compactMap { o in
                 guard let c = o.topCandidates(1).first else { return nil }
-                let r = o.boundingBox.toImageCoordinates(size, origin: .upperLeft)
-                return OCRLine(text: c.string, rect: [Double(r.minX + ox), Double(r.minY + oy), Double(r.width), Double(r.height)])
+                @Sendable func rect(_ box: NormalizedRect) -> [Double] {
+                    let r = box.toImageCoordinates(size, origin: .upperLeft)
+                    return [Double(r.minX + ox), Double(r.minY + oy), Double(r.width), Double(r.height)]
+                }
+                return OCRLine(text: c.string, rect: rect(o.boundingBox), part: { c.boundingBox(for: $0).map { rect($0.boundingBox) } })
             }
         }.value
     }

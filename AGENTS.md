@@ -370,6 +370,9 @@ called `run_desktop_task` (0 times in activity.log to 23 Dec): the conversation'
 - One reading answers both sets of words (25 Dec 2026): `also` carries the user's own, answered beside `query`; an older daemon
   gives no "also" and is asked again. A miss with a dialog up was four readings of the screen and is one
   (`evals/find_text_speed.py`: same answers on 800 window layouts; times and counts there).
+- Where in the line (25 Dec 2026): the middle of the words asked for (`LocalOCR.place`), since a row of links is read as one line and
+  its middle is some other link; the middle of the line only when Vision gives the words no box. A word that is twice in a line: the
+  first one. The answer's text stays the whole line, never cut to those words: `pick_match` and the gate's label read it.
 - Not found by reading: a control with that accessibility name (`named_controls`: a magnifier shows no words), then the user's own
   words. Then "not found", and the answer no longer suggests click_xy. Never a guessed point.
 - `ocr.find_text` reads the largest window (cached), or, when the app shows other windows that are not hidden behind it (a dialog,
