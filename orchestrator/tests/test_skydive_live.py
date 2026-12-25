@@ -220,6 +220,17 @@ async def test_subtitles_show_both_sides(rig):
     await r.mgr.stop_session()
 
 
+async def test_a_long_reply_keeps_its_newest_words_on_screen(rig):
+    r, s = await live(rig)
+    s.push(server(input_text="Read it to me.", status="IN_PROGRESS"))
+    for n in range(90):
+        s.push(server(output_text=f"word{n} ", status="IN_PROGRESS"))
+    await spin(300)
+    title, _, badge, _ = r.daemon.huds[-1]
+    assert badge == "SPEAKING" and title.endswith("word88 word89") and len(title) <= 400
+    await r.mgr.stop_session()
+
+
 # -- 3. barge-in and cancellation -----------------------------------------------------------------------
 async def test_barge_in_silences_at_once_and_drops_queued_calls(rig):
     d = Gated("app.open")
