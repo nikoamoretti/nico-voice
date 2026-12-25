@@ -20,7 +20,7 @@ from google.genai import types
 
 from ..brain.phonetic import PhoneticAppIndex
 from ..plan import Step
-from ..safety.policy_gate import BUTTON_ROLES
+from ..safety.policy_gate import BUTTON_ROLES, Action, presses_focus
 from .aim import ANSWER_S, SAME, Spots, changed_places, control_at, flat, moved, nearest, patch, pixels, unchanged
 from .coord_mapper import DisplayGeometry
 from .marks import Marks, near, shape
@@ -205,7 +205,7 @@ def _count(task: Any) -> None:
     except AttributeError:
         pass
 
-NEEDS_LABELS = {"ax_action", "click_text", "click_control", "click_number", "click_xy", "drag_xy", "type_text", "press_hotkey"}
+NEEDS_LABELS = {"ax_action", "click_text", "click_control", "click_number", "click_xy", "drag_xy"}
 
 
 # -- clicking on words ---------------------------------------------------------------------------------
@@ -566,9 +566,31 @@ class LiveToolRouter:
                                            "with more of the words of the one the user means, or ask which one")
         return matches[at]
 
+    async def _keys(self, sid: str, op: str, args: dict[str, Any], task: Any) -> Step:
+        """Typing or a hotkey. The controls (40 to 150 ms) are read only to learn which button has the keyboard focus, so not
+        where the gate says that cannot matter: then only the app in front and its window, both of this moment."""
+        def step(world: dict[str, Any]) -> Step:
+            return Step(id=sid, driver="hid", op=op, args={**args, "window_title": (world.get("window") or {}).get("title") or "",
+                        "focused_button": self.focused_button(world)}, app=(world.get("frontmost") or {}).get("name") or "",
+                        mutating=True, tier_hint=1)
+        ctx = getattr(task, "ctx", None)
+        if ctx is not None and self.orch.daemon and not presses_focus(op, args):
+            try:                                # not `_world`: what it remembers may be from before another app came forward
+                s = step(await self.orch.daemon.snapshot(include_tree=False))
+                # nothing may wait between this answer and the gate's: the turn could become tainted in between
+                if not self.orch.gate.focus_matters(Action(s.driver, s.op, s.args, app=s.app, declared_tier=s.tier_hint), ctx):
+                    return s
+            except Exception:  # noqa: BLE001  read everything instead, as for any other key
+                pass
+        return step(await self._world())
+
     # -- call -> step ----------------------------------------------------------------------------------
     async def to_step(self, name: str, a: dict[str, Any], call_id: str, task: Any = None) -> Step | ToolResult:
         sid = "live_" + hashlib.sha1(call_id.encode()).hexdigest()[:20]     # the model's ids are too long and too alike to cut short
+        if name == "type_text":
+            return await self._keys(sid, "type", {"text": str(a.get("text", "")), "press_enter": bool(a.get("press_enter", False))}, task)
+        if name == "press_hotkey":
+            return await self._keys(sid, "hotkey", {"keys": str(a.get("keys", ""))}, task)
         # element ids mean something only in the tree the model was read; labels under a point must be of this moment
         world = await self._world(tree=name in NEEDS_LABELS, fresh=name in NEEDS_LABELS and name != "ax_action")
         front = (world.get("frontmost") or {}).get("name") or ""
@@ -689,13 +711,6 @@ class LiveToolRouter:
                             app=front, mutating=True, tier_hint=0)
             return Step(id=sid, driver="hid", op="click", args={"x": px, "y": py, "button": str(a.get("button", "left")),
                         "clicks": int(a.get("clicks", 1)), "target_label": label, "window_title": title},
-                        app=front, mutating=True, tier_hint=1)
-        if name == "type_text":
-            return Step(id=sid, driver="hid", op="type", args={"text": str(a.get("text", "")), "press_enter": bool(a.get("press_enter", False)),
-                        "window_title": title, "focused_button": self.focused_button(world)}, app=front, mutating=True, tier_hint=1)
-        if name == "press_hotkey":
-            return Step(id=sid, driver="hid", op="hotkey", args={"keys": str(a.get("keys", "")), "window_title": title,
-                        "focused_button": self.focused_button(world)},
                         app=front, mutating=True, tier_hint=1)
         if name == "jxa_run":
             return Step(id=sid, driver="jxa", args={"script": str(a.get("script", "")), "mutating": True}, mutating=True, tier_hint=1)
